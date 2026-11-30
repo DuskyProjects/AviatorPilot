@@ -139,6 +139,8 @@ class BluePilotInputs:
         self._last_raw_factors[key] = format_param(new_val)
         reason = tuner.get_last_reason(key)
         cloudlog.info(f"AviatorAutoTune persisted {key}: {old_val:g} -> {new_val:g}" + (f" ({reason})" if reason else ""))
+      # Persist at most one key per refresh cycle to avoid back-to-back flash fsync stalls.
+      break
 
   def read_settings(self):
     self.controller_choice, entries = self._read_settings()

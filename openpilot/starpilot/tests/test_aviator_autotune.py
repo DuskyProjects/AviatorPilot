@@ -246,6 +246,61 @@ class AviatorAutoTuneTest(unittest.TestCase):
       )
     self.assertEqual(tuner.get_targets()[KEY_LANE_STRENGTH], 1.65)
 
+  def test_slow_0_20hz_lane_ping_pong_with_brief_line_dropouts_reduces_strength(self):
+    tuner = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.65})
+    # Exact Drive 2 scenario: 0.20 Hz (5.0 s period) +/-11 cm hunting at 42 mph with brief 0.6 s dashed-line dropouts
+    for i in range(300):  # 15 s at 20 Hz
+      t = i * 0.05
+      # 0.6 s dropout every 4 s (simulating dashed lane line dipping below prob gate)
+      err = None if (2.5 <= (t % 4.0) <= 3.1) else 0.11 * math.sin(2.0 * math.pi * 0.20 * t)
+      tuner.observe(
+        dt=0.05, lat_active=True, v_ego=18.8, a_ego=0.0, kappa_cmd=0.0003, measured_curvature=0.0003,
+        lateral_delay_s=0.42, steering_pressed=False, steering_torque=0.2, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=err,
+      )
+    self.assertEqual(tuner.get_targets()[KEY_LANE_STRENGTH], 1.575)
+    self.assertEqual(tuner.get_last_reason(KEY_LANE_STRENGTH), "lane_pingpong")
+
+  def test_prolonged_lane_dropout_clears_ping_pong_history(self):
+    tuner = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.65})
+    # 2 reversals before a 2.5 s dropout + 2 reversals after -> should NOT falsely combine into 4
+    for i in range(160):  # 8 s settle + 2 reversals
+      t = i * 0.05
+      err = 0.12 * math.sin(2.0 * math.pi * 0.25 * t) if t < 6.0 else None
+      tuner.observe(
+        dt=0.05, lat_active=True, v_ego=18.8, a_ego=0.0, kappa_cmd=0.0002, measured_curvature=0.0002,
+        lateral_delay_s=0.42, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=err,
+      )
+    for i in range(60):  # 3 s with only 2 half-cycles after prolonged dropout
+      t = i * 0.05
+      tuner.observe(
+        dt=0.05, lat_active=True, v_ego=18.8, a_ego=0.0, kappa_cmd=0.0002, measured_curvature=0.0002,
+        lateral_delay_s=0.42, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=0.12 * math.sin(2.0 * math.pi * 0.25 * t),
+      )
+    self.assertEqual(tuner.get_targets()[KEY_LANE_STRENGTH], 1.65)
+
+  def test_persist_interval_throttles_repeat_writes_to_120s(self):
+    tuner = AviatorAngleAutoTuner()
+    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032)
+    pending = tuner.consume_pending_writes()
+    self.assertIn(KEY_LOW_SPEED, pending)
+    tuner.mark_persisted(KEY_LOW_SPEED, pending[KEY_LOW_SPEED][1])
+    # Second adaptation after 20 s cooldown updates target in memory, but holds disk write until 120 s
+    _feed(tuner, seconds=25.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032)
+    self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], pending[KEY_LOW_SPEED][1])
+    self.assertEqual(tuner.consume_pending_writes(), {})
+    # After >= 120 s elapsed since last persist, write becomes ready
+    _feed(tuner, seconds=100.0, v_ego=14.0, cmd_fn=lambda _: 0.0001, meas_fn=lambda _: 0.0001)
+    self.assertIn(KEY_LOW_SPEED, tuner.consume_pending_writes())
+
 
 if __name__ == "__main__":
   unittest.main()

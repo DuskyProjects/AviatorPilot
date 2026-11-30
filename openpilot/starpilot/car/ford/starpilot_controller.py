@@ -184,6 +184,8 @@ class StarPilotFordController:
     self._external_saved_sync = False
     self._lane_centering_enabled = False
     self._lane_center_offset_m = 0.0
+    self._autotune_accum_dt = 0.0
+    self._autotune_dirty = False
     self.autotuner = AviatorAngleAutoTuner() if self._is_aviator else None
 
   def update_angle_params(self, params):
@@ -268,6 +270,8 @@ class StarPilotFordController:
       self.stall_measured_last = None
       self.angle_stall_blip_active = False
       self.recovery_ramp_frames_left = 0
+      self._autotune_accum_dt = 0.0
+      self._autotune_dirty = False
       if self.autotuner is not None:
         self.autotuner.reset_episode()
       self.shared.precision_type = 1
@@ -310,6 +314,8 @@ class StarPilotFordController:
       self.stall_measured_last = None
       self.angle_stall_blip_active = False
       self.recovery_ramp_frames_left = 0
+      self._autotune_accum_dt = 0.0
+      self._autotune_dirty = False
       if self.autotuner is not None:
         self.autotuner.reset_episode()
       self.shared.precision_type = 1
@@ -351,6 +357,8 @@ class StarPilotFordController:
       self.sim_curvature_last = 0.0
       # Truthful shadow during the blip (see the inactive-path comment).
       self.bp_kappa_cmd = self.inputs.get_current_curvature(CS)
+      self._autotune_accum_dt = 0.0
+      self._autotune_dirty = False
       if self.autotuner is not None:
         self.autotuner.reset_episode()
       self.shared.precision_type = 1
@@ -446,17 +454,17 @@ class StarPilotFordController:
       # Lincoln Excite/Sport mode firms EPS rack response; add 5% on-center highway damping
       self.low_gain_calc *= 0.95
     if is_aviator:
-      # 2020 Aviator pinion-calibrated 3-point gain curve:
+      # 2020 Aviator slip-corrected 3-point gain curve (calibrated on 00000006 controlsState.curvature):
       # - Straights (<=0.0007): calm on-center damping
-      # - Gentle/highway curves (0.0025): eliminates +19%..+36% oversteer (curve cutting)
-      # - Sharp turns/ramps (>=0.006): boosts past Nexteer EPS roll-off (lifts 0.82..0.92 -> ~1.00)
+      # - Gentle/medium curves (0.0025): lifts 0.79x/0.88x -> ~1.00x so AutoTune centers near 1.00
+      # - Sharp turns/ramps (>=0.006): compensates Nexteer EPS roll-off without overshooting
       self.mid_gain_calc = interp(
         v_ego, [13.5, 26.82],
-        [(1.04 * self.low_speed_curv_factor), (0.86 * self.high_speed_curv_factor)]
+        [(1.22 * self.low_speed_curv_factor), (1.00 * self.high_speed_curv_factor)]
       )
       self.high_gain_calc = interp(
         v_ego, [13.5, 26.82],
-        [(1.55 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)]
+        [(1.48 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)]
       )
       self.curvature_factor = interp(
         abs(kappa_cmd), [0.0007, 0.0025, 0.006],
@@ -580,44 +588,64 @@ class StarPilotFordController:
       self.recovery_ramp_frames_left -= 1
       ramp_type = 3  # Immediate re-entry after recovery blip (FIH_LA_function)
     elif is_aviator and (chassis_drive_mode in (7, 8, 9) or
-                         (v_ego >= 22.0 and abs(kappa_cmd) <= 0.0005 and not self.lane_change and
+                         (v_ego >= 15.0 and abs(kappa_cmd) <= 0.0006 and not self.lane_change and
                           chassis_drive_mode not in (3, 4))):
-      ramp_type = 1  # Medium ramp on steady highway / Slippery mode (matches stock Aviator IPMA)
+      ramp_type = 1  # Medium ramp on steady cruising / Slippery mode (matches stock Aviator IPMA)
     else:
       ramp_type = 2  # Fast ramp in curves, lane changes, Excite mode, and low speed
 
     if self.autotuner is not None:
-      lane_error_m = None
-      if self._lane_centering_enabled and self.inputs.model is not None:
-        md = self.inputs.model
-        if len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and md.laneLineProbs[1] >= 0.7 and md.laneLineProbs[2] >= 0.7:
-          left_y = float(md.laneLines[1].y[0])
-          right_y = float(md.laneLines[2].y[0])
-          width = right_y - left_y
-          if 2.6 <= width <= 4.8:
-            lane_error_m = (left_y + right_y) * 0.5 + self._lane_center_offset_m
-      self.autotuner.observe(
-        dt=self._steer_dt,
-        lat_active=True,
-        v_ego=v_ego,
-        kappa_cmd=kappa_cmd,
-        measured_curvature=current_curvature,
-        lateral_delay_s=float(getattr(self.inputs, 'lateral_delay', 0.0)),
-        steering_pressed=bool(CS.out.steeringPressed),
-        steering_torque=float(CS.out.steeringTorque),
-        human_turn=False,
-        stall_blip=False,
-        pscm_lim=int(_pscm_lim),
-        hard_sat=bool(_in_hard_sat),
-        angle_rate_limited=bool(self.bp_angle_rate_limited),
-        deviation_limited=bool(self.shared.bp_curvature_deviation_limited),
-        lane_change=bool(self.lane_change),
-        eps_current_amps=float(getattr(CS, 'eps_current_amps', 0.0)),
-        chassis_drive_mode=chassis_drive_mode,
-        a_ego=float(CS.out.aEgo),
-        lane_centering_enabled=self._lane_centering_enabled,
-        lane_error_m=lane_error_m,
+      # Decimate to 20 Hz on 100 Hz cars to keep card's 10 ms real-time loop lightweight while
+      # latching any sub-frame override/saturation flag so anti-windup never misses a 10 ms event.
+      eps_amps_raw = float(getattr(CS, 'eps_current_amps', 0.0))
+      abs_amps = abs(eps_amps_raw)
+      self._autotune_dirty |= (
+        bool(CS.out.steeringPressed)
+        or int(_pscm_lim) != 0
+        or bool(_in_hard_sat)
+        or bool(self.bp_angle_rate_limited)
+        or bool(self.shared.bp_curvature_deviation_limited)
+        or abs(float(CS.out.steeringTorque)) >= 1.0
+        or (30.0 <= abs_amps < 135.0)
+        or abs(float(CS.out.aEgo)) >= 2.0
       )
+      self._autotune_accum_dt += self._steer_dt
+      if self._autotune_accum_dt >= 0.049:
+        obs_dt = self._autotune_accum_dt
+        dirty = self._autotune_dirty
+        self._autotune_accum_dt = 0.0
+        self._autotune_dirty = False
+        lane_error_m = None
+        if self._lane_centering_enabled and self.inputs.model is not None:
+          md = self.inputs.model
+          if len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and md.laneLineProbs[1] >= 0.5 and md.laneLineProbs[2] >= 0.5:
+            left_y = float(md.laneLines[1].y[0])
+            right_y = float(md.laneLines[2].y[0])
+            width = right_y - left_y
+            if 2.6 <= width <= 4.8:
+              lane_error_m = (left_y + right_y) * 0.5 + self._lane_center_offset_m
+        self.autotuner.observe(
+          dt=obs_dt,
+          lat_active=True,
+          v_ego=v_ego,
+          kappa_cmd=kappa_cmd,
+          measured_curvature=current_curvature,
+          lateral_delay_s=float(getattr(self.inputs, 'lateral_delay', 0.0)),
+          steering_pressed=bool(CS.out.steeringPressed),
+          steering_torque=float(CS.out.steeringTorque),
+          human_turn=False,
+          stall_blip=False,
+          pscm_lim=int(_pscm_lim),
+          hard_sat=bool(_in_hard_sat or dirty),
+          angle_rate_limited=bool(self.bp_angle_rate_limited),
+          deviation_limited=bool(self.shared.bp_curvature_deviation_limited),
+          lane_change=bool(self.lane_change),
+          eps_current_amps=eps_amps_raw,
+          chassis_drive_mode=chassis_drive_mode,
+          a_ego=float(CS.out.aEgo),
+          lane_centering_enabled=self._lane_centering_enabled,
+          lane_error_m=lane_error_m,
+        )
 
     return LateralResult(
       apply_curvature=0.0,

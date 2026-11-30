@@ -130,8 +130,8 @@ SPECS: dict[str, ParamSpec] = {
     default=1.5,          # 100% on StarPilot Galaxy Lane Centering Strength (0.015 per 1%)
     ui_min=0.5,
     ui_max=3.0,
-    auto_min=0.90,        # 60% floor
-    auto_max=2.10,        # 140% ceiling
+    auto_min=0.75,        # 50% floor
+    auto_max=1.95,        # 130% ceiling
     step=0.015,           # exact 1% step grid anchored at 0.0 (feature_settings_owner.py)
     max_update=0.075,     # max 5% step per event
     min_duration_s=6.0,
@@ -160,7 +160,7 @@ MAX_DELAY_S = 0.60                 # real 2020 Aviator LiveDelay measures ~0.42-
 LEARNING_RATE = 0.12               # damped exponential gain step per update
 LIVE_RAMP_RATE_PER_S = 0.02        # smooth in-memory factor transition (imperceptible)
 MANUAL_OVERRIDE_GRACE_S = 60.0     # pause adapting a key after manual Galaxy change
-PERSIST_INTERVAL_S = 30.0          # minimum seconds between disk writes per key
+PERSIST_INTERVAL_S = 120.0         # minimum seconds between disk writes per key (avoid flash fsync stalls)
 
 # Highway straightaway oscillation (ping-pong) detector
 OSC_WINDOW_S = 4.0
@@ -171,11 +171,12 @@ OSC_MIN_SPACING_S = 0.25
 # Lateral lane-position ping-pong & persistent drift detector (LaneCenteringStrength)
 LANE_MIN_VEGO_MPS = 13.5           # ~30 mph minimum for clean lane-position tuning
 LANE_MAX_CURV = 0.0020             # straights and gentle sweepers only
-LANE_PINGPONG_AMP_M = 0.12         # >= 12 cm alternating excursion past lane center
-LANE_PINGPONG_WINDOW_S = 8.0
-LANE_PINGPONG_MIN_REVERSALS = 4    # >= 4 alternating left/right swings in 8 s
+LANE_PINGPONG_AMP_M = 0.08         # >= 8 cm alternating excursion past lane center (catches 0.20 Hz hunting)
+LANE_PINGPONG_WINDOW_S = 14.0      # 4 half-cycles at 0.20 Hz (5 s period) take ~10 s
+LANE_PINGPONG_MIN_REVERSALS = 4    # >= 4 alternating left/right swings in 14 s
 LANE_PINGPONG_MIN_SPACING_S = 0.50
 LANE_PINGPONG_STEP_DOWN = -0.075   # -5% on Galaxy Lane Centering Strength
+LANE_DROPOUT_GRACE_S = 1.5         # hold reversal history across brief dashed-line dropouts
 LANE_DRIFT_ERR_M = 0.15            # persistent >= 15 cm off-center on one side
 LANE_DRIFT_DEADBAND_M = 0.08
 LANE_DRIFT_HOLD_S = 6.0            # sustained 6 s clean drift with zero ping-pong
@@ -248,6 +249,7 @@ class AviatorAngleAutoTuner:
     self._lane_osc_side: int = 0
     self._lane_osc_last_flip_t: float = -1e9
     self._lane_osc_reversals: deque[float] = deque(maxlen=16)
+    self._lane_dropout_s: float = 0.0
     self._lane_drift_side: int = 0
     self._lane_drift_s: float = 0.0
 
@@ -287,6 +289,7 @@ class AviatorAngleAutoTuner:
         self._osc_side = 0
         self._lane_osc_reversals.clear()
         self._lane_osc_side = 0
+        self._lane_dropout_s = 0.0
         self._lane_drift_side = 0
         self._lane_drift_s = 0.0
       self._enabled = enabled
@@ -376,27 +379,43 @@ class AviatorAngleAutoTuner:
       self._osc_reversals.clear()
       self._lane_osc_side = 0
       self._lane_osc_reversals.clear()
+      self._lane_dropout_s = 0.0
       self._lane_drift_side = 0
       self._lane_drift_s = 0.0
       self._prev_v_ego = None
 
   def _lookup_delayed(self, delay_s: float, dt: float) -> tuple[float, float, bool] | None:
-    if not self._history:
+    hist = self._history
+    n = len(hist)
+    if n == 0:
       return None
     tol = max(dt, 0.01)
     target_t = self._t - delay_s
-    if target_t < self._history[0][0] - tol:
+    if target_t < hist[0][0] - tol:
       return None
-    best = None
-    best_dt = 1e9
-    for t, kappa, v, lc in self._history:
-      diff = abs(t - target_t)
-      if diff < best_dt:
-        best_dt = diff
-        best = (kappa, v, lc)
-    if best is None or best_dt > tol * 1.5:
+    # O(1) direct index probe for uniform-cadence history, with O(log N) binary-search fallback.
+    guess = n - 1 - int(round(delay_s / max(dt, 1e-4)))
+    if 0 <= guess < n and abs(hist[guess][0] - target_t) <= tol * 0.6:
+      _, kappa, v, lc = hist[guess]
+      return (kappa, v, lc)
+    lo, hi = 0, n - 1
+    while lo < hi:
+      mid = (lo + hi) >> 1
+      if hist[mid][0] < target_t:
+        lo = mid + 1
+      else:
+        hi = mid
+    best_idx = lo
+    best_dt = abs(hist[lo][0] - target_t)
+    if lo > 0:
+      prev_dt = abs(hist[lo - 1][0] - target_t)
+      if prev_dt < best_dt:
+        best_dt = prev_dt
+        best_idx = lo - 1
+    if best_dt > tol * 1.5:
       return None
-    return best
+    _, kappa, v, lc = hist[best_idx]
+    return (kappa, v, lc)
 
   def _step_factor(self, key: str, delta: float, reason: str = "") -> bool:
     spec = SPECS[key]
@@ -514,6 +533,7 @@ class AviatorAngleAutoTuner:
         self._osc_reversals.clear()
         self._lane_osc_side = 0
         self._lane_osc_reversals.clear()
+        self._lane_dropout_s = 0.0
         self._lane_drift_side = 0
         self._lane_drift_s = 0.0
         return
@@ -524,10 +544,23 @@ class AviatorAngleAutoTuner:
         return
 
       # Lateral lane-position ping-pong & persistent drift auto-tuning (LaneCenteringStrength)
-      if (lane_centering_enabled and not lane_change and v_ego >= LANE_MIN_VEGO_MPS
-          and abs(kappa_cmd) <= LANE_MAX_CURV and lane_error_m is not None and math.isfinite(lane_error_m)):
+      lane_regime_ok = (lane_centering_enabled and not lane_change and v_ego >= LANE_MIN_VEGO_MPS
+                        and abs(kappa_cmd) <= LANE_MAX_CURV)
+      if lane_regime_ok and lane_error_m is not None and math.isfinite(lane_error_m):
+        self._lane_dropout_s = 0.0
         self._observe_lane_centering(lane_error_m, dt)
+      elif lane_regime_ok:
+        # Hold oscillation history across brief dashed/faded lane-line dropouts.
+        self._lane_dropout_s += dt
+        self._lane_drift_s = 0.0
+        self._lane_drift_side = 0
+        while self._lane_osc_reversals and (self._t - self._lane_osc_reversals[0]) > LANE_PINGPONG_WINDOW_S:
+          self._lane_osc_reversals.popleft()
+        if self._lane_dropout_s > LANE_DROPOUT_GRACE_S:
+          self._lane_osc_side = 0
+          self._lane_osc_reversals.clear()
       else:
+        self._lane_dropout_s = 0.0
         self._lane_osc_side = 0
         self._lane_osc_reversals.clear()
         self._lane_drift_side = 0
