@@ -208,6 +208,7 @@ class AviatorAngleAutoTuner:
     self._known_disk: dict[str, float] = {}
     self._last_persist_t: dict[str, float] = {}
     self._pending_writes: dict[str, float] = {}
+    self._last_reasons: dict[str, str] = {}
     self._buckets: dict[str, _BucketStats] = {}
 
     for key, spec in SPECS.items():
@@ -237,6 +238,25 @@ class AviatorAngleAutoTuner:
         self._osc_reversals.clear()
         self._osc_side = 0
       self._enabled = enabled
+
+  def load_initial(self, saved_values: dict[str, float]) -> None:
+    """Warm-load existing saved Params at startup without triggering a manual-edit grace pause."""
+    with self._lock:
+      for key, spec in SPECS.items():
+        if key not in saved_values:
+          continue
+        val = saved_values[key]
+        if not math.isfinite(val) or not spec.ui_min <= val <= spec.ui_max:
+          continue
+        val = round(float(val), 4)
+        self._targets[key] = val
+        self._live[key] = val
+        self._known_disk[key] = val
+        self._pending_writes.pop(key, None)
+
+  def get_last_reason(self, key: str) -> str:
+    with self._lock:
+      return self._last_reasons.get(key, "")
 
   def sync_saved(self, saved_values: dict[str, float]) -> None:
     """Sync from Params snapshot; detect external Galaxy edits immediately."""
@@ -322,7 +342,7 @@ class AviatorAngleAutoTuner:
       return None
     return best
 
-  def _step_factor(self, key: str, delta: float) -> bool:
+  def _step_factor(self, key: str, delta: float, reason: str = "") -> bool:
     spec = SPECS[key]
     current = self._targets[key]
     if current < spec.auto_min - 1e-6 or current > spec.auto_max + 1e-6:
@@ -334,6 +354,8 @@ class AviatorAngleAutoTuner:
       return False
     self._targets[key] = candidate
     self._buckets[key].last_update_t = self._t
+    if reason:
+      self._last_reasons[key] = reason
     if abs(candidate - self._known_disk[key]) > 1e-6:
       self._pending_writes[key] = candidate
     return True
@@ -482,7 +504,7 @@ class AviatorAngleAutoTuner:
       and self._t >= bucket.manual_grace_until
       and (self._t - bucket.last_update_t) >= spec.cooldown_s
     ):
-      self._step_factor(KEY_HIGH_DAMPENING, -spec.step)
+      self._step_factor(KEY_HIGH_DAMPENING, -spec.step, reason="oscillation")
       self._osc_reversals.clear()
       bucket.reset()
 
@@ -511,4 +533,4 @@ class AviatorAngleAutoTuner:
     delta = LEARNING_RATE * (desired - current)
     if abs(delta) < spec.step:
       delta = math.copysign(spec.step, delta)
-    self._step_factor(key, delta)
+    self._step_factor(key, delta, reason=f"gain_ratio={gain_ratio:.3f}")

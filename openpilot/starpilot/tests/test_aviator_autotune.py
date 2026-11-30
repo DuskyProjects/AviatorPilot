@@ -158,6 +158,29 @@ class AviatorAutoTuneTest(unittest.TestCase):
           chassis_drive_mode=3, dt=0.01)
     self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
 
+  def test_load_initial_warm_loads_without_grace_period_and_logs_reason(self):
+    tuner = AviatorAngleAutoTuner()
+    tuner.load_initial({KEY_LOW_SPEED: 1.08})
+    self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.08)
+    self.assertEqual(tuner.get_factor(KEY_LOW_SPEED), 1.08)
+    self.assertEqual(tuner.consume_pending_writes(), {})
+    # Immediate clean understeer adapts without waiting 60 s grace period
+    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, dt=0.01)
+    self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.08)
+    self.assertTrue(tuner.get_last_reason(KEY_LOW_SPEED).startswith("gain_ratio="))
+
+  def test_mark_persisted_survives_when_params_thread_is_sole_sync_owner(self):
+    tuner = AviatorAngleAutoTuner()
+    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, dt=0.01)
+    pending = tuner.consume_pending_writes()
+    self.assertIn(KEY_LOW_SPEED, pending)
+    _, new_val = pending[KEY_LOW_SPEED]
+    tuner.mark_persisted(KEY_LOW_SPEED, new_val)
+    # params_thread reads fresh disk right after commit -> matches new_val, no revert or grace
+    tuner.sync_saved({KEY_LOW_SPEED: new_val})
+    self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], new_val)
+    self.assertEqual(tuner.consume_pending_writes(), {})
+
 
 if __name__ == "__main__":
   unittest.main()

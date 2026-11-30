@@ -228,14 +228,18 @@ class CarController(CarControllerBase):
       accel_pitch_compensated = accel + accel_due_to_pitch
       if self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2:
         # Split brake pre-charge (-0.12) vs brake decel (-0.14) and release (-0.06) from BluePilot longitudinal_ext:
-        # eliminates initial brake tap and brake drag during coasting/re-acceleration.
-        if accel_pitch_compensated > -0.06 or not CC.longActive:
+        # eliminates initial brake tap and brake drag during coasting/re-acceleration, while keeping standstill
+        # hold firmly latched on uphill grades whenever stopping is active.
+        if not CC.longActive:
+          self.precharge_request = False
+          self.brake_request = False
+        elif not stopping and accel_pitch_compensated > -0.06:
           self.precharge_request = False
           self.brake_request = False
         else:
-          if accel_pitch_compensated < -0.12:
+          if stopping or accel_pitch_compensated < -0.12:
             self.precharge_request = True
-          if accel_pitch_compensated < -0.14:
+          if stopping or accel_pitch_compensated < -0.14:
             self.brake_request = True
         if self.brake_request:
           gas = CarControllerParams.INACTIVE_GAS

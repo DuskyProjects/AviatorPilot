@@ -91,6 +91,7 @@ class BluePilotInputs:
     self.auto_learn_enabled = False
     self.aviator_autotuner = None
     self._last_raw_factors: dict[str, bytes | None] = {}
+    self._latest_saved_factors: dict[str, float] = {}
     self.sm = messaging.SubMaster(["modelV2", "vehicleParameters", "lateralDelay"])
     self.frames = 0
     self.settings = []
@@ -120,7 +121,7 @@ class BluePilotInputs:
     ready = tuner.consume_pending_writes()
     if not ready:
       return
-    for key, (_, new_val) in ready.items():
+    for key, (old_val, new_val) in ready.items():
       expected = self._last_raw_factors.get(key)
       result = commit_exact(
         self.params,
@@ -134,6 +135,8 @@ class BluePilotInputs:
       if result.committed and result.verified:
         tuner.mark_persisted(key, new_val)
         self._last_raw_factors[key] = format_param(new_val)
+        reason = tuner.get_last_reason(key)
+        cloudlog.info(f"AviatorAutoTune persisted {key}: {old_val:.2f} -> {new_val:.2f}" + (f" ({reason})" if reason else ""))
 
   def read_settings(self):
     self.controller_choice, entries = self._read_settings()
@@ -174,6 +177,8 @@ class BluePilotInputs:
             pass
       if value is not None:
         entries.append(FrameInputs.Param(key, encode(value)))
+    if is_aviator and parsed_factors:
+      self._latest_saved_factors = dict(parsed_factors)
     if is_aviator and self.aviator_autotuner is not None:
       self.aviator_autotuner.set_enabled(auto_learn)
       if parsed_factors:
@@ -278,6 +283,10 @@ class FordBluePilotController(BluePilotLateral):
       self.starpilot_controller = self.angle if selected else None
     if self.inputs_source is not None:
       tuner = getattr(self.starpilot_controller, "autotuner", None) if selected else None
+      if tuner is not None and self.inputs_source.aviator_autotuner is not tuner:
+        tuner.load_initial(getattr(self.inputs_source, "_latest_saved_factors", {}))
+      if self.starpilot_controller is not None:
+        self.starpilot_controller._external_saved_sync = True
       self.inputs_source.aviator_autotuner = tuner
       if tuner is not None:
         tuner.set_enabled(bool(getattr(self.inputs_source, "auto_learn_enabled", False)))

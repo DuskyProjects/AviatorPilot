@@ -338,6 +338,8 @@ class LateralCurvExt:
       if not self.enable_lane_positioning_curv:
         path_offset_error_adj = 0.0
 
+      self.LC_PID_controller.i_rate = steer_dt
+      self.LC_PID_controller.i_unwind_rate = 0.3 * steer_dt
       path_angle_low_c = self.LC_PID_controller.update(path_offset_error_adj)
 
       if not self.enable_lane_positioning_curv:
@@ -385,7 +387,7 @@ class LateralCurvExt:
       else:
         ramp_type = 2  # Fast
       if is_aviator:
-        range_max = int(clip(round(CS.out.vEgoRaw) * 2, 12, 100))
+        range_max = int(clip(round(CS.out.vEgoRaw) * 2, 12, 60))
 
     else:
       # Lateral control off — zero everything

@@ -181,6 +181,7 @@ class StarPilotFordController:
     self.stall_measured_last: float | None = None
     self.angle_stall_blip_active = False
     self.recovery_ramp_frames_left = 0
+    self._external_saved_sync = False
     self.autotuner = AviatorAngleAutoTuner() if self._is_aviator else None
 
   def update_angle_params(self, params):
@@ -206,7 +207,7 @@ class StarPilotFordController:
       else:
         setattr(self, attr, default(key))
     if is_aviator and self.autotuner is not None:
-      if saved_feel:
+      if saved_feel and not self._external_saved_sync:
         self.autotuner.sync_saved(saved_feel)
       if self.autotuner.enabled:
         for attr, key in ANGLE_SETTINGS:
@@ -554,7 +555,7 @@ class StarPilotFordController:
       if CS.out.steeringPressed or abs(_stall_gap) < 0.5 * _STALL_GAP_MIN:
         self.stall_blip_count = 0  # episode over: the car is tracking again or the driver took it
 
-    range_max = int(clip(round(v_ego) * 2, 12, 100)) if is_aviator else 0
+    range_max = int(clip(round(v_ego) * 2, 12, 60)) if is_aviator else 0
     if is_aviator and self.recovery_ramp_frames_left > 0:
       self.recovery_ramp_frames_left -= 1
       ramp_type = 3  # Immediate re-entry after recovery blip (FIH_LA_function)

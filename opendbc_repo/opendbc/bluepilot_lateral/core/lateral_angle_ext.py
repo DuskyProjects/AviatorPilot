@@ -569,7 +569,7 @@ class LateralAngleExt:
         self.stall_blip_count = 0  # episode over: the car is tracking again or the driver took it
 
     ramp_type = 2
-    range_max = int(clip(round(v_ego) * 2, 12, 100)) if self._is_aviator else 0
+    range_max = int(clip(round(v_ego) * 2, 12, 60)) if self._is_aviator else 0
 
     return LateralResult(
       apply_curvature=0.0,
