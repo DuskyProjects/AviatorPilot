@@ -1,0 +1,77 @@
+"""Unit tests for Lincoln Aviator phase-lead conditioner and bounded closed-loop curvature micro-trim."""
+import math
+import unittest
+
+from openpilot.starpilot.car.ford.starpilot_controller import (
+  AviatorCurvatureMicroTrim,
+  AviatorLeadConditioner,
+)
+
+
+class AviatorControlUpgradesTest(unittest.TestCase):
+  def test_phase_lead_leads_curve_entry_and_has_zero_steady_state_bias(self):
+    cond = AviatorLeadConditioner(dt=0.01)
+    # Ramp 0 -> 0.003 over 0.4 s at 18 m/s
+    peak_lead = 0.0
+    out = 0.0
+    for i in range(250):
+      t = i * 0.01
+      target = 0.003 * min(1.0, t / 0.4)
+      out = cond.update(target, speed=18.0, bypass=False)
+      if 0.05 <= t <= 0.38:
+        peak_lead = max(peak_lead, out - target)
+    # During ramp, lead output should genuinely lead target without exceeding MAX_LEAD
+    self.assertGreater(peak_lead, 0.00025)
+    self.assertLessEqual(peak_lead, AviatorLeadConditioner.MAX_LEAD + 1e-9)
+    # At steady state (t = 2.5 s), output settles to exact target with zero bias
+    self.assertAlmostEqual(out, 0.003, places=6)
+
+  def test_phase_lead_clamps_step_spike_and_bypasses_at_low_speed(self):
+    cond = AviatorLeadConditioner(dt=0.01)
+    cond.update(0.0, speed=20.0)
+    # Huge discontinuous step -> lead delta must stay strictly <= MAX_LEAD
+    out = cond.update(0.020, speed=20.0)
+    self.assertLessEqual(out - cond._filt, AviatorLeadConditioner.MAX_LEAD + 1e-9)
+    # Low speed bypass (< 8 m/s) returns target unmodified
+    cond.reset()
+    self.assertEqual(cond.update(0.005, speed=5.0), 0.005)
+    self.assertEqual(cond.update(0.008, speed=5.0), 0.008)
+
+  def test_micro_trim_reduces_curve_understeer_within_strict_bounds(self):
+    trim = AviatorCurvatureMicroTrim(dt=0.01)
+    # Sustained 0.003 rad/m curve with 15% understeer (measured = 0.00255)
+    val = 0.0
+    for _ in range(400):  # 4.0 s @ 100 Hz
+      val = trim.update(0.003, 0.00255, v_ego=18.0, delay_s=0.44, clean=True)
+    # Should trim positively to help close understeer, strictly capped at 8% of 0.003 = 0.00024
+    self.assertGreater(val, 0.00015)
+    self.assertLessEqual(val, 0.08 * 0.003 + 1e-9)
+    self.assertLessEqual(val, AviatorCurvatureMicroTrim.MAX_ABS_TRIM + 1e-9)
+
+  def test_micro_trim_leaks_to_zero_on_straights_and_saturation(self):
+    trim = AviatorCurvatureMicroTrim(dt=0.01)
+    for _ in range(300):
+      trim.update(0.003, 0.0024, v_ego=18.0, delay_s=0.44, clean=True)
+    self.assertGreater(trim.trim, 0.00015)
+    # Return to straightaway (|kappa| < 0.0008): trim must decay smoothly near zero
+    for _ in range(300):
+      trim.update(0.0002, 0.0002, v_ego=18.0, delay_s=0.44, clean=True)
+    self.assertLess(abs(trim.trim), 0.00001)
+    # Saturation / unclean frame also decays trim (anti-windup)
+    for _ in range(300):
+      trim.update(0.003, 0.0024, v_ego=18.0, delay_s=0.44, clean=True)
+    before = trim.trim
+    for _ in range(100):
+      trim.update(0.003, 0.0010, v_ego=18.0, delay_s=0.44, clean=False)
+    self.assertLess(trim.trim, before * 0.25)
+
+  def test_micro_trim_caps_at_abs_limit_on_sharp_curves(self):
+    trim = AviatorCurvatureMicroTrim(dt=0.01)
+    for _ in range(500):
+      val = trim.update(0.010, 0.007, v_ego=14.0, delay_s=0.44, clean=True)
+    # 8% of 0.010 = 0.0008 > MAX_ABS_TRIM (0.00035) -> must clamp at 0.00035
+    self.assertLessEqual(val, AviatorCurvatureMicroTrim.MAX_ABS_TRIM + 1e-9)
+
+
+if __name__ == "__main__":
+  unittest.main()

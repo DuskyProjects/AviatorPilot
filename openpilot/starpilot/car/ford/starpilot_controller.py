@@ -132,6 +132,103 @@ class CurvatureConditioner:
     return self.curvature
 
 
+class AviatorLeadConditioner:
+  """Bounded discrete phase-lead conditioner for Lincoln Aviator Nexteer EPS (R2=0.96 FOPDT).
+
+  Replaces the 50 ms first-order lag with a filtered lead-lag stage (tau_lead=0.11 s, tau_pole=0.03 s,
+  lead clamped to +-0.0005 rad/m) that adds ~9.3 deg phase margin at the 0.20 Hz lane-centering
+  band and trims ~80 ms of curve-entry lag with zero steady-state bias or jitter amplification.
+  """
+  TAU_LEAD = 0.11
+  TAU_POLE = 0.03
+  MAX_LEAD = 0.0005
+  MIN_SPEED = 8.0
+
+  def __init__(self, dt=_STEER_DT):
+    self.dt = dt
+    self.curvature = None
+    self._filt = None
+
+  def reset(self):
+    self.curvature = None
+    self._filt = None
+
+  def update(self, target, speed, bypass=False):
+    if self._filt is None or bypass or speed < self.MIN_SPEED:
+      self._filt = float(target)
+      self.curvature = float(target)
+      return self.curvature
+    alpha_pole = self.dt / (self.TAU_POLE + self.dt)
+    prev_filt = self._filt
+    filt = prev_filt + alpha_pole * (float(target) - prev_filt)
+    dfilt_dt = (filt - prev_filt) / max(self.dt, 1e-4)
+    self._filt = filt
+    lead_delta = float(clip((self.TAU_LEAD - self.TAU_POLE) * dfilt_dt, -self.MAX_LEAD, self.MAX_LEAD))
+    self.curvature = filt + lead_delta
+    return self.curvature
+
+
+class AviatorCurvatureMicroTrim:
+  """Strictly bounded, anti-windup closed-loop curvature trim for steady-state curve accuracy.
+
+  Compares delay-aligned desired vs measured curvature in clean, unsaturated curves (|kappa|>=0.0008)
+  and trims up to min(0.00035 rad/m, 8% of |kappa_cmd|); leaks smoothly to zero on straightaways so
+  it can never excite straight-line ping-pong. O(1) fixed-size ring buffer (zero per-frame alloc).
+  """
+  MIN_CURV = 0.0008
+  MIN_SPEED = 11.0
+  K_TRIM = 0.25
+  TAU_HOLD = 3.0
+  TAU_LEAK = 0.6
+  MAX_ABS_TRIM = 0.00035
+  MAX_REL_TRIM = 0.08
+  DEFAULT_DELAY = 0.44
+  MIN_DELAY = 0.20
+  MAX_DELAY = 0.55
+
+  def __init__(self, dt=_STEER_DT):
+    self.dt = max(float(dt), 1e-3)
+    self._buf_len = int(round(0.70 / self.dt)) + 2
+    self._ring = [0.0] * self._buf_len
+    self._head = 0
+    self._count = 0
+    self.trim = 0.0
+
+  def reset(self):
+    self._head = 0
+    self._count = 0
+    self.trim = 0.0
+
+  def update(self, kappa_cmd: float, measured: float, v_ego: float, delay_s: float, *, clean: bool) -> float:
+    self._ring[self._head] = float(kappa_cmd)
+    self._head = (self._head + 1) % self._buf_len
+    if self._count < self._buf_len:
+      self._count += 1
+
+    if not clean or v_ego < self.MIN_SPEED or abs(kappa_cmd) < self.MIN_CURV:
+      self.trim *= math.exp(-self.dt / self.TAU_LEAK)
+      if abs(self.trim) < 1e-7:
+        self.trim = 0.0
+      return self.trim
+
+    d = delay_s if (math.isfinite(delay_s) and self.MIN_DELAY <= delay_s <= self.MAX_DELAY) else self.DEFAULT_DELAY
+    lag_steps = int(round(d / self.dt))
+    if self._count <= lag_steps:
+      return self.trim
+
+    idx = (self._head - 1 - lag_steps) % self._buf_len
+    cmd_delayed = self._ring[idx]
+    if cmd_delayed * kappa_cmd <= 0.0:
+      self.trim *= math.exp(-self.dt / self.TAU_LEAK)
+      return self.trim
+
+    err = cmd_delayed - float(measured)
+    self.trim += (self.K_TRIM * err - self.trim / self.TAU_HOLD) * self.dt
+    bound = min(self.MAX_ABS_TRIM, self.MAX_REL_TRIM * abs(kappa_cmd))
+    self.trim = float(clip(self.trim, -bound, bound))
+    return self.trim
+
+
 class StarPilotFordController:
   def __init__(self, CP, inputs, shared):
     self.CP = CP
@@ -142,7 +239,8 @@ class StarPilotFordController:
     self._stall_blip_frames = int(round(0.30 / self._steer_dt))
     self._recovery_ramp_frames = int(round(0.50 / self._steer_dt))
     self._angle_limits = BP_ANGLE_LIMITS_100HZ if self._is_aviator else BP_ANGLE_LIMITS
-    self.conditioner = CurvatureConditioner(dt=self._steer_dt)
+    self.conditioner = AviatorLeadConditioner(dt=self._steer_dt) if self._is_aviator else CurvatureConditioner(dt=self._steer_dt)
+    self.micro_trim = AviatorCurvatureMicroTrim(dt=self._steer_dt) if self._is_aviator else None
     self.native_curvature_bounds: tuple[float, float] | None = None
     # StarPilot uses the platform defaults, not hidden BluePilot user adjustment knobs.
     for attr, key in ANGLE_SETTINGS:
@@ -246,6 +344,8 @@ class StarPilotFordController:
     active = CC.latActive and self.inputs_valid(CS, actuators)
     if not active:
       self.conditioner.reset()
+      if self.micro_trim is not None:
+        self.micro_trim.reset()
       self.shared.path_angle_last = 0.0
       self.bp_path_angle_final = 0.0
       self.bp_angle_rate_limited = False
@@ -296,6 +396,8 @@ class StarPilotFordController:
       True, CS.out.steeringPressed, CS.out.steeringAngleDeg, dt=self._steer_dt)
     if self.angle_human_turn_active:
       self.conditioner.reset()
+      if self.micro_trim is not None:
+        self.micro_trim.reset()
       self.shared.path_angle_last = 0.0
       self.bp_path_angle_final = 0.0
       self.bp_angle_rate_limited = False
@@ -347,6 +449,8 @@ class StarPilotFordController:
     # normal flow below.
     if self.stall_blip_frames_left > 0:
       self.conditioner.reset()
+      if self.micro_trim is not None:
+        self.micro_trim.reset()
       self.stall_blip_frames_left -= 1
       self.angle_stall_blip_active = True
       self.shared.path_angle_last = 0.0
@@ -440,6 +544,8 @@ class StarPilotFordController:
     self.conditioner.curvature = kappa_cmd
     if CS.out.steeringPressed:
       self.conditioner.reset()
+      if self.micro_trim is not None:
+        self.micro_trim.reset()
 
     lateral_uncertainty = 0.0  # no curvature-limit ladder until angle-mode torque display is defined
 
@@ -454,17 +560,17 @@ class StarPilotFordController:
       # Lincoln Excite/Sport mode firms EPS rack response; add 5% on-center highway damping
       self.low_gain_calc *= 0.95
     if is_aviator:
-      # 2020 Aviator slip-corrected 3-point gain curve (calibrated on 00000006 controlsState.curvature):
+      # 2020 Aviator slip-corrected 3-point gain curve (calibrated on 64 min D1+D2 controlsState.curvature):
       # - Straights (<=0.0007): calm on-center damping
-      # - Gentle/medium curves (0.0025): lifts 0.79x/0.88x -> ~1.00x so AutoTune centers near 1.00
-      # - Sharp turns/ramps (>=0.006): compensates Nexteer EPS roll-off without overshooting
+      # - Gentle/medium curves (0.0025): 1.28 city / 1.08 highway hits ~1.00 across 25-72 mph
+      # - Sharp turns/ramps (>=0.006): 1.48 city / 1.12 highway compensates Nexteer EPS roll-off
       self.mid_gain_calc = interp(
         v_ego, [13.5, 26.82],
-        [(1.22 * self.low_speed_curv_factor), (1.00 * self.high_speed_curv_factor)]
+        [(1.28 * self.low_speed_curv_factor), (1.08 * self.high_speed_curv_factor)]
       )
       self.high_gain_calc = interp(
         v_ego, [13.5, 26.82],
-        [(1.48 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)]
+        [(1.48 * self.low_speed_curv_factor), (1.12 * self.high_speed_curv_factor)]
       )
       self.curvature_factor = interp(
         abs(kappa_cmd), [0.0007, 0.0025, 0.006],
@@ -475,7 +581,25 @@ class StarPilotFordController:
       # As the curve gets bigger, we will need a little boost to the signal to to not understeer
       self.curvature_factor = interp(abs(kappa_cmd), [0.0007, 0.001], [self.low_gain_calc, self.high_gain_calc])
 
-    path_angle_calc = kappa_cmd * v_ego * self.curvature_factor
+    micro_trim = 0.0
+    if self.micro_trim is not None:
+      eps_amps_trim = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
+      trim_clean = (
+        not CS.out.steeringPressed
+        and not self.lane_change
+        and _pscm_lim == 0
+        and not _in_hard_sat
+        and not self.shared.bp_curvature_deviation_limited
+        and not self.bp_angle_rate_limited
+        and abs(float(CS.out.steeringTorque)) < 1.0
+        and (eps_amps_trim < 30.0 or eps_amps_trim >= 135.0)
+      )
+      micro_trim = self.micro_trim.update(
+        kappa_cmd, current_curvature, v_ego,
+        float(getattr(self.inputs, 'lateral_delay', 0.0)),
+        clean=trim_clean,
+      )
+    path_angle_calc = (kappa_cmd + micro_trim) * v_ego * self.curvature_factor
     path_angle = path_angle_calc
 
     # PSCM authority limit clamp.

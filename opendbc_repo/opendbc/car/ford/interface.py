@@ -34,7 +34,13 @@ class CarInterface(CarInterfaceBase):
 
     ret.radarUnavailable = Bus.radar not in DBC[candidate]
     ret.steerControlType = structs.CarParams.SteerControlType.angle
-    ret.steerActuatorDelay = 0.05 if ret.flags & FordFlags.LKA_STEERING else 0.22
+    if ret.flags & FordFlags.LKA_STEERING:
+      ret.steerActuatorDelay = 0.05
+    elif candidate == CAR.LINCOLN_AVIATOR_MK2:
+      # System-ID on 64 min of real CD6 logs: 0.40s highway / 0.46s city total delay (lagd adds +0.20s -> 0.44s)
+      ret.steerActuatorDelay = 0.24
+    else:
+      ret.steerActuatorDelay = 0.22
     ret.steerLimitTimer = 1.0
     ret.steerAtStandstill = True
 
@@ -42,8 +48,10 @@ class CarInterface(CarInterfaceBase):
     if candidate == CAR.FORD_MUSTANG_MACH_E_MK1:
       ret.longitudinalTuning.kiV = [0.3]
     elif candidate == CAR.LINCOLN_AVIATOR_MK2:
-      # 3.0L TT V6 + 10R60 10-speed Reserve AWD: softer integral gain prevents low-speed surge
-      ret.longitudinalTuning.kiV = [0.35]
+      # 3.0L TT V6 + 10R60 10-speed Reserve AWD: soft 0.35 low-speed avoids stop-and-go surge,
+      # 0.55 highway keeps cruise & hill climbing crisp without 10th-gear droop.
+      ret.longitudinalTuning.kiBP = [10., 25.]
+      ret.longitudinalTuning.kiV = [0.35, 0.55]
     else:
       ret.longitudinalTuning.kiV = [0.5]
 
