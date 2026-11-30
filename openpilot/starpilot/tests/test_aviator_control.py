@@ -138,6 +138,86 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     f4 = bpi.update()
     self.assertIsNot(f4, f3)
 
+  def test_bluepilot_delphi_mrr_radar_holds_unavailable_for_33_frames_after_unfreeze(self):
+    from types import SimpleNamespace
+    from opendbc.car import structs
+    from opendbc.car.ford.radar_interface import (
+      DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES,
+      RadarInterface,
+    )
+
+    ri = object.__new__(RadarInterface)
+    ri.pts = {0: structs.RadarData.RadarPoint()}
+    ri.points = [[10.0, 0.0, 0.0]]
+    ri.clusters = []
+    ri.scan_index_invalid_cnt = 0
+    ri.radar_unavailable_cnt = 0
+    ri.prev_headerScanIndex = 0
+    ri.radar_unavailable_hold_frames = 0
+    vl = {"MRR_Header_InformationDetections": {"CAN_SCAN_INDEX": 0}, "MRR_Header_SensorCoverage": {"CAN_RANGE_COVERAGE": 42}}
+    ri.rcp = SimpleNamespace(vl=vl)
+
+    # 5 frozen scan-index frames (all 0) trigger radarUnavailableTemporary and arm 33-frame hold
+    for _ in range(5):
+      ret = structs.RadarData()
+      ri._update_delphi_mrr(ret)
+    self.assertTrue(ret.errors.radarUnavailableTemporary)
+    self.assertEqual(ri.radar_unavailable_hold_frames, DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES)
+
+    # Un-freeze scan index (1, 2, 3, 0, ...): must stay unavailable for all 33 hold frames
+    idx = 0
+    for step in range(DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES):
+      idx = (idx + 1) % 4
+      vl["MRR_Header_InformationDetections"]["CAN_SCAN_INDEX"] = idx
+      ret = structs.RadarData()
+      self.assertTrue(ri._update_delphi_mrr(ret))
+      self.assertTrue(ret.errors.radarUnavailableTemporary, f"dropped hold early at step {step}")
+    self.assertEqual(ri.radar_unavailable_hold_frames, 0)
+
+  def test_bluepilot_aviator_cluster_hud_clears_tja_nags_and_suppresses_missing_line(self):
+    from types import SimpleNamespace
+    from opendbc.car.ford import fordcan
+
+    captured = {}
+
+    class FakePacker:
+      def make_can_msg(self, name, bus, values):
+        captured[name] = dict(values)
+        return (0, b"", bus)
+
+    can_bus = SimpleNamespace(main=0)
+    cp = SimpleNamespace(carFingerprint="LINCOLN_AVIATOR_MK2", openpilotLongitudinalControl=True)
+    hud = SimpleNamespace(
+      leftLaneDepart=False, rightLaneDepart=False,
+      leftLaneVisible=True, rightLaneVisible=False,
+      leadVisible=True, leadDistanceBars=3,
+    )
+    stock_acc = {k: 0 for k in (
+      "HaDsply_No_Cs", "HaDsply_No_Cnt", "AccStopStat_D_Dsply", "AccTrgDist2_D_Dsply",
+      "AccStopRes_B_Dsply", "TjaWarn_D_Rq", "TjaMsgTxt_D_Dsply", "IaccLamp_D_Rq",
+      "AccMsgTxt_D2_Rq", "FcwDeny_B_Dsply", "FcwMemStat_B_Actl", "AccTGap_B_Dsply",
+      "CadsAlignIncplt_B_Actl", "AccFllwMde_B_Dsply", "CadsRadrBlck_B_Actl",
+      "CmbbPostEvnt_B_Dsply", "AccStopMde_B_Dsply", "FcwMemSens_D_Actl", "FcwMsgTxt_D_Rq",
+      "AccWarn_D_Dsply", "FcwVisblWarn_B_Rq", "FcwAudioWarn_B_Rq", "AccTGap_D_Dsply",
+      "AccMemEnbl_B_RqDrv", "FdaMem_B_Stat",
+    )}
+    stock_acc["TjaWarn_D_Rq"] = 4
+    stock_acc["TjaMsgTxt_D_Dsply"] = 1
+    fordcan.create_acc_ui_msg(FakePacker(), can_bus, cp, True, True, True, False, True, hud, stock_acc)
+    self.assertEqual(captured["ACCDATA_3"]["TjaWarn_D_Rq"], 0)
+    self.assertEqual(captured["ACCDATA_3"]["TjaMsgTxt_D_Dsply"], 0)
+    self.assertEqual(captured["ACCDATA_3"]["FcwVisblWarn_B_Rq"], 1)
+    self.assertEqual(captured["ACCDATA_3"]["FcwAudioWarn_B_Rq"], 1)
+
+    stock_lkas = {k: 0 for k in (
+      "FeatConfigIpmaActl", "FeatNoIpmaActl", "PersIndexIpma_D_Actl", "AhbcRampingV_D_Rq",
+      "LaDenyStats_B_Dsply", "CamraDefog_B_Req", "CamraStats_D_Dsply", "DasAlrtLvl_D_Dsply",
+      "DasStats_D_Dsply", "DasWarn_D_Dsply", "AhbHiBeam_D_Rq", "Passthru_63", "Passthru_48",
+    )}
+    fordcan.create_lkas_ui_msg(FakePacker(), can_bus, True, True, False, hud, stock_lkas, bp_per_line=True)
+    # Left visible (1) + Right suppressed (10) = 11
+    self.assertEqual(captured["IPMA_Data"]["LaActvStats_D_Dsply"], 11)
+
 
 if __name__ == "__main__":
   unittest.main()

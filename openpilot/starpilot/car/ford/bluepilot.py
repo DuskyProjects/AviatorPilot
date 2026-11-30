@@ -94,7 +94,8 @@ class BluePilotInputs:
     self.aviator_autotuner = None
     self._last_raw_factors: dict[str, bytes | None] = {}
     self._latest_saved_factors: dict[str, float] = {}
-    self.sm = messaging.SubMaster(["modelV2", "vehicleParameters", "lateralDelay"])
+    self.lead_one: tuple[float, float, float] | None = None
+    self.sm = messaging.SubMaster(["modelV2", "vehicleParameters", "lateralDelay", "radarState"])
     self.frames = 0
     self.settings = []
     self.unknown_keys = set()
@@ -214,6 +215,12 @@ class BluePilotInputs:
     self.frames += 1
 
     updated = getattr(self.sm, "updated", None)
+    if updated is None or updated.get("radarState", False):
+      if self.sm.seen.get("radarState", False):
+        lead = self.sm["radarState"].leadOne
+        self.lead_one = (float(lead.dRel), float(lead.vRel), float(lead.vLead)) if lead.status else None
+      else:
+        self.lead_one = None
     inputs_updated = True if updated is None else bool(
       updated["modelV2"] or updated["vehicleParameters"] or updated["lateralDelay"]
     )

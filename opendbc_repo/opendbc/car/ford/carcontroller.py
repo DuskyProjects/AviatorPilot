@@ -70,6 +70,8 @@ class CarController(CarControllerBase):
     self.anti_overshoot_curvature_last = 0
     self.accel = 0.0
     self.gas = 0.0
+    self.bp_speed_allow = False
+    self.bp_accel_last = 0.0
     self.brake_request = False
     self.precharge_request = False
     self.main_on_last = False
@@ -227,6 +229,35 @@ class CarController(CarControllerBase):
 
       accel_pitch_compensated = accel + accel_due_to_pitch
       if self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2:
+        # BluePilot 7.1 highway following smoother (50 mph engage / 45 mph release):
+        # Eliminates gas-brake rubber-banding behind highway traffic while preserving downhill braking.
+        v_mph = CS.out.vEgo * 2.23694
+        if v_mph > 50.0:
+          self.bp_speed_allow = True
+        elif v_mph < 45.0:
+          self.bp_speed_allow = False
+        lead = getattr(self.bluepilot_inputs, "lead_one", None) if self.bluepilot_inputs is not None else None
+        fcw_active = bool(fcw_alert or CS.out.stockFcw or CS.out.stockAeb)
+        if not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or stopping or fcw_active:
+          self.bp_accel_last = accel
+        elif self.bp_speed_allow and lead is not None:
+          d_rel, v_rel, v_lead = lead
+          if v_lead * 2.23694 > 40.0 and d_rel > 0.0:
+            headway_s = d_rel / max(CS.out.vEgo, 0.5)
+            ttc_s = (d_rel / -v_rel) if v_rel < 0.0 else 60.0
+            if v_rel < -0.1 and headway_s < 1.5 and gas > 0.0:
+              gas = 0.0
+            elif -0.1 <= v_rel <= 0.1 and gas > 0.0:
+              gas = min(gas, 0.2 + max(0.0, accel_due_to_pitch))
+            if ttc_s > 8.0 and headway_s > 0.5 and accel < self.bp_accel_last - 0.002:
+              accel = max(accel, self.bp_accel_last - 0.002)
+              if gas != CarControllerParams.INACTIVE_GAS:
+                gas = min(gas, accel)
+            accel_pitch_compensated = accel + accel_due_to_pitch
+          self.bp_accel_last = accel
+        else:
+          self.bp_accel_last = accel
+
         # Split brake pre-charge (-0.12) vs brake decel (-0.14) and release (-0.06) from BluePilot longitudinal_ext:
         # eliminates initial brake tap and brake drag during coasting/re-acceleration, while keeping standstill
         # hold firmly latched on uphill grades whenever stopping is active.
@@ -281,7 +312,10 @@ class CarController(CarControllerBase):
       send_ui = (self.main_on_last != main_on) or (self.lkas_enabled_last != ui_enabled) or (self.steer_alert_last != steer_alert)
       # send lkas ui msg at 1Hz or if ui state changes
       if (self.frame % CarControllerParams.LKAS_UI_STEP) == 0 or send_ui:
-        can_sends.append(fordcan.create_lkas_ui_msg(self.packer, self.CAN, main_on, ui_enabled, steer_alert, hud_control, CS.lkas_status_stock_values))
+        can_sends.append(fordcan.create_lkas_ui_msg(
+          self.packer, self.CAN, main_on, ui_enabled, steer_alert, hud_control, CS.lkas_status_stock_values,
+          bp_per_line=(self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2),
+        ))
 
       # send acc ui msg at 5Hz or if ui state changes
       if hud_control.leadDistanceBars != self.lead_distance_bars_last:

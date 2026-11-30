@@ -19,6 +19,7 @@ DELPHI_MRR_RADAR_MSG_COUNT = 64
 DELPHI_MRR_RADAR_RANGE_COVERAGE = {0: 42, 1: 164, 2: 45, 3: 175}  # scan index to detection range (m)
 DELPHI_MRR_MIN_LONG_RANGE_DIST = 30  # meters
 DELPHI_MRR_CLUSTER_THRESHOLD = 5  # meters, lateral distance and relative velocity are weighted
+DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES = 33  # BluePilot: ~1 s hold after Reverse -> Drive un-freeze
 STEER_ASSIST_DATA_ADDR = 0x3D7
 
 
@@ -109,6 +110,7 @@ class RadarInterface(RadarInterfaceBase):
     self.scan_index_invalid_cnt = 0
     self.radar_unavailable_cnt = 0
     self.prev_headerScanIndex = 0
+    self.radar_unavailable_hold_frames = 0  # BluePilot: CD6 Reverse -> Drive radar hold
     if CP.radarUnavailable:
       self.rcp = None
     elif self.radar == RADAR.DELPHI_ESR:
@@ -231,6 +233,17 @@ class RadarInterface(RadarInterfaceBase):
     self.prev_headerScanIndex = headerScanIndex
 
     if self.radar_unavailable_cnt >= 5:
+      self.pts.clear()
+      self.points.clear()
+      self.clusters.clear()
+      ret.errors.radarUnavailableTemporary = True
+      self.radar_unavailable_hold_frames = DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES
+      return True
+
+    # BluePilot: on CD6 Explorer/Aviator Delphi MRR, scan index un-freezes 0.6-0.9 s before valid
+    # detections return after Reverse -> Drive. Hold radarUnavailableTemporary to prevent glitches.
+    if self.radar_unavailable_hold_frames > 0:
+      self.radar_unavailable_hold_frames -= 1
       self.pts.clear()
       self.points.clear()
       self.clusters.clear()

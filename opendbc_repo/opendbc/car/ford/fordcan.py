@@ -208,6 +208,10 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
   values.update({
     "Tja_D_Stat": status,        # TJA status
   })
+  if CP.carFingerprint == "LINCOLN_AVIATOR_MK2":
+    # BluePilot: clear stock IPMA TJA warning/text so bus-2 camera nags never leak onto the Lincoln cluster.
+    values["TjaWarn_D_Rq"] = 0
+    values["TjaMsgTxt_D_Dsply"] = 0
 
   if CP.openpilotLongitudinalControl:
     values.update({
@@ -223,12 +227,14 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
   # Forwards FCW alert from IPMA
   if fcw_alert:
     values["FcwVisblWarn_B_Rq"] = 1  # FCW visible alert
+    if CP.carFingerprint == "LINCOLN_AVIATOR_MK2":
+      values["FcwAudioWarn_B_Rq"] = 1  # BluePilot: audible FCW warning alongside visual alert
 
   return packer.make_can_msg("ACCDATA_3", CAN.main, values)
 
 
 def create_lkas_ui_msg(packer, CAN: CanBus, main_on: bool, enabled: bool, steer_alert: bool, hud_control,
-                       stock_values: dict):
+                       stock_values: dict, bp_per_line: bool = False):
   """
   Creates a CAN message for the Ford IPC IPMA/LKAS status.
 
@@ -250,15 +256,21 @@ def create_lkas_ui_msg(packer, CAN: CanBus, main_on: bool, enabled: bool, steer_
   #
   # TODO: test suppress state
   if enabled:
-    lines = 0  # NoLeft_NoRight
-    if hud_control.leftLaneDepart:
-      lines += 4
-    elif hud_control.leftLaneVisible:
-      lines += 1
-    if hud_control.rightLaneDepart:
-      lines += 20
-    elif hud_control.rightLaneVisible:
-      lines += 5
+    if bp_per_line:
+      # BluePilot: render each lane line independently (Suppress=2/10 when a single line drops)
+      left = 4 if hud_control.leftLaneDepart else 1 if hud_control.leftLaneVisible else 2
+      right = 20 if hud_control.rightLaneDepart else 5 if hud_control.rightLaneVisible else 10
+      lines = left + right
+    else:
+      lines = 0  # NoLeft_NoRight
+      if hud_control.leftLaneDepart:
+        lines += 4
+      elif hud_control.leftLaneVisible:
+        lines += 1
+      if hud_control.rightLaneDepart:
+        lines += 20
+      elif hud_control.rightLaneVisible:
+        lines += 5
   elif main_on:
     lines = 0
   else:
