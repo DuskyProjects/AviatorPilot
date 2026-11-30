@@ -14,6 +14,7 @@
 
 bool ford_bp_lateral = false;  // SP safety-param bit 5: BP 4-signal lateral checks instead of stock
 bool ford_bp_pinion_curvature = false;
+bool ford_bp_100hz = false;    // LINCOLN_AVIATOR_MK2 (index 13): 100 Hz 0x3D3 cadence & 0x07E checksum
 const AngleSteeringParams *ford_bp_pinion_params = &ford_pinion_geometry[0];
 
 // BluePilot: per-platform geometry for pinion-angle -> curvature conversion (the optional
@@ -172,6 +173,22 @@ static inline bool ford_lmc_checks(int desired_curvature, int desired_curvature_
                                     // rt_angle_rate_limit_check() wiring starts consuming it.
   };
 
+  // Lincoln Aviator 100 Hz 0x3D3 cadence (exact 1/5 per-call mirror of 20 Hz limits, matching MM074A 10 ms RX)
+  static const AngleSteeringLimits FORD_PATH_ANGLE_LIMITS_100HZ = {
+    .max_angle = 1000,
+    .angle_deg_to_can = 2000,
+    .angle_rate_up_lookup = {
+      .x = {10., 15., 25.},
+      .y = {0.01122, 0.00867, 0.001836}
+    },
+    .angle_rate_down_lookup = {
+      .x = {10., 15., 25.},
+      .y = {0.01122, 0.00867, 0.001836}
+    },
+    .frequency = 100U,
+  };
+  const AngleSteeringLimits path_angle_limits = ford_bp_100hz ? FORD_PATH_ANGLE_LIMITS_100HZ : FORD_PATH_ANGLE_LIMITS;
+
   // PathOffset rate limits
   static const AngleSteeringLimits FORD_PATH_OFFSET_LIMITS = {
     .max_angle = 100,               // 1.0 meter in CAN units (100 * 0.01)
@@ -217,8 +234,8 @@ static inline bool ford_lmc_checks(int desired_curvature, int desired_curvature_
   // there only trims and amplifies wound-up curvature, never needs the wide range.
   float path_angle_min_phys = ford_bp_angle_mode_engaged ? FORD_DBC_PATH_ANGLE_MIN : FORD_PATH_ANGLE_MIN;
   float path_angle_max_phys = ford_bp_angle_mode_engaged ? FORD_DBC_PATH_ANGLE_MAX : FORD_PATH_ANGLE_MAX;
-  const float path_angle_min_scaled = path_angle_min_phys * FORD_PATH_ANGLE_LIMITS.angle_deg_to_can;
-  const float path_angle_max_scaled = path_angle_max_phys * FORD_PATH_ANGLE_LIMITS.angle_deg_to_can;
+  const float path_angle_min_scaled = path_angle_min_phys * path_angle_limits.angle_deg_to_can;
+  const float path_angle_max_scaled = path_angle_max_phys * path_angle_limits.angle_deg_to_can;
   int path_angle_min_can = (int)path_angle_min_scaled;
   int path_angle_max_can = (int)path_angle_max_scaled;
   violation |= (desired_path_angle < path_angle_min_can) || (desired_path_angle > path_angle_max_can);
@@ -244,7 +261,7 @@ static inline bool ford_lmc_checks(int desired_curvature, int desired_curvature_
   }
 
   // Check path angle rate of change limits
-  violation |= path_angle_cmd_checks(desired_path_angle, steer_control_enabled, FORD_PATH_ANGLE_LIMITS);
+  violation |= path_angle_cmd_checks(desired_path_angle, steer_control_enabled, path_angle_limits);
   FORD_BP_DBG("%s: 2. desired_path_angle violation: %d\n", dbg_prefix, (int)violation);
 
   // Check path offset rate of change limits
@@ -284,6 +301,26 @@ static inline bool ford_lmc_checks(int desired_curvature, int desired_curvature_
   .limit_lateral_acceleration = (limit_lateral_accel),                                           \
 }
 
+#define FORD_LIMITS_100HZ(limit_lateral_accel, max_curv_err) {                                   \
+  .base = {                                                                                      \
+    .max_curvature = 1000,          /* 0.02 curvature */                                         \
+    .curvature_to_can = 50000,      /* 1 / (2e-5) rad to can */                                  \
+    .frequency = 100U,              /* LateralMotionControl @ 100 Hz (Lincoln Aviator MM074A) */ \
+    .max_curvature_error = (max_curv_err),                                                       \
+    .curvature_error_min_speed = 10.0,  /* m/s */                                                \
+  },                                                                                             \
+  /* Exact 1/5 per-call mirror of 20 Hz tables; down table 1% looser than up */                  \
+  .curvature_rate_up_lookup = {                                                                  \
+    {5., 16., 25.},                                                                              \
+    {0.0005f, 0.00028f, 0.000036f}                                                               \
+  },                                                                                             \
+  .curvature_rate_down_lookup = {                                                                \
+    {5., 16., 25.},                                                                              \
+    {0.000505f, 0.0002828f, 0.00003636f}                                                         \
+  },                                                                                             \
+  .limit_lateral_acceleration = (limit_lateral_accel),                                           \
+}
+
 // BluePilot: LateralMotionControl (CAN) or LateralMotionControl2 (CAN FD) with BP lateral on. Both
 // messages carry the same four signals; ford_tx_hook decodes the raw values, and this converts them
 // to signed CAN units (physical = raw * scale - offset), picks the limit set for the message and the
@@ -293,6 +330,8 @@ static inline bool ford_bp_lmc_tx(bool canfd, unsigned int raw_curvature, unsign
   // static inside the one function that reads them (MISRA 8.9)
   static const FordBpCurvatureLimits FORD_BP_STEERING_LIMITS = FORD_LIMITS(false, 100);
   static const FordBpCurvatureLimits FORD_BP_STEERING_LIMITS_PINION = FORD_LIMITS(false, 150);
+  static const FordBpCurvatureLimits FORD_BP_STEERING_LIMITS_100HZ = FORD_LIMITS_100HZ(false, 100);
+  static const FordBpCurvatureLimits FORD_BP_STEERING_LIMITS_PINION_100HZ = FORD_LIMITS_100HZ(false, 150);
   static const FordBpCurvatureLimits FORD_CANFD_STEERING_LIMITS = FORD_LIMITS(true, 100);
   static const FordBpCurvatureLimits FORD_CANFD_STEERING_LIMITS_PINION = FORD_LIMITS(true, 150);
 
@@ -303,6 +342,10 @@ static inline bool ford_bp_lmc_tx(bool canfd, unsigned int raw_curvature, unsign
     limits = ford_bp_pinion_curvature ? &FORD_CANFD_STEERING_LIMITS_PINION : &FORD_CANFD_STEERING_LIMITS;
     inactive_curvature_rate = FORD_CANFD_INACTIVE_CURVATURE_RATE;
     dbg_prefix = "CANFD Out";
+  } else if (ford_bp_100hz) {
+    limits = ford_bp_pinion_curvature ? &FORD_BP_STEERING_LIMITS_PINION_100HZ : &FORD_BP_STEERING_LIMITS_100HZ;
+    inactive_curvature_rate = FORD_INACTIVE_CURVATURE_RATE;
+    dbg_prefix = "CAN Out";
   } else {
     limits = ford_bp_pinion_curvature ? &FORD_BP_STEERING_LIMITS_PINION : &FORD_BP_STEERING_LIMITS;
     inactive_curvature_rate = FORD_INACTIVE_CURVATURE_RATE;
@@ -337,6 +380,13 @@ static inline void ford_bp_lka_tx(const CANPacket_t *msg) {
 static inline void ford_bp_rx_hook(const CANPacket_t *msg) {
   // addr and bus compared directly, not with upstream's msg_matches, which not every host has
   if ((msg->addr == FORD_SteeringPinion_Data) && (msg->bus == FORD_MAIN_BUS) && ford_bp_pinion_curvature) {
+    // Nexteer T3T6 MM531A 0x07E StePinAn_No_Cs verification (Lincoln Aviator MK2)
+    if (ford_bp_100hz) {
+      const uint8_t expected_cs = (uint8_t)(0xFFU - (uint8_t)(msg->data[0] + msg->data[1] + ((msg->data[5] >> 4U) & 0xFU)));
+      if (msg->data[4] != expected_cs) {
+        return;
+      }
+    }
     // Signal: StePinComp_An_Est, 22|15@0+ (0.1,-1600) deg
     int angle_raw = ((msg->data[2] & 0x7FU) << 8) | msg->data[3];
     float pinion_angle_deg = ((float)angle_raw * 0.1f) - 1600.0f;
@@ -373,6 +423,7 @@ static inline bool ford_bp_init(uint16_t param_sp) {
   }
   ford_bp_pinion_curvature = pinion_enabled;
   ford_bp_pinion_params = pinion_enabled ? &ford_pinion_geometry[pinion_geometry_index] : &ford_pinion_geometry[0];
+  ford_bp_100hz = ford_bp_lateral && (pinion_geometry_index == FORD_PINION_GEOMETRY_AVIATOR_IDX);
 
   // start from a clean BP lateral state, as set_safety_hooks does for upstream's (desired_angle_last
   // etc.), so a re-init never checks against a previous session's commands. The angle-mode flag is

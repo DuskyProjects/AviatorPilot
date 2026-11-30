@@ -47,11 +47,11 @@ class ParamSpec:
   auto_max: float
   step: float
   max_update: float
-  min_samples: int
+  min_duration_s: float
   cooldown_s: float
   deadband_low: float
   deadband_high: float
-  min_energy: float
+  min_energy_s: float
 
 
 SPECS: dict[str, ParamSpec] = {
@@ -64,11 +64,11 @@ SPECS: dict[str, ParamSpec] = {
     auto_max=1.35,
     step=0.01,
     max_update=0.02,
-    min_samples=40,       # 2.0 s @ 20 Hz of clean low/mid-speed cornering
+    min_duration_s=2.0,   # 2.0 s of clean low/mid-speed cornering (cadence-independent)
     cooldown_s=15.0,
     deadband_low=0.96,
     deadband_high=1.04,
-    min_energy=40 * (0.0012 ** 2),
+    min_energy_s=2.0 * (0.0012 ** 2),
   ),
   KEY_HIGH_SPEED: ParamSpec(
     key=KEY_HIGH_SPEED,
@@ -79,11 +79,11 @@ SPECS: dict[str, ParamSpec] = {
     auto_max=1.35,
     step=0.01,
     max_update=0.02,
-    min_samples=40,       # 2.0 s @ 20 Hz of clean highway curves
+    min_duration_s=2.0,   # 2.0 s of clean highway curves
     cooldown_s=15.0,
     deadband_low=0.96,
     deadband_high=1.04,
-    min_energy=40 * (0.0010 ** 2),
+    min_energy_s=2.0 * (0.0010 ** 2),
   ),
   KEY_HIGH_DAMPENING: ParamSpec(
     key=KEY_HIGH_DAMPENING,
@@ -94,11 +94,11 @@ SPECS: dict[str, ParamSpec] = {
     auto_max=1.15,
     step=0.01,
     max_update=0.01,
-    min_samples=60,       # 3.0 s @ 20 Hz of clean highway straightaways
+    min_duration_s=3.0,   # 3.0 s of clean highway straightaways
     cooldown_s=15.0,
     deadband_low=0.93,
     deadband_high=1.06,
-    min_energy=60 * (0.00018 ** 2),
+    min_energy_s=3.0 * (0.00018 ** 2),
   ),
   KEY_LANE_CHANGE: ParamSpec(
     key=KEY_LANE_CHANGE,
@@ -109,16 +109,16 @@ SPECS: dict[str, ParamSpec] = {
     auto_max=1.35,
     step=0.05,
     max_update=0.05,
-    min_samples=30,       # 1.5 s @ 20 Hz of clean lane-change steering
+    min_duration_s=1.5,   # 1.5 s of clean lane-change steering
     cooldown_s=20.0,
     deadband_low=0.94,
     deadband_high=1.06,
-    min_energy=30 * (0.0005 ** 2),
+    min_energy_s=1.5 * (0.0005 ** 2),
   ),
 }
 
 # Cleanliness & timing constants
-STEER_DT = 0.05                    # 20 Hz Ford lateral tick
+STEER_DT = 0.05                    # default 20 Hz tick (observe() supports 100 Hz dt=0.01 seamlessly)
 ENGAGED_SETTLE_S = 1.5             # wait after engage/override before observing
 MIN_VEGO_MPS = 9.5                 # ~21 mph minimum for clean yaw/pinion curvature
 LOW_SPEED_MAX_MPS = 19.0           # ~42.5 mph upper edge of low-speed curve regime
@@ -126,6 +126,7 @@ HIGH_SPEED_MIN_MPS = 22.0          # ~49 mph lower edge of highway regime
 LANE_CHANGE_MIN_MPS = 15.0         # ~33.5 mph lower edge for lane-change tuning
 MAX_ACCEL_MPS2 = 2.0               # ignore hard braking / hard launches
 MAX_DRIVER_TORQUE_NM = 1.0         # ignore when hands exert >1 Nm on wheel
+MAX_EPS_CURRENT_AMPS = 30.0        # pause learning under high EPS motor current / near-thermal load
 DEFAULT_DELAY_S = 0.42             # lagd baseline (0.22 actuator + 0.20 estimator offset)
 MIN_DELAY_S = 0.15
 MAX_DELAY_S = 0.60                 # real 2020 Aviator LiveDelay measures ~0.42-0.49 s
@@ -163,24 +164,24 @@ def format_param(value: float) -> bytes:
 
 
 class _BucketStats:
-  __slots__ = ("count", "sum_cmd_meas", "sum_cmd_sq", "last_update_t", "manual_grace_until")
+  __slots__ = ("duration_s", "sum_cmd_meas_dt", "sum_cmd_sq_dt", "last_update_t", "manual_grace_until")
 
   def __init__(self) -> None:
-    self.count: int = 0
-    self.sum_cmd_meas: float = 0.0
-    self.sum_cmd_sq: float = 0.0
+    self.duration_s: float = 0.0
+    self.sum_cmd_meas_dt: float = 0.0
+    self.sum_cmd_sq_dt: float = 0.0
     self.last_update_t: float = -1e9
     self.manual_grace_until: float = -1e9
 
   def reset(self) -> None:
-    self.count = 0
-    self.sum_cmd_meas = 0.0
-    self.sum_cmd_sq = 0.0
+    self.duration_s = 0.0
+    self.sum_cmd_meas_dt = 0.0
+    self.sum_cmd_sq_dt = 0.0
 
-  def add(self, cmd: float, meas: float) -> None:
-    self.count += 1
-    self.sum_cmd_meas += cmd * meas
-    self.sum_cmd_sq += cmd * cmd
+  def add(self, cmd: float, meas: float, dt: float) -> None:
+    self.duration_s += dt
+    self.sum_cmd_meas_dt += cmd * meas * dt
+    self.sum_cmd_sq_dt += cmd * cmd * dt
 
 
 class AviatorAngleAutoTuner:
@@ -191,10 +192,11 @@ class AviatorAngleAutoTuner:
     self._t: float = 0.0
     self._engaged_s: float = 0.0
     self._prev_v_ego: float | None = None
+    self._last_drive_mode: int | None = None
     self._enabled: bool = True
 
-    # Delay-alignment command ring buffer: (t, kappa_cmd, v_ego, lane_change)
-    self._history: deque[tuple[float, float, float, bool]] = deque(maxlen=40)
+    # Delay-alignment command ring buffer: (t, kappa_cmd, v_ego, lane_change); 160 covers 1.6 s @ 100 Hz
+    self._history: deque[tuple[float, float, float, bool]] = deque(maxlen=160)
 
     # Straightaway oscillation tracker
     self._osc_side: int = 0
@@ -302,20 +304,21 @@ class AviatorAngleAutoTuner:
       self._osc_reversals.clear()
       self._prev_v_ego = None
 
-  def _lookup_delayed(self, delay_s: float) -> tuple[float, float, bool] | None:
+  def _lookup_delayed(self, delay_s: float, dt: float) -> tuple[float, float, bool] | None:
     if not self._history:
       return None
+    tol = max(dt, 0.01)
     target_t = self._t - delay_s
-    if target_t < self._history[0][0] - STEER_DT:
+    if target_t < self._history[0][0] - tol:
       return None
     best = None
     best_dt = 1e9
     for t, kappa, v, lc in self._history:
-      dt = abs(t - target_t)
-      if dt < best_dt:
-        best_dt = dt
+      diff = abs(t - target_t)
+      if diff < best_dt:
+        best_dt = diff
         best = (kappa, v, lc)
-    if best is None or best_dt > STEER_DT * 1.5:
+    if best is None or best_dt > tol * 1.5:
       return None
     return best
 
@@ -364,8 +367,10 @@ class AviatorAngleAutoTuner:
     angle_rate_limited: bool,
     deviation_limited: bool,
     lane_change: bool,
+    eps_current_amps: float = 0.0,
+    chassis_drive_mode: int = 0,
   ) -> None:
-    """Ingest one 20 Hz lateral frame and adapt Aviator angle factors if clean."""
+    """Ingest one lateral frame (20 Hz or 100 Hz) and adapt Aviator angle factors if clean."""
     if not (math.isfinite(dt) and dt > 0.0):
       return
     with self._lock:
@@ -378,23 +383,34 @@ class AviatorAngleAutoTuner:
         self._prev_v_ego = v_ego if math.isfinite(v_ego) else None
         return
 
-      if not all(math.isfinite(x) for x in (v_ego, kappa_cmd, measured_curvature, steering_torque)):
+      if not all(math.isfinite(x) for x in (v_ego, kappa_cmd, measured_curvature, steering_torque, eps_current_amps)):
         self._engaged_s = 0.0
         self._history.clear()
         self._prev_v_ego = None
         return
 
+      drive_mode_changed = (self._last_drive_mode is not None and chassis_drive_mode != self._last_drive_mode)
+      self._last_drive_mode = chassis_drive_mode
+      if drive_mode_changed:
+        self._engaged_s = 0.0
+        self._history.clear()
+        self._osc_side = 0
+        self._osc_reversals.clear()
+        for bucket in self._buckets.values():
+          bucket.reset()
+
       accel_est = 0.0 if self._prev_v_ego is None else abs(v_ego - self._prev_v_ego) / dt
       self._prev_v_ego = v_ego
 
-      # Any disengagement, driver intervention, saturation, or limit clip resets the
-      # clean-observation window so we never wind up against a physical wall.
+      # Any disengagement, driver intervention, saturation, high motor current, or limit clip
+      # resets the clean-observation window so we never wind up against a physical wall.
       clean_frame = (
         lat_active
         and not steering_pressed
         and not human_turn
         and not stall_blip
         and abs(steering_torque) < MAX_DRIVER_TORQUE_NM
+        and abs(eps_current_amps) < MAX_EPS_CURRENT_AMPS
         and pscm_lim == 0
         and not hard_sat
         and not angle_rate_limited
@@ -415,7 +431,7 @@ class AviatorAngleAutoTuner:
         return
 
       delay = lateral_delay_s if (math.isfinite(lateral_delay_s) and MIN_DELAY_S <= lateral_delay_s <= MAX_DELAY_S) else DEFAULT_DELAY_S
-      delayed = self._lookup_delayed(delay)
+      delayed = self._lookup_delayed(delay, dt)
       if delayed is None:
         return
       cmd_d, v_d, lc_d = delayed
@@ -425,24 +441,24 @@ class AviatorAngleAutoTuner:
       # 1. Active lane-change regime
       if lc_d and lane_change:
         if v_d >= LANE_CHANGE_MIN_MPS and abs_cmd >= 0.0005 and same_sign:
-          self._observe_gain_bucket(KEY_LANE_CHANGE, cmd_d, measured_curvature)
+          self._observe_gain_bucket(KEY_LANE_CHANGE, cmd_d, measured_curvature, dt)
         return
 
       # 2. Low/mid-speed curve regime (FordLowSpeedFactor_ang)
       if MIN_VEGO_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= 0.0012 and same_sign:
-        self._observe_gain_bucket(KEY_LOW_SPEED, cmd_d, measured_curvature)
+        self._observe_gain_bucket(KEY_LOW_SPEED, cmd_d, measured_curvature, dt)
         return
 
       # 3. High-speed curve regime (FordHighSpeedFactor_ang)
       if v_d >= HIGH_SPEED_MIN_MPS and abs_cmd >= 0.0010 and same_sign:
-        self._observe_gain_bucket(KEY_HIGH_SPEED, cmd_d, measured_curvature)
+        self._observe_gain_bucket(KEY_HIGH_SPEED, cmd_d, measured_curvature, dt)
         return
 
       # 4. High-speed straightaway / gentle curve regime (FordHighSpeedDampening_ang)
       if v_d >= HIGH_SPEED_MIN_MPS and 0.00015 <= abs_cmd <= 0.00065:
         self._observe_straight_oscillation(cmd_d, measured_curvature)
         if same_sign:
-          self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_d, measured_curvature)
+          self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_d, measured_curvature, dt)
 
   def _observe_straight_oscillation(self, cmd_d: float, meas: float) -> None:
     err = meas - cmd_d
@@ -470,18 +486,18 @@ class AviatorAngleAutoTuner:
       self._osc_reversals.clear()
       bucket.reset()
 
-  def _observe_gain_bucket(self, key: str, cmd_d: float, meas: float) -> None:
+  def _observe_gain_bucket(self, key: str, cmd_d: float, meas: float, dt: float) -> None:
     spec = SPECS[key]
     bucket = self._buckets[key]
     if self._t < bucket.manual_grace_until:
       return
-    bucket.add(cmd_d, meas)
-    if bucket.count < spec.min_samples or bucket.sum_cmd_sq < spec.min_energy:
+    bucket.add(cmd_d, meas, dt)
+    if bucket.duration_s < spec.min_duration_s or bucket.sum_cmd_sq_dt < spec.min_energy_s:
       return
     if (self._t - bucket.last_update_t) < spec.cooldown_s:
       return
 
-    gain_ratio = bucket.sum_cmd_meas / bucket.sum_cmd_sq
+    gain_ratio = bucket.sum_cmd_meas_dt / bucket.sum_cmd_sq_dt
     bucket.reset()
     if not math.isfinite(gain_ratio) or gain_ratio <= 0.25 or gain_ratio >= 4.0:
       return

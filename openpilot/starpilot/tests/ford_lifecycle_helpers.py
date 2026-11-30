@@ -149,7 +149,8 @@ def ford_joined(identity, alpha, hands_free, monkeypatch, record_property):
         def pinion_pump(count, **kwargs):
           for _ in range(count):
             pump(1, **kwargs)
-            native.rx('SteeringPinion_Data', {'StePinComp_An_Est': 0., 'StePinCompAnEst_D_Qf': 3, 'StePinAn_No_Cnt': native.tick % 16})
+            native.rx('SteeringPinion_Data', {'StePinComp_An_Est': 0., 'StePinCompAnEst_D_Qf': 3,
+                                              'StePinAn_No_Cnt': native.tick % 16, 'StePinAn_No_Cs': 0xFF - (native.tick % 16)})
         monkeypatch.setattr(native, 'pump', pinion_pump)
       # Real empty update registers lazily accessed parser messages before RX.
       # Card.controls_update owns CI initialization; no flag is assigned here.

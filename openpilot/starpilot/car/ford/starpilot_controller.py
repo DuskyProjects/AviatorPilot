@@ -25,7 +25,7 @@ from opendbc.bluepilot_lateral.core.lateral_curv_ext import LateralResult
 from opendbc.bluepilot_lateral.core.values_ext import (
   ANGLE_GAIN_CAN, ANGLE_GAIN_CANFD_BOF, ANGLE_GAIN_CANFD_BOF_CARS, ANGLE_GAIN_CANFD_SUV, ANGLE_GAIN_CANFD_SUV_CARS,
   ANGLE_GAIN_LINCOLN_AVIATOR, ANGLE_GAIN_LINCOLN_AVIATOR_CARS,
-  BP_ANGLE_LIMITS, LANE_CHANGE_FACTOR_BP, LANE_CHANGE_FACTOR_LOW,
+  BP_ANGLE_LIMITS, BP_ANGLE_LIMITS_100HZ, LANE_CHANGE_FACTOR_BP, LANE_CHANGE_FACTOR_LOW,
 )
 from opendbc.bluepilot_lateral.params.manifest import default, value
 from openpilot.starpilot.car.ford.aviator_autotune import AviatorAngleAutoTuner
@@ -79,8 +79,8 @@ _AVIATOR_FEEL_KEYS = frozenset((
 
 
 def _eps_steer_reactn_roc_limit(v_ego: float, opposing_tq: float, curvature_factor: float,
-                                steer_ratio: float, wheelbase: float) -> float:
-  """Max path_angle step (rad/call @ 20 Hz) that stays beneath Ford's SteerReactnLimr overrun wall."""
+                                steer_ratio: float, wheelbase: float, steer_dt: float = _STEER_DT) -> float:
+  """Max path_angle step (rad/call) that stays beneath Ford's SteerReactnLimr overrun wall."""
   v_kph = v_ego * 3.6
   vel_0 = float(interp(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_0NM))
   vel_2 = float(interp(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_2NM))
@@ -88,7 +88,8 @@ def _eps_steer_reactn_roc_limit(v_ego: float, opposing_tq: float, curvature_fact
   max_hw_vel_deg_s = max(5.0, float(interp(opposing_tq, (0.0, 2.0, 4.0), (vel_0, vel_2, vel_4))))
   denom = max(steer_ratio * wheelbase, 10.0)
   max_kappa_rate = math.radians(max_hw_vel_deg_s) / denom
-  return max(0.002, max_kappa_rate * max(v_ego, 1.0) * max(curvature_factor, 1.0) * _STEER_DT)
+  min_step = 0.002 * (steer_dt / _STEER_DT)
+  return max(min_step, max_kappa_rate * max(v_ego, 1.0) * max(curvature_factor, 1.0) * steer_dt)
 
 
 # the settings angle mode reads (params/manifest.py): (attribute, key)
@@ -107,7 +108,8 @@ ANGLE_SETTINGS = (
 class CurvatureConditioner:
   """Symmetric first-order smoothing with bounded request error and no integral."""
 
-  def __init__(self):
+  def __init__(self, dt=_STEER_DT):
+    self.dt = dt
     self.curvature = None
 
   def reset(self):
@@ -122,8 +124,9 @@ class CurvatureConditioner:
       self.curvature = target
     else:
       # A constant coefficient avoids treating each downward ripple as a curve exit.
-      # At 20 Hz, alpha=0.5 gives 50 ms low-frequency group delay before bounding.
-      filtered = previous + 0.5 * (target - previous)
+      # alpha = dt / (0.05 + dt) gives 50 ms low-frequency group delay (0.5 @ 20 Hz, 1/6 @ 100 Hz).
+      alpha = self.dt / (0.05 + self.dt)
+      filtered = previous + alpha * (target - previous)
       max_lag = 0.04 / speed_squared  # curvature * speed² request-error budget, not measured acceleration
       self.curvature = float(clip(filtered, target - max_lag, target + max_lag))
     return self.curvature
@@ -132,7 +135,14 @@ class CurvatureConditioner:
 class StarPilotFordController:
   def __init__(self, CP, inputs, shared):
     self.CP = CP
-    self.conditioner = CurvatureConditioner()
+    self._is_aviator = getattr(CP, 'carFingerprint', '') in ANGLE_GAIN_LINCOLN_AVIATOR_CARS
+    self._steer_step = 1 if self._is_aviator else CarControllerParams.STEER_STEP
+    self._steer_dt = self._steer_step * DT_CTRL
+    self._cadence_scale = self._steer_dt / _STEER_DT
+    self._stall_blip_frames = int(round(0.30 / self._steer_dt))
+    self._recovery_ramp_frames = int(round(0.50 / self._steer_dt))
+    self._angle_limits = BP_ANGLE_LIMITS_100HZ if self._is_aviator else BP_ANGLE_LIMITS
+    self.conditioner = CurvatureConditioner(dt=self._steer_dt)
     self.native_curvature_bounds: tuple[float, float] | None = None
     # StarPilot uses the platform defaults, not hidden BluePilot user adjustment knobs.
     for attr, key in ANGLE_SETTINGS:
@@ -171,8 +181,7 @@ class StarPilotFordController:
     self.stall_measured_last: float | None = None
     self.angle_stall_blip_active = False
     self.recovery_ramp_frames_left = 0
-    self.autotuner = (AviatorAngleAutoTuner()
-                      if getattr(CP, 'carFingerprint', '') in ANGLE_GAIN_LINCOLN_AVIATOR_CARS else None)
+    self.autotuner = AviatorAngleAutoTuner() if self._is_aviator else None
 
   def update_angle_params(self, params):
     """Keep platform gains; unlock angle feel factors on Lincoln Aviator while keeping StarPilot centering."""
@@ -277,7 +286,7 @@ class StarPilotFordController:
     # On release, no jump seed: path_angle_last is 0, so the normal flow below ramps the command
     # back in through the soft ROC -- generous at human-turn speeds.
     self.angle_human_turn_active = self.shared.human_turn_detector.update(
-      True, CS.out.steeringPressed, CS.out.steeringAngleDeg)
+      True, CS.out.steeringPressed, CS.out.steeringAngleDeg, dt=self._steer_dt)
     if self.angle_human_turn_active:
       self.conditioner.reset()
       self.shared.path_angle_last = 0.0
@@ -344,7 +353,7 @@ class StarPilotFordController:
       self.shared.precision_type = 1
       if self.stall_blip_frames_left <= 0:
         self.stall_blip_cooldown_s = _STALL_COOLDOWN_S
-        self.recovery_ramp_frames_left = _AVIATOR_RECOVERY_RAMP_FRAMES
+        self.recovery_ramp_frames_left = self._recovery_ramp_frames
       return LateralResult(
         apply_curvature=0.0,
         curvature_rate=0.0,
@@ -423,10 +432,16 @@ class StarPilotFordController:
 
     lateral_uncertainty = 0.0  # no curvature-limit ladder until angle-mode torque display is defined
 
+    is_aviator = self._is_aviator
+    chassis_drive_mode = int(getattr(CS, 'chassis_drive_mode', 0)) if is_aviator else 0
+
     # Speed-interpolated gain: at low speed both curves use 1.0; at high speed the params take effect.
     self.low_gain_calc = interp(
       v_ego, [13.5, 26.82], [1.0, (self.path_angle_gain_lowC_highV * self.user_dampening_factor)]
     )
+    if is_aviator and chassis_drive_mode in (3, 4):
+      # Lincoln Excite/Sport mode firms EPS rack response; add 5% on-center highway damping
+      self.low_gain_calc *= 0.95
     self.high_gain_calc = interp(v_ego, [13.5, 26.82], [(1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)])
 
     # As the curve gets bigger, we will need a little boost to the signal to to not understeer
@@ -442,14 +457,15 @@ class StarPilotFordController:
     # Hard saturation (_in_hard_sat): block increases AND rate-limit decreases to _PSCM_SAT_UNWIND_RATE.
     #   Without the decrease cap, model+planner drop path_angle at ~0.36 rad/s at a sharp apex,
     #   driving desired steering 30°+ ahead of actual while the PSCM is pinned, causing a snap when released.
+    _pscm_sat_unwind_rate = _PSCM_SAT_UNWIND_RATE * self._cadence_scale
     if _in_hard_sat:
       _last = self.shared.path_angle_last
       _last_mag = abs(_last)
       _curr_mag = abs(path_angle)
       if _curr_mag > _last_mag:  # magnitude growing — block
         path_angle = _last
-      elif _last_mag - _curr_mag > _PSCM_SAT_UNWIND_RATE:  # decreasing too fast — rate-limit
-        _limited_mag = _last_mag - _PSCM_SAT_UNWIND_RATE
+      elif _last_mag - _curr_mag > _pscm_sat_unwind_rate:  # decreasing too fast — rate-limit
+        _limited_mag = _last_mag - _pscm_sat_unwind_rate
         path_angle = float(_limited_mag if _last >= 0 else -_limited_mag)
     elif _pscm_lim >= 1:  # LimitClose (F150/non-angle-mode only): block increases only
       path_angle = float(clip(path_angle, -abs(self.shared.path_angle_last), abs(self.shared.path_angle_last)))
@@ -459,15 +475,15 @@ class StarPilotFordController:
     # Soft ROC limit — unconditional, slightly tighter than ford.h, applied before the
     # hardware bypass in ford.h is re-enabled.  Lets us observe whether the limit would
     # suppress control and tune it, while the PSCM still receives the clipped value.
-    # BluePilot: this strategy runs once per STEER_STEP (CarControllerParams.STEER_STEP=5), i.e.
-    # once every 5th 100Hz control tick = 20Hz, not every tick -- ported "verbatim from bp-sid-simple"
-    # (2026-06-13), which runs STEER_STEP=1 (true 100Hz, switched 2026-04-22). The y-values below are
-    # scaled x5 from the original [0.011, 0.011, 0.0085, 0.0018] to restore the same real-world rate
-    # (63/63/49/10 deg/s at v=9-10/15/25) on this branch's actual 20Hz cadence. See ford.h's
-    # FORD_PATH_ANGLE_LIMITS, which must mirror this scaling (x1.02 looser) to stay a true backstop.
-    _soft_roc = float(interp(v_ego, [9., 10., 15., 25.], [0.055, 0.055, 0.0425, 0.009]))
-    is_aviator = getattr(self.CP, 'carFingerprint', '') in ANGLE_GAIN_LINCOLN_AVIATOR_CARS
+    _soft_roc = float(interp(v_ego, [9., 10., 15., 25.], [0.055, 0.055, 0.0425, 0.009])) * self._cadence_scale
     if is_aviator:
+      if chassis_drive_mode in (7, 8, 9):
+        # Slippery / Deep Conditions: soften steering rate slightly for low-mu stability
+        _soft_roc *= 0.92
+      eps_amps = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
+      if eps_amps > 35.0:
+        # Predictive EPS motor-current guard: taper ROC smoothly before thermal/current wall
+        _soft_roc *= float(interp(eps_amps, [35.0, 60.0], [1.0, 0.5]))
       delta_req = path_angle - self.shared.path_angle_last
       opposing_tq = (max(0.0, -math.copysign(1.0, delta_req) * float(CS.out.steeringTorque))
                      if abs(delta_req) > 1e-6 else 0.0)
@@ -475,7 +491,8 @@ class StarPilotFordController:
         sr = float(getattr(self.CP, 'steerRatio', 16.8))
         wb = float(getattr(self.CP, 'wheelbase', 3.025))
         _soft_roc = min(_soft_roc, _eps_steer_reactn_roc_limit(
-          v_ego, max(opposing_tq, 2.0 if _pscm_lim == 3 else 0.0), self.curvature_factor, sr, wb))
+          v_ego, max(opposing_tq, 2.0 if _pscm_lim == 3 else 0.0), self.curvature_factor, sr, wb,
+          steer_dt=self._steer_dt))
     _path_angle_pre_roc = path_angle
     path_angle = float(clip(path_angle,
                             self.shared.path_angle_last - _soft_roc,
@@ -506,7 +523,7 @@ class StarPilotFordController:
     # ROC (apply_std_steer_angle_limits)? kappa_cmd is already error-clipped above (same clip
     # curvature mode applies), so only the rate-of-change portion remains to simulate here.
     _equiv_curv_rl = apply_std_steer_angle_limits(kappa_cmd, self.sim_curvature_last, v_ego,
-                                                  CS.out.steeringAngleDeg, CC.latActive, BP_ANGLE_LIMITS)
+                                                  CS.out.steeringAngleDeg, CC.latActive, self._angle_limits)
     self.bp_curvature_rate_limited = bool(abs(_equiv_curv_rl - kappa_cmd) > 1e-9)
     self.sim_curvature_last = float(_equiv_curv_rl)
 
@@ -515,7 +532,7 @@ class StarPilotFordController:
     # clip's tolerance while the clip was actually binding for _STALL_HOLD_S accumulated seconds.
     # Intermittent clip binding holds the accumulator; a closed gap or driver press
     # ends the recovery episode.
-    self.stall_blip_cooldown_s = max(0.0, self.stall_blip_cooldown_s - _STEER_DT)
+    self.stall_blip_cooldown_s = max(0.0, self.stall_blip_cooldown_s - self._steer_dt)
     _lat_ste_stat = getattr(CS, 'lat_ctl_ste_stat', 0) if getattr(CS, 'lat_ctl_telemetry_seen', False) else 0
     _eps_ramp_out = is_aviator and _lat_ste_stat == 3  # 0x417 LatCtlSte_D_Stat == RampOut
     _stall_gap = desired_curvature - current_curvature
@@ -526,10 +543,10 @@ class StarPilotFordController:
       if ((self.shared.bp_curvature_deviation_limited or _eps_ramp_out) and self.stall_blip_cooldown_s <= 0.0 and
           not steering_responding):
         # Closed-loop 0x417 RampOut telemetry triggers recovery in half the heuristic blind wait
-        self.stall_blip_hold_s += _STEER_DT * (2.0 if _eps_ramp_out else 1.0)
+        self.stall_blip_hold_s += self._steer_dt * (2.0 if _eps_ramp_out else 1.0)
       if (self.stall_blip_hold_s >= _STALL_HOLD_S and self.stall_blip_count < _STALL_MAX_BLIPS
           and abs(self.shared.path_angle_last) < _BLIP_MAX_PATH_ANGLE):
-        self.stall_blip_frames_left = _STALL_BLIP_FRAMES
+        self.stall_blip_frames_left = self._stall_blip_frames
         self.stall_blip_hold_s = 0.0
         self.stall_blip_count += 1
     else:
@@ -537,15 +554,20 @@ class StarPilotFordController:
       if CS.out.steeringPressed or abs(_stall_gap) < 0.5 * _STALL_GAP_MIN:
         self.stall_blip_count = 0  # episode over: the car is tracking again or the driver took it
 
+    range_max = int(clip(round(v_ego) * 2, 12, 100)) if is_aviator else 0
     if is_aviator and self.recovery_ramp_frames_left > 0:
       self.recovery_ramp_frames_left -= 1
       ramp_type = 3  # Immediate re-entry after recovery blip (FIH_LA_function)
+    elif is_aviator and (chassis_drive_mode in (7, 8, 9) or
+                         (v_ego >= 22.0 and abs(kappa_cmd) <= 0.0005 and not self.lane_change and
+                          chassis_drive_mode not in (3, 4))):
+      ramp_type = 1  # Medium ramp on steady highway / Slippery mode (matches stock Aviator IPMA)
     else:
-      ramp_type = 2
+      ramp_type = 2  # Fast ramp in curves, lane changes, Excite mode, and low speed
 
     if self.autotuner is not None:
       self.autotuner.observe(
-        dt=_STEER_DT,
+        dt=self._steer_dt,
         lat_active=True,
         v_ego=v_ego,
         kappa_cmd=kappa_cmd,
@@ -560,6 +582,8 @@ class StarPilotFordController:
         angle_rate_limited=bool(self.bp_angle_rate_limited),
         deviation_limited=bool(self.shared.bp_curvature_deviation_limited),
         lane_change=bool(self.lane_change),
+        eps_current_amps=float(getattr(CS, 'eps_current_amps', 0.0)),
+        chassis_drive_mode=chassis_drive_mode,
       )
 
     return LateralResult(
@@ -570,4 +594,5 @@ class StarPilotFordController:
       ramp_type=ramp_type,
       precision_type=self.shared.precision_type,
       lateralUncertainty=lateral_uncertainty,
+      range_max=range_max,
     )

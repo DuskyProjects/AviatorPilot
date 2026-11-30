@@ -122,12 +122,13 @@ class CarController(CarControllerBase):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
 
     ### lateral control ###
-    # send steer msg at 20Hz
+    # send steer msg at 20Hz (100Hz for Lincoln Aviator MK2 with BluePilot lateral, matching MM074A)
+    bp_steer_step = 1 if (bp_active and self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2) else CarControllerParams.STEER_STEP
     if (self.frame % CarControllerParams.STEER_STEP) == 0 and self.CP.flags & FordFlags.LKA_STEERING:
       # Preserve the stock LMC heartbeat without requesting lateral action.
       can_sends.append(fordcan.create_lat_ctl_msg(self.packer, self.CAN, False, 0., 0., 0., 0.,
                                                   stock_lmc=CS.lateral_motion_control))
-    elif bp_active and (self.frame % CarControllerParams.STEER_STEP) == 0:  # BluePilot
+    elif bp_active and (self.frame % bp_steer_step) == 0:  # BluePilot
       lat_sends, self.apply_curvature_last = self.bp.step_lateral(CC, CS, actuators, self.apply_curvature_last)
       can_sends.extend(lat_sends)
       self.lat_ui_owned |= CC.latActive

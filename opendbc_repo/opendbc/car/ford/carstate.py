@@ -44,6 +44,7 @@ class CarState(CarStateBase):
     self.lat_ctl_lim_stat = 0          # 0=None, 1=LimitClose, 2=LimitReached, 3=LimitWithDriverActive
     self.lat_ctl_ste_stat = 0          # 0=Unavailable, 1=Available, 2=ContLatCtrl, 3=RampOut, 4=Denied
     self.steer_drive_mode = 0          # 0x417 SelDrvMdeSte_D_Stat
+    self.chassis_drive_mode = 0        # 0x41E BrakeSysFeatures_3 SelDrvMdeChassis2_D_Rq
     self.lat_ctl_telemetry_seen = False
     self.eps_module_stat = 2           # 0x082 SteMdule_D_Stat (2=Normal_Op_Full_Assist)
     self.eps_current_amps = 0.0        # 0x082 SteMdule_I_Est
@@ -97,10 +98,11 @@ class CarState(CarStateBase):
       pinion = cp.vl["SteeringPinion_Data"]
       ret.steeringAngleDeg = pinion["StePinComp_An_Est"]
       # Passive Nexteer T3T6 0x07E checksum check (MM531A: ~(byte0 + byte1 + cnt) & 0xFF)
-      rel_raw = int(round((pinion["StePinRelInit_An_Sns"] + 3200.0) * 10.0)) & 0xFFFF
-      cnt_raw = int(pinion["StePinAn_No_Cnt"]) & 0xF
-      expected_cs = (~(((rel_raw >> 8) + (rel_raw & 0xFF) + cnt_raw) & 0xFF)) & 0xFF
-      self.pinion_checksum_valid = int(pinion["StePinAn_No_Cs"]) == expected_cs
+      if cp.ts_nanos["SteeringPinion_Data"]["StePinAn_No_Cs"] > 0:
+        rel_raw = int(round((pinion["StePinRelInit_An_Sns"] + 3200.0) * 10.0)) & 0xFFFF
+        cnt_raw = int(pinion["StePinAn_No_Cnt"]) & 0xF
+        expected_cs = (~(((rel_raw >> 8) + (rel_raw & 0xFF) + cnt_raw) & 0xFF)) & 0xFF
+        self.pinion_checksum_valid = int(pinion["StePinAn_No_Cs"]) == expected_cs
     epas = cp.vl["EPAS_INFO"]
     ret.steeringTorque = epas["SteeringColumnTorque"]
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > CarControllerParams.STEER_DRIVER_ALLOWANCE, 5)
@@ -137,6 +139,8 @@ class CarState(CarStateBase):
         self.la_act_deny = bool(lka3["LaActDeny_B_Actl"])
         self.la_hands_off = bool(lka3["LaHandsOff_B_Actl"])
         self.tja_hands_on_conf = bool(lka3["TjaHandsOnCnfdnc_B_Est"])
+      if "BrakeSysFeatures_3" in cp.ts_nanos and cp.ts_nanos["BrakeSysFeatures_3"]["SelDrvMdeChassis2_D_Rq"] > 0:
+        self.chassis_drive_mode = int(cp.vl["BrakeSysFeatures_3"]["SelDrvMdeChassis2_D_Rq"])
     if self.CP.flags & FordFlags.LKA_STEERING:
       self.lkas_available_ts_nanos = cp.ts_nanos["Lane_Assist_Data3_FD1"]["LaActAvail_D_Actl"]
       self.lkas_available = (self.lkas_available_ts_nanos > 0 and
@@ -269,8 +273,10 @@ class CarState(CarStateBase):
       pt_messages.append(("Lane_Assist_Data3_FD1", 30))
       cam_messages.append(("LateralMotionControl", 20))
     elif not (CP.flags & FordFlags.CANFD):
-      # Optional Classic CAN EPS telemetry (0x417 is event-driven + 1 Hz cyclic; math.nan avoids false timeouts)
+      # Optional Classic CAN EPS telemetry (0x417/0x41E are event-driven + 1 Hz cyclic; math.nan avoids false timeouts)
       pt_messages += [("TrailerAid_Data2", math.nan), ("Lane_Assist_Data3_FD1", math.nan)]
+      if "BrakeSysFeatures_3" in CANDBC(dbc_name).name_to_msg:
+        pt_messages.append(("BrakeSysFeatures_3", math.nan))
     gps = get_car_gps_config(CP)
     if gps is not None:
       pt_messages += [(name, float("nan")) for name in gps.messages]

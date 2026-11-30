@@ -16,11 +16,11 @@ from openpilot.starpilot.lateral.learning_preferences import read_preference as 
 from opendbc.bluepilot_lateral.core.values_ext import BP_LATERAL_PARAMS
 from opendbc.bluepilot_lateral.hosts.starpilot.lateral import BluePilotLateral, FrameInputs
 from opendbc.bluepilot_lateral.core.lateral_curv_ext import PrimaryLateralControl, MAX_LATERAL_ACCEL
-from opendbc.bluepilot_lateral.core.values_ext import BP_ANGLE_LIMITS
+from opendbc.bluepilot_lateral.core.values_ext import BP_ANGLE_LIMITS, BP_ANGLE_LIMITS_100HZ
 from opendbc.bluepilot_lateral.core.lateral_angle_ext import LateralAngleExt
 from opendbc.bluepilot_lateral.core.lateral_inputs import lateral_inputs_complete
 from opendbc.bluepilot_lateral.can.fordcan_ext import lat_ctl2_checksum, create_lat_ctl_msg, create_lat_ctl2_msg
-from opendbc.car.ford.values import CarControllerParams, FordFlags
+from opendbc.car.ford.values import CAR, CarControllerParams, FordFlags
 from opendbc.car.ford.aol import qualified as qualified_aol
 from opendbc.car import structs
 from opendbc.car.vehicle_model import calc_slip_factor
@@ -322,8 +322,9 @@ class FordBluePilotController(BluePilotLateral):
     if not self.CP.flags & (FordFlags.CANFD | FordFlags.NEW_PORT) and qualified_aol(self.CP, marked_only=True) and not self.lateral_active:
       # Inactive classic steering returns display ownership to the camera.
       frames = [(a, d, b) for a, d, b in frames if b != self.CAN.main or not quiet_cluster_display(a, d)]
+    steer_step = 1 if self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2 else CarControllerParams.STEER_STEP
     if (not self.starpilot_selected or self.curv.primary_lateral_control != PrimaryLateralControl.angle or
-        self.frame % CarControllerParams.STEER_STEP or self.frame % CarControllerParams.LKA_STEP):
+        self.frame % steer_step or self.frame % CarControllerParams.LKA_STEP):
       return frames
     lka, lmc = [], []
     steering_address = 0x3D6 if self.CP.flags & FordFlags.CANFD else 0x3D3
@@ -373,7 +374,8 @@ class FordBluePilotController(BluePilotLateral):
             packets[index] = create_lat_ctl_msg(self.packer, self.CAN, True, 3, 1, 0., 0., 0., 0.)
           return packets, 0.
       return packets, applied
-    delta = float(np.interp(state.vEgoRaw, *BP_ANGLE_LIMITS.ANGLE_RATE_LIMIT_DOWN))
+    angle_limits = BP_ANGLE_LIMITS_100HZ if self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2 else BP_ANGLE_LIMITS
+    delta = float(np.interp(state.vEgoRaw, *angle_limits.ANGLE_RATE_LIMIT_DOWN))
     # Rejoin the measured band with the library's existing unwind rate.
     target = float(np.clip(applied, low, high))
     corrected = float(np.clip(target, apply_curvature_last - delta, apply_curvature_last + delta))

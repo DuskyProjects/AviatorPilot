@@ -50,7 +50,8 @@ def test_path_angle_near_encoding_bounds_keeps_direction_and_passes_native(car, 
         ('EngBrakeData', {'BpedDrvAppl_D_Actl': 1, 'CcStat_D_Actl': 5}),
       ]
       if pinion:
-        messages.append(('SteeringPinion_Data', {'StePinComp_An_Est': 0., 'StePinCompAnEst_D_Qf': 3, 'StePinAn_No_Cnt': frame % 16}))
+        messages.append(('SteeringPinion_Data', {'StePinComp_An_Est': 0., 'StePinCompAnEst_D_Qf': 3,
+                                                 'StePinAn_No_Cnt': frame % 16, 'StePinAn_No_Cs': 0xFF - (frame % 16)}))
       for name, fields in messages:
         if name in ('BrakeSysFeatures', 'EngVehicleSpThrottle2') and frame % 2:
           continue

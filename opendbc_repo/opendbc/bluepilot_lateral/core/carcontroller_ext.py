@@ -202,7 +202,8 @@ class BluePilotLateral:
     else:
       can_sends.append(fordcan_ext.create_lat_ctl_msg(
         self.packer, self.CAN, lat_active, lat.ramp_type, lat.precision_type,
-        -lat.path_offset, -lat.path_angle, -lat.apply_curvature, -lat.curvature_rate
+        -lat.path_offset, -lat.path_angle, -lat.apply_curvature, -lat.curvature_rate,
+        range_max=getattr(lat, 'range_max', 0)
       ))
     return can_sends, apply_curvature
 

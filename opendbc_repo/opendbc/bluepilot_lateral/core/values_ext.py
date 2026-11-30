@@ -85,11 +85,14 @@ def ford_safety_param(CP: structs.CarParams, params_dict: dict[str, str]) -> int
     # The pinion-sourced measurement is a BP lateral feature: its wider error band and the
     # Python side's yaw-vs-pinion handling only line up on the BP path, so it is off whenever
     # BP lateral is off (ford_bp_init enforces the same on the panda).
+    geometry_index = FORD_PINION_GEOMETRY_INDEX.get(CP.carFingerprint)
     steer_angle_curvature = bp_lateral and startup_value(params_dict, "FordPrefSteerAngleCurvature")
-    if steer_angle_curvature:
-      geometry_index = FORD_PINION_GEOMETRY_INDEX.get(CP.carFingerprint)
-      if geometry_index is not None:
-        bits |= FordSafetyFlagsSP.STEER_ANGLE_CURVATURE | (geometry_index << FORD_PINION_GEOMETRY_SHIFT)
+    if steer_angle_curvature and geometry_index is not None:
+      bits |= FordSafetyFlagsSP.STEER_ANGLE_CURVATURE | (geometry_index << FORD_PINION_GEOMETRY_SHIFT)
+    elif bp_lateral and CP.carFingerprint == "LINCOLN_AVIATOR_MK2" and geometry_index is not None:
+      # Encode Aviator's geometry index without STEER_ANGLE_CURVATURE so Panda activates 100 Hz 0x3D3 limits
+      # while keeping stock yaw curvature unless FordPrefSteerAngleCurvature is enabled.
+      bits |= geometry_index << FORD_PINION_GEOMETRY_SHIFT
   return bits
 
 
@@ -121,6 +124,11 @@ BP_ANGLE_LIMITS = AngleSteeringLimits(
   0.02,  # Max curvature for steering command, m^-1
   _BP_ANGLE_RATE_UP,
   _BP_ANGLE_RATE_DOWN,
+)
+BP_ANGLE_LIMITS_100HZ = AngleSteeringLimits(
+  0.02,
+  ([5, 16, 25], [0.0005, 0.00024, 0.000016]),
+  ([5, 16, 25], [0.0005, 0.00028, 0.000036]),
 )
 
 

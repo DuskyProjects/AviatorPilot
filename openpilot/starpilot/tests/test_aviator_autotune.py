@@ -16,14 +16,14 @@ from openpilot.starpilot.car.ford.aviator_autotune import (
 
 
 def _feed(tuner: AviatorAngleAutoTuner, *, seconds: float, v_ego: float, cmd_fn, meas_fn,
-          delay_s: float = 0.25, lane_change: bool = False, **overrides):
-  steps = int(round(seconds / STEER_DT))
+          delay_s: float = 0.25, lane_change: bool = False, dt: float = STEER_DT, **overrides):
+  steps = int(round(seconds / dt))
   for i in range(steps):
-    t = i * STEER_DT
+    t = i * dt
     cmd = cmd_fn(t)
     meas = meas_fn(t)
     kwargs = dict(
-      dt=STEER_DT,
+      dt=dt,
       lat_active=True,
       v_ego=v_ego,
       kappa_cmd=cmd,
@@ -38,6 +38,8 @@ def _feed(tuner: AviatorAngleAutoTuner, *, seconds: float, v_ego: float, cmd_fn,
       angle_rate_limited=False,
       deviation_limited=False,
       lane_change=lane_change,
+      eps_current_amps=2.0,
+      chassis_drive_mode=0,
     )
     kwargs.update(overrides)
     tuner.observe(**kwargs)
@@ -125,6 +127,36 @@ class AviatorAutoTuneTest(unittest.TestCase):
     _feed(tuner, seconds=5.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025)
     self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
     self.assertEqual(tuner.consume_pending_writes(), {})
+
+  def test_100hz_cadence_and_real_aviator_delay_matches_20hz(self):
+    tuner_20 = AviatorAngleAutoTuner()
+    tuner_100 = AviatorAngleAutoTuner()
+    _feed(tuner_20, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, delay_s=0.45, dt=0.05)
+    _feed(tuner_100, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, delay_s=0.45, dt=0.01)
+    self.assertGreater(tuner_100.get_targets()[KEY_LOW_SPEED], 1.0)
+    self.assertEqual(tuner_100.get_targets()[KEY_LOW_SPEED], tuner_20.get_targets()[KEY_LOW_SPEED])
+
+  def test_high_eps_current_blocks_learning_anti_windup(self):
+    tuner = AviatorAngleAutoTuner()
+    _feed(tuner, seconds=5.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025,
+          eps_current_amps=35.0, dt=0.01)
+    self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+    self.assertEqual(tuner.consume_pending_writes(), {})
+
+  def test_drive_mode_change_resets_episode_without_mixing(self):
+    tuner = AviatorAngleAutoTuner()
+    # 1.8 s in Conserve (2) — below 2.0 s bucket threshold after 1.5 s settle
+    _feed(tuner, seconds=3.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025,
+          chassis_drive_mode=2, dt=0.01)
+    self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+    # Switch to Excite (3) for 1.8 s — episode resets so combined 3.6 s does NOT mix modes
+    _feed(tuner, seconds=3.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025,
+          chassis_drive_mode=3, dt=0.01)
+    self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+    # Staying in Excite (3) for another 2.0 s cleanly adapts
+    _feed(tuner, seconds=2.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025,
+          chassis_drive_mode=3, dt=0.01)
+    self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
 
 
 if __name__ == "__main__":

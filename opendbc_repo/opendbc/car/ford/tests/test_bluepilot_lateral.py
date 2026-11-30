@@ -115,7 +115,8 @@ def test_every_steering_frame_passes_panda_safety(car, startup, angle):
         rx("EngBrakeData", {"BpedDrvAppl_D_Actl": 1, "CcStat_D_Actl": 5})
         rx("Steering_Data_FD1", {})
       if bits & FordSafetyFlagsSP.STEER_ANGLE_CURVATURE:
-        rx("SteeringPinion_Data", {"StePinComp_An_Est": angle_deg, "StePinCompAnEst_D_Qf": 3, "StePinAn_No_Cnt": frame % 16})
+        rx("SteeringPinion_Data", {"StePinComp_An_Est": angle_deg, "StePinCompAnEst_D_Qf": 3,
+                                   "StePinAn_No_Cnt": frame % 16, "StePinAn_No_Cs": 0xFF - (frame % 16)})
 
       cs = structs.CarState(vEgo=SPEED, vEgoRaw=SPEED, yawRate=-curvature * SPEED, steeringAngleDeg=angle_deg,
                             canValid=True, gearShifter=structs.CarState.GearShifter.drive)

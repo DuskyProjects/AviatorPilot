@@ -62,7 +62,8 @@ def native_run(identity, direction, *, ordered, invalid_shadow=False, withdraw=F
         rx('EngBrakeData', {'BpedDrvAppl_D_Actl': 1, 'CcStat_D_Actl': 5})
         rx('Steering_Data_FD1', {})
       angle = direction * (30. - .5 * max(0, min(frame - 24, 6)))
-      rx('SteeringPinion_Data', {'StePinComp_An_Est': angle, 'StePinCompAnEst_D_Qf': 3, 'StePinAn_No_Cnt': frame % 16})
+      rx('SteeringPinion_Data', {'StePinComp_An_Est': angle, 'StePinCompAnEst_D_Qf': 3,
+                                 'StePinAn_No_Cnt': frame % 16, 'StePinAn_No_Cs': 0xFF - (frame % 16)})
       controller.bp.observe_can([(0, received)])
       cs = structs.CarState(vEgo=30., vEgoRaw=30., steeringAngleDeg=angle, canValid=True,
                             gearShifter=structs.CarState.GearShifter.drive)
@@ -120,7 +121,8 @@ def test_current_shadow_prevents_coincident_native_refusal_without_extra_packets
   assert previous == [(30, address)]
   assert not current, current
   assert Counter(traffic) == Counter(old_traffic)
-  assert changes and all(frame % 15 == 0 for frame in changes)
+  coincident = 3 if identity == CAR.LINCOLN_AVIATOR_MK2 else 15
+  assert changes and all(frame % coincident == 0 for frame in changes)
 
 
 @pytest.mark.parametrize('negative', ['shadow', 'permission'])

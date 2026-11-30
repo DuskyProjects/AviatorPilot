@@ -52,7 +52,8 @@ def create_lka_msg(packer, CAN: CanBus, lat_active: bool, hud_control,
 
 
 def create_lat_ctl_msg(packer, CAN: CanBus, lat_active: bool, ramp_type: int, precision_type: int,
-                       path_offset: float, path_angle: float, curvature: float, curvature_rate: float):
+                       path_offset: float, path_angle: float, curvature: float, curvature_rate: float,
+                       range_max: int = 0):
   """
   Creates a CAN message for the Ford TJA/LCA Command (non-CAN FD).
 
@@ -65,10 +66,11 @@ def create_lat_ctl_msg(packer, CAN: CanBus, lat_active: bool, ramp_type: int, pr
     c2 (curvature): curvature of the centerline (positive is left)
     c3 (curvature_rate): rate of change of curvature
 
-  Frequency is 20Hz.
+  Frequency is 20Hz (100Hz on Lincoln Aviator MK2).
   """
+  rng = max(0, min(126, int(range_max))) if lat_active else 0
   values = {
-    "LatCtlRng_L_Max": 0,                       # Unknown [0|126] meter
+    "LatCtlRng_L_Max": rng,                     # Preview horizon [0|126] meter (2 m resolution)
     "HandsOffCnfm_B_Rq": 0,                     # Unknown: 0=Inactive, 1=Active [0|1]
     "LatCtl_D_Rq": 1 if lat_active else 0,      # Mode: 0=None, 1=ContinuousPathFollowing, 2=InterventionLeft,
                                                  #       3=InterventionRight, 4-7=NotUsed [0|7]

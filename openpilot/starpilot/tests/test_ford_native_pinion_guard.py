@@ -73,7 +73,7 @@ def test_pinion_guard_preserves_host_and_native_bounds(car, speed, sign, ratio, 
         rx('EngBrakeData', {'BpedDrvAppl_D_Actl': 1, 'CcStat_D_Actl': 5})
         rx('Steering_Data_FD1', {})
       rx('SteeringPinion_Data', {'StePinComp_An_Est': sign * 30., 'StePinCompAnEst_D_Qf': 3,
-                                'StePinAn_No_Cnt': frame % 16})
+                                'StePinAn_No_Cnt': frame % 16, 'StePinAn_No_Cs': 0xFF - (frame % 16)})
       controller.bp.observe_can([(0, frames)])
       if frame >= 6 and hasattr(controller.bp, 'native_pinion_model'):
         assert min(controller.bp.measured_history) == safety.get_curvature_meas_min()
