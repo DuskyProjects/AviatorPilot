@@ -72,6 +72,72 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     # 8% of 0.010 = 0.0008 > MAX_ABS_TRIM (0.00035) -> must clamp at 0.00035
     self.assertLessEqual(val, AviatorCurvatureMicroTrim.MAX_ABS_TRIM + 1e-9)
 
+  def test_bluepilot_inputs_caches_frame_between_20hz_updates_and_preserves_staleness_check(self):
+    from types import SimpleNamespace
+    from openpilot.starpilot.car.ford.bluepilot import BluePilotInputs, SETTINGS_REFRESH_FRAMES
+
+    class FakeSM:
+      def __init__(self):
+        self.seen = {"modelV2": True, "vehicleParameters": True, "lateralDelay": True}
+        self.updated = {"modelV2": True, "vehicleParameters": True, "lateralDelay": True}
+        self.checks_ok = True
+        pts = [0.0] * 33
+        line = SimpleNamespace(x=pts, y=pts)
+        self._data = {
+          "modelV2": SimpleNamespace(
+            orientationRate=SimpleNamespace(z=pts),
+            position=SimpleNamespace(x=pts, y=pts),
+            laneLines=[line, line, line, line],
+            laneLineProbs=[0.9, 0.9, 0.9, 0.9],
+            laneLineStds=[0.1, 0.1, 0.1, 0.1],
+            meta=SimpleNamespace(laneChangeState=SimpleNamespace(raw=0), laneChangeDirection=SimpleNamespace(raw=0)),
+          ),
+          "vehicleParameters": SimpleNamespace(steerRatio=16.8, stiffnessFactor=1.0, roll=0.0, angleOffsetDeg=0.0),
+          "lateralDelay": SimpleNamespace(lateralDelay=0.44),
+        }
+
+      def update(self, _timeout):
+        pass
+
+      def all_checks(self, _keys):
+        return self.checks_ok
+
+      def __getitem__(self, key):
+        return self._data[key]
+
+    bpi = object.__new__(BluePilotInputs)
+    bpi.sm = FakeSM()
+    bpi.frames = 0
+    bpi.controller_choice = None
+    bpi.settings = []
+    bpi.pending_settings = (None, [])
+    bpi.current_inputs_valid = False
+    bpi._cached_frame = None
+
+    f0 = bpi.update()
+    self.assertTrue(bpi.current_inputs_valid)
+    # Idle 100 Hz tick: same cached FrameInputs object reused
+    bpi.sm.updated = {"modelV2": False, "vehicleParameters": False, "lateralDelay": False}
+    f1 = bpi.update()
+    self.assertIs(f1, f0)
+    self.assertTrue(bpi.current_inputs_valid)
+    # Stale timeout on cached tick: current_inputs_valid immediately drops to False
+    bpi.sm.checks_ok = False
+    f2 = bpi.update()
+    self.assertIs(f2, f0)
+    self.assertFalse(bpi.current_inputs_valid)
+    # New 20 Hz modelV2 arrival rebuilds FrameInputs immediately
+    bpi.sm.checks_ok = True
+    bpi.sm.updated["modelV2"] = True
+    f3 = bpi.update()
+    self.assertIsNot(f3, f0)
+    self.assertTrue(bpi.current_inputs_valid)
+    # Settings refresh tick rebuilds even if SubMaster did not update
+    bpi.sm.updated["modelV2"] = False
+    bpi.frames = SETTINGS_REFRESH_FRAMES
+    f4 = bpi.update()
+    self.assertIsNot(f4, f3)
+
 
 if __name__ == "__main__":
   unittest.main()

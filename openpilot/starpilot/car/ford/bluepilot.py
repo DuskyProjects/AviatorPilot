@@ -98,6 +98,7 @@ class BluePilotInputs:
     self.frames = 0
     self.settings = []
     self.unknown_keys = set()
+    self._cached_frame: FrameInputs | None = None
     self.settings = self.read_settings()
     self.pending_settings = (self.controller_choice, self.settings)
 
@@ -207,9 +208,19 @@ class BluePilotInputs:
 
   def update(self) -> FrameInputs:
     self.sm.update(0)
-    if self.frames % SETTINGS_REFRESH_FRAMES == 0:
+    settings_refreshed = (self.frames % SETTINGS_REFRESH_FRAMES == 0)
+    if settings_refreshed:
       self.controller_choice, self.settings = self.pending_settings
     self.frames += 1
+
+    updated = getattr(self.sm, "updated", None)
+    inputs_updated = True if updated is None else bool(
+      updated["modelV2"] or updated["vehicleParameters"] or updated["lateralDelay"]
+    )
+    if self._cached_frame is not None and not settings_refreshed and not inputs_updated:
+      li = self._cached_frame.lateralInputs
+      self.current_inputs_valid = bool(li.valid and self.sm.all_checks(["modelV2", "vehicleParameters"]))
+      return self._cached_frame
 
     frame = FrameInputs(params=self.settings)
     li, md, vp = frame.lateralInputs, self.sm["modelV2"], self.sm["vehicleParameters"]
@@ -233,6 +244,7 @@ class BluePilotInputs:
       li.roll = vp.roll
       li.angleOffsetDeg = vp.angleOffsetDeg
       li.lateralDelay = self.sm["lateralDelay"].lateralDelay
+    self._cached_frame = frame
     return frame
 
 
@@ -245,6 +257,8 @@ class FordBluePilotController(BluePilotLateral):
     self.starpilot_controller = None
     self.starpilot_selected = False
     self.starpilot_frame_valid = False
+    self._cached_li_ref = None
+    self._cached_li_complete = False
     self.lateral_active = False
     self.last_measured_curvature = 0.0
     self.speed_history = deque(maxlen=6)
@@ -313,8 +327,11 @@ class FordBluePilotController(BluePilotLateral):
       if tuner is not None:
         tuner.set_enabled(bool(getattr(self.inputs_source, "auto_learn_enabled", False)))
     self.starpilot_selected = selected
-    self.starpilot_frame_valid = bool(frame_inputs.lateralInputs.valid and lateral_inputs_complete(frame_inputs.lateralInputs) and
-                                      getattr(self.inputs_source, "current_inputs_valid", False))
+    li = frame_inputs.lateralInputs
+    if li is not self._cached_li_ref:
+      self._cached_li_ref = li
+      self._cached_li_complete = bool(li.valid and lateral_inputs_complete(li))
+    self.starpilot_frame_valid = bool(self._cached_li_complete and getattr(self.inputs_source, "current_inputs_valid", False))
     return super().update(frame_inputs, frame)
 
   def step_lateral(self, CC, CS, actuators, apply_curvature_last):
