@@ -49,6 +49,11 @@
 // cap above applies instead (path_angle there only trims and amplifies wound-up curvature).
 #define FORD_DBC_PATH_ANGLE_MIN -0.5f
 #define FORD_DBC_PATH_ANGLE_MAX 0.5235f
+// AviatorPilot (100 Hz Lincoln Aviator MK2 angle mode): bounded c3 clothoid hardware feedforward
+// on 0x3D3 LatCtlCurv_NoRate_Actl (scale 2.5e-7 1/m^2, inactive 4096).
+// Magnitude cap: +-1600 CAN (+-0.00040 1/m^2, 39% of DBC range); ROC cap: 40 CAN/10ms (1.0e-5/tick).
+#define FORD_AVIATOR_CURVATURE_RATE_MAX_CAN 1600
+#define FORD_AVIATOR_CURVATURE_RATE_ROC_100HZ 40
 
 // ===============================
 // Global Variables
@@ -76,9 +81,10 @@ extern const AngleSteeringParams ford_pinion_geometry[FORD_PINION_GEOMETRY_ROWS]
 extern bool ford_bp_angle_mode_engaged;
 extern int16_t ford_bp_shadow_curvature_raw;  // wire units, scale 1e-6 1/m (LANE_ASSIST_DATA1.md)
 
-// last commanded values for the path_angle / path_offset rate-of-change checks
+// last commanded values for the path_angle / path_offset / Aviator c3 rate-of-change checks
 extern int desired_path_angle_last;
 extern int desired_path_offset_last;
+extern int desired_curvature_rate_last;
 
 // ===============================
 // Function Declarations
@@ -86,6 +92,7 @@ extern int desired_path_offset_last;
 
 static inline bool path_angle_cmd_checks(int desired_path_angle, bool steer_control_enabled, AngleSteeringLimits limits);
 static inline bool path_offset_cmd_checks(int desired_path_offset, bool steer_control_enabled, AngleSteeringLimits limits);
+static inline bool aviator_curvature_rate_cmd_checks(int desired_curvature_rate, bool steer_control_enabled);
 static inline bool ford_shadow_curvature_error_check(int desired_curvature, bool steer_control_enabled, BP_HOST_CURVATURE_LIMITS limits);
 
 // Shared curvature/curvature_rate/path_offset/path_angle command checks for LateralMotionControl

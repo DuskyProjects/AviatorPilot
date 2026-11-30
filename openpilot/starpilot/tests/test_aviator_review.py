@@ -266,6 +266,28 @@ class TestAviatorReview(unittest.TestCase):
       self.assertEqual(len(snap["history"]), 2)
       self.assertTrue(cache_path.is_file())
 
+      # Adding a newer route preserves Drive 2 metrics under previousDrive for before/after comparison
+      seg_dir2 = root / "00000007--bbbbbbbbbb--0"
+      seg_dir2.mkdir(parents=True)
+      f2 = seg_dir2 / "rlog.zst"
+      f2.write_bytes(b"fake2")
+      import os
+      os.utime(f2, (time.time() + 100, time.time() + 100))
+
+      mgr.trigger_refresh()
+      deadline = time.monotonic() + 5.0
+      while time.monotonic() < deadline:
+        snap2 = mgr.snapshot(allow_auto_scan=False)
+        if snap2["review"] and snap2["review"]["routeId"] == "00000007--bbbbbbbbbb" and not snap2["scan"]["active"]:
+          break
+        time.sleep(0.05)
+
+      snap2 = mgr.snapshot(allow_auto_scan=False)
+      self.assertEqual(snap2["review"]["routeId"], "00000007--bbbbbbbbbb")
+      self.assertIn("previousDrive", snap2["review"])
+      self.assertEqual(snap2["review"]["previousDrive"]["routeId"], "00000006--0a842f1747")
+      self.assertIsNotNone(snap2["review"]["previousDrive"]["curveTrackingPct"])
+
 
 if __name__ == "__main__":
   unittest.main()

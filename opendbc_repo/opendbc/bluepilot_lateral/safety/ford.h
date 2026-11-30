@@ -49,6 +49,7 @@ int16_t ford_bp_shadow_curvature_raw = 0;  // wire units, scale 1e-6 1/m (LANE_A
 
 int desired_path_angle_last = 0;
 int desired_path_offset_last = 0;
+int desired_curvature_rate_last = 0;
 
 
 // ===============================
@@ -103,6 +104,23 @@ static inline bool path_offset_cmd_checks(int desired_path_offset, bool steer_co
   }
   FORD_BP_DBG("path_offset_cmd_checks 2: violation: %d \n", (int)violation);
 
+  return violation;
+}
+
+// AviatorPilot: bounded c3 (LatCtlCurv_NoRate_Actl) clothoid feedforward checks for 100 Hz
+// Lincoln Aviator MK2 angle mode. Enforces strict magnitude cap (+-1600 CAN = +-0.00040 1/m^2),
+// 100 Hz ROC cap (+-40 CAN/tick = 1.0e-5 1/m^2 per 10 ms), and mandatory zero when inactive.
+static inline bool aviator_curvature_rate_cmd_checks(int desired_curvature_rate, bool steer_control_enabled) {
+  bool violation = false;
+  if (steer_control_enabled) {
+    violation |= safety_max_limit_check(desired_curvature_rate, FORD_AVIATOR_CURVATURE_RATE_MAX_CAN, -FORD_AVIATOR_CURVATURE_RATE_MAX_CAN);
+    const int highest = desired_curvature_rate_last + FORD_AVIATOR_CURVATURE_RATE_ROC_100HZ;
+    const int lowest = desired_curvature_rate_last - FORD_AVIATOR_CURVATURE_RATE_ROC_100HZ;
+    violation |= safety_max_limit_check(desired_curvature_rate, highest, lowest);
+  } else {
+    violation |= (desired_curvature_rate != 0);
+  }
+  desired_curvature_rate_last = desired_curvature_rate;
   return violation;
 }
 
@@ -216,8 +234,14 @@ static inline bool ford_lmc_checks(int desired_curvature, int desired_curvature_
   FORD_BP_DBG("%s: desired_curvature: %d, curvature_min_can: %d, curvature_max_can: %d, violation: %d\n",
               dbg_prefix, desired_curvature, curvature_min_can, curvature_max_can, (int)violation);
 
-  // Curvature rate must be 0, like stock Ford: BluePilot always sends 0 (#22)
-  violation |= (desired_curvature_rate != 0);
+  // Curvature rate must be 0 on all stock/other Fords; on 100 Hz Lincoln Aviator angle mode,
+  // allow strictly bounded c3 clothoid hardware feedforward (magnitude + 100 Hz ROC + zero-when-inactive).
+  if (ford_bp_100hz && ford_bp_angle_mode_engaged && (desired_curvature == 0)) {
+    violation |= aviator_curvature_rate_cmd_checks(desired_curvature_rate, steer_control_enabled);
+  } else {
+    violation |= (desired_curvature_rate != 0);
+    desired_curvature_rate_last = 0;
+  }
   FORD_BP_DBG("%s: desired_curvature_rate: %d, violation: %d\n", dbg_prefix, desired_curvature_rate, (int)violation);
 
   // Check path offset value limits
@@ -430,6 +454,7 @@ static inline bool ford_bp_init(uint16_t param_sp) {
   // set again by the next Lane_Assist_Data1 frame.
   desired_path_angle_last = 0;
   desired_path_offset_last = 0;
+  desired_curvature_rate_last = 0;
   ford_bp_angle_mode_engaged = false;
   return ford_bp_pinion_curvature;
 }

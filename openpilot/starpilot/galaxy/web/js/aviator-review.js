@@ -125,6 +125,30 @@ export const AviatorReviewPanel = {
       const pts = this.review?.laneSeries?.points || []
       return chartGeometry(pts, ["offsetCm", "zero"])
     },
+    driveDeltaSummary() {
+      const prev = this.review?.previousDrive
+      if (!prev || !prev.routeId || prev.routeId === this.review?.routeId) return null
+      const items = []
+      const curPct = this.review?.curves?.trackingPct
+      if (curPct != null && prev.curveTrackingPct != null) {
+        const d = curPct - prev.curveTrackingPct
+        items.push(`Curve tracking: ${prev.curveTrackingPct.toFixed(1)}% → ${curPct.toFixed(1)}% (${d >= 0 ? "+" : ""}${d.toFixed(1)}%)`)
+      }
+      const curStd = this.review?.laneCentering?.stdCm
+      if (curStd != null && prev.laneStdCm != null) {
+        const d = curStd - prev.laneStdCm
+        items.push(`Lane spread: ±${prev.laneStdCm.toFixed(1)} → ±${curStd.toFixed(1)} cm (${d >= 0 ? "+" : ""}${d.toFixed(1)} cm)`)
+      }
+      const curPp = this.review?.laneCentering?.pingPongEpisodes
+      if (curPp != null && prev.pingPongEpisodes != null) {
+        items.push(`Ping-pong: ${prev.pingPongEpisodes} → ${curPp}`)
+      }
+      const curLag = this.review?.health?.lagAlerts
+      if (curLag != null && prev.lagAlerts != null) {
+        items.push(`Lag alerts: ${prev.lagAlerts} → ${curLag}`)
+      }
+      return items.length ? { routeId: prev.routeId, items } : null
+    },
   },
   methods: {
     formatDuration,
@@ -255,6 +279,10 @@ export const AviatorReviewPanel = {
             <template v-else-if="data">{{ data.vehicleLabel }} · Waiting for a closed drive recording</template>
             <template v-else>Connecting to Aviator angle telemetry…</template>
           </p>
+          <div v-if="driveDeltaSummary" class="gx-tuner__area-tags" aria-label="Comparison to previous drive">
+            <span>vs. {{ driveDeltaSummary.routeId }}</span>
+            <span v-for="(line, idx) in driveDeltaSummary.items" :key="idx">{{ line }}</span>
+          </div>
         </div>
         <div class="gx-tuner__drive-actions">
           <button type="button" class="gx-btn gx-btn--tonal" @click="$emit('select-view', 'tune')">Tune sliders<i class="bi bi-arrow-right" aria-hidden="true"></i></button>
@@ -352,6 +380,7 @@ export const AviatorReviewPanel = {
           <span>Lane Centering: {{ data.controller.laneCentering ? 'On' : 'Off' }} ({{ data.controller.laneCenterOffsetCm >= 0 ? '+' : '' }}{{ data.controller.laneCenterOffsetCm.toFixed(0) }} cm)</span>
           <span>Always-On Lateral: {{ data.controller.alwaysOnLateral ? 'On' : 'Off' }}</span>
           <span>OP Long: {{ data.controller.opLong ? 'On' : 'Off' }}</span>
+          <span v-for="feat in (data.controller.nextGenFeatures || [])" :key="feat">{{ feat }}</span>
         </div>
         <div class="gx-aviator__reset-row">
           <p class="gx-tuner__caption">Manual edits pause Auto-Learn on that parameter for 60 s so your choice always sticks.</p>

@@ -78,8 +78,8 @@ class AviatorControlUpgradesTest(unittest.TestCase):
 
     class FakeSM:
       def __init__(self):
-        self.seen = {"modelV2": True, "vehicleParameters": True, "lateralDelay": True}
-        self.updated = {"modelV2": True, "vehicleParameters": True, "lateralDelay": True}
+        self.seen = {"modelV2": True, "vehicleParameters": True, "lateralDelay": True, "radarState": True}
+        self.updated = {"modelV2": True, "vehicleParameters": True, "lateralDelay": True, "radarState": True}
         self.checks_ok = True
         pts = [0.0] * 33
         line = SimpleNamespace(x=pts, y=pts)
@@ -94,6 +94,8 @@ class AviatorControlUpgradesTest(unittest.TestCase):
           ),
           "vehicleParameters": SimpleNamespace(steerRatio=16.8, stiffnessFactor=1.0, roll=0.0, angleOffsetDeg=0.0),
           "lateralDelay": SimpleNamespace(lateralDelay=0.44),
+          # StarPilot 0.11.3 capnp LeadData uses .present (NOT legacy .status)
+          "radarState": SimpleNamespace(leadOne=SimpleNamespace(present=True, dRel=30.0, vRel=-1.0, vLead=20.0)),
         }
 
       def update(self, _timeout):

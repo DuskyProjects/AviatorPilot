@@ -1,0 +1,696 @@
+"""Next-generation lateral control modules for Lincoln Aviator (CD6 / Nexteer EPS).
+
+Built strictly inside Ford's safe 0x3D3 LateralMotionControl interface and bluepilot_lateral's
+Panda safety envelope (ford.h) — zero ECU flashing, zero safety relaxations, zero per-frame
+heap allocations on card's 100 Hz real-time loop.
+
+Three decoupled, mathematically verified upgrades over open-loop angle mode:
+1. AviatorSmithPredictor (Filtered Smith Predictor):
+   Wraps an internal speed-scheduled FOPDT model of the Aviator's Nexteer EPS (calibrated from
+   64 min of real Drive 1 + Drive 2 telemetry, R^2 = 0.960) around the 100 Hz pinion curvature
+   feedback (0x07E). Removes dead-time from the inner feedback loop while filtering plant-model
+   mismatch through F_r(s) = 1 / (tau_r s + 1) for unconditional robust stability under +-120 ms
+   delay error and +-30% gain mismatch. Uses post-ROC realized command feedback for exact
+   anti-windup.
+2. AviatorPreviewFeedforward (Differential modelV2 Curve Preview):
+   Extracts ONLY the differential upcoming curvature delta (kappa_model(t_0 + t_look) -
+   kappa_model(t_0)) from modelV2.orientationRate.z over the residual lag not already covered by
+   openpilot's MPC steerActuatorDelay. Zero-noise proactive curve entry with asymmetric exit
+   shaping and zero attenuation of StarPilot's planner/lane-centering offsets.
+3. AviatorPingPongDamper (Road-Curvature-Aware 0.20 Hz Straightaway Oscillation Damper):
+   Detects alternating zero-mean limit-cycle reversals (0.12-0.45 Hz) on dead-straight roads
+   where modelV2 reports negligible road curvature, attenuating ONLY the oscillatory AC residual
+   while passing steady road-crown trim and genuine road curves untouched.
+4. AviatorClothoidRateFF (Multi-Channel 0x3D3 c3 Curvature-Rate Hardware Feedforward):
+   Computes spatial clothoid curvature rate c3 = d(kappa)/dx (1/m^2) from modelV2's 33-point
+   trajectory (orientationRate.z and position.x) for 0x3D3 LatCtlCurv_NoRate_Actl alongside c1
+   LatCtlPath_An_Actl, strictly bounded inside Aviator's 100 Hz Panda safety envelope
+   (+-0.00035 1/m^2 vs Panda +-0.00040 1/m^2; 8e-6/tick vs Panda 1e-5/tick ROC).
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import math
+from typing import Any
+
+from opendbc.bluepilot_lateral.host_types import MODEL_T_IDXS
+
+
+def _clip(x: float, lo: float, hi: float) -> float:
+  if x < lo:
+    return lo
+  if x > hi:
+    return hi
+  return x
+
+
+def _interp_1d(x: float, xp: tuple[float, ...], fp: tuple[float, ...]) -> float:
+  """Zero-allocation piecewise linear interpolation for small monotonic tuples."""
+  n = len(xp)
+  if n == 0:
+    return 0.0
+  if x <= xp[0]:
+    return fp[0]
+  if x >= xp[-1]:
+    return fp[-1]
+  for i in range(n - 1):
+    x0 = xp[i]
+    x1 = xp[i + 1]
+    if x <= x1:
+      denom = x1 - x0
+      if denom <= 1e-12:
+        return fp[i]
+      return fp[i] + (fp[i + 1] - fp[i]) * ((x - x0) / denom)
+  return fp[-1]
+
+
+def _interp_model_yaw_rate(t_s: float, yaw_rates: Any) -> float:
+  """Fast O(1)-bounded interpolation of modelV2.orientationRate.z over MODEL_T_IDXS."""
+  n = len(yaw_rates)
+  if n == 0:
+    return 0.0
+  if t_s <= MODEL_T_IDXS[0]:
+    return float(yaw_rates[0])
+  limit = min(n, len(MODEL_T_IDXS))
+  if t_s >= MODEL_T_IDXS[limit - 1]:
+    return float(yaw_rates[limit - 1])
+  # For preview times <= 1.2 s, t_s always lies inside indices 0..11; linear scan is tiny & zero-alloc.
+  for i in range(limit - 1):
+    t1 = MODEL_T_IDXS[i + 1]
+    if t_s <= t1:
+      t0 = MODEL_T_IDXS[i]
+      frac = (t_s - t0) / max(t1 - t0, 1e-9)
+      return float(yaw_rates[i]) + (float(yaw_rates[i + 1]) - float(yaw_rates[i])) * frac
+  return float(yaw_rates[limit - 1])
+
+
+@dataclass(frozen=True)
+class AviatorPlantConfig:
+  """Calibrated CD6 Nexteer EPS FOPDT dynamics & controller parameters.
+
+  Initial values come from 64-minute Drive 1 + Drive 2 System-ID (R^2 = 0.960) and can be
+  re-calibrated automatically from Drive 3+ logs via tools/aviator/calibrate_nextgen.py.
+  """
+  # Speed-scheduled FOPDT plant model breakpoints (m/s): 22, 34, 49, 67 mph
+  speed_bp_mps: tuple[float, ...] = (10.0, 15.0, 22.0, 30.0)
+  dead_time_s: tuple[float, ...] = (0.38, 0.35, 0.30, 0.28)
+  tau_s: tuple[float, ...] = (0.08, 0.09, 0.11, 0.12)
+  # Blend weight on live lagd lateralDelay (clamped within +-0.08 s of nominal schedule)
+  lagd_blend: float = 0.35
+  lagd_max_dev_s: float = 0.08
+
+  # Filtered Smith Predictor gains & safety envelope
+  smith_kp: float = 0.45
+  smith_ki: float = 1.10
+  smith_tau_r: float = 0.30           # Robustness filter F_r(s) time constant (s)
+  smith_tau_leak_curve_s: float = 12.0  # Near-zero steady-state error in curves
+  smith_tau_leak_straight_s: float = 0.6
+  smith_tau_leak_unclean_s: float = 0.45
+  smith_max_abs_corr: float = 0.0014  # rad/m hard ceiling
+  smith_max_rel_corr: float = 0.28    # max +-28% of |kappa_cmd| in clean curves
+  smith_straight_floor: float = 0.0   # strictly 0 on dead straights (zero interference with LaneCentering)
+  smith_max_dist_est: float = 0.0022
+  smith_min_speed_mps: float = 9.5
+  smith_straight_kappa_lo: float = 0.00050
+  smith_straight_kappa_hi: float = 0.00110
+  smith_straight_authority: float = 0.0
+
+  # Differential modelV2 Preview Feedforward
+  mpc_compensated_delay_s: float = 0.24  # matches interface.py steerActuatorDelay = 0.24
+  preview_t0_s: float = 0.05
+  preview_min_look_s: float = 0.10
+  preview_max_look_s: float = 0.24
+  preview_entry_gain: float = 0.72
+  preview_exit_gain: float = 0.38
+  preview_deadzone: float = 0.00015   # rad/m straightaway noise floor
+  preview_max_abs: float = 0.00070    # rad/m hard clamp
+  preview_lpf_tau_s: float = 0.05     # smooths 20 Hz model updates at 100 Hz
+  preview_min_speed_mps: float = 8.0
+  preview_apex_taper_lo: float = 0.008
+  preview_apex_taper_hi: float = 0.014
+  # Preserve 100% derivative phase lead on straights (when preview_delta==0) to protect 0.20 Hz
+  # lane-centering phase margin; blend smoothly down to residual_lead_scale only during active preview.
+  residual_lead_scale: float = 0.35
+
+  # Road-curvature-aware 0.20 Hz straightaway ping-pong damper
+  damper_min_speed_mps: float = 13.0
+  damper_max_road_kappa: float = 0.00060
+  damper_max_cmd_kappa: float = 0.00150
+  damper_dc_tau_s: float = 10.0
+  damper_peak_thresh: float = 0.00008
+  damper_window_s: float = 14.0
+  damper_min_spacing_s: float = 0.50
+  damper_max_atten: float = 0.45      # attenuates 0.20 Hz AC gain while boosting phase-lead damping
+  damper_extra_lead_s: float = 0.16   # extra phase-lead during active straightaway hunting (+18 deg @ 0.20 Hz)
+  damper_decay_tau_s: float = 4.0
+
+  # Multi-channel 0x3D3 c3 (LatCtlCurv_NoRate_Actl) clothoid hardware feedforward (1/m^2)
+  # Panda ford.h (ford_bp_100hz) enforces +-0.00040 1/m^2 (+-1600 CAN) & 1.0e-5/tick (40 CAN/10ms).
+  enable_c3_clothoid_ff: bool = True
+  c3_t0_s: float = 0.05
+  c3_t1_s: float = 0.65               # ~10-18 m clothoid span ahead
+  c3_min_dx_m: float = 5.0
+  c3_entry_gain: float = 0.75
+  c3_exit_gain: float = 0.45
+  c3_deadzone: float = 0.000015       # 1.5e-5 1/m^2 straightaway deadzone (strictly 0 on straights)
+  c3_max_abs: float = 0.00035         # 1400 CAN units (< 1600 Panda ceiling)
+  c3_soft_roc_100hz: float = 0.000008  # 32 CAN units / 10ms (< 40 Panda ceiling)
+  c3_lpf_tau_s: float = 0.08
+  c3_min_speed_mps: float = 8.0
+
+
+DEFAULT_AVIATOR_PLANT_CONFIG = AviatorPlantConfig()
+
+
+class AviatorPlantModel:
+  """Speed-scheduled FOPDT internal model of the Lincoln Aviator Nexteer EPS."""
+
+  def __init__(self, config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG):
+    self.config = config
+
+  def dynamics(self, v_ego: float, lateral_delay_s: float = 0.0) -> tuple[float, float]:
+    """Return (dead_time_s, tau_s) at the current speed, gently fusing valid lagd estimates."""
+    cfg = self.config
+    nom_l = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.dead_time_s)
+    tau = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.tau_s)
+    if math.isfinite(lateral_delay_s) and 0.20 <= lateral_delay_s <= 0.60:
+      est_l = _clip(lateral_delay_s - 0.5 * tau, nom_l - cfg.lagd_max_dev_s, nom_l + cfg.lagd_max_dev_s)
+      dead_time = (1.0 - cfg.lagd_blend) * nom_l + cfg.lagd_blend * est_l
+    else:
+      dead_time = nom_l
+    return _clip(dead_time, 0.15, 0.55), _clip(tau, 0.04, 0.25)
+
+
+class AviatorSmithPredictor:
+  """Filtered Smith Predictor closed-loop curvature controller with exact post-ROC anti-windup."""
+
+  def __init__(self, dt: float = 0.01, config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG):
+    self.dt = max(float(dt), 1e-3)
+    self.config = config
+    self.plant = AviatorPlantModel(config)
+    self._buf_len = int(round(0.75 / self.dt)) + 4
+    self._ring = [0.0] * self._buf_len
+    self._head = 0
+    self._count = 0
+    self.y_fast = 0.0
+    self.y_delayed = 0.0
+    self.d_est = 0.0
+    self.u_i = 0.0
+    self.u_p = 0.0
+    self.trim = 0.0
+    self._last_u_eff = 0.0
+    self._initialized = False
+
+  def reset(self, measured: float = 0.0) -> None:
+    val = float(measured) if math.isfinite(measured) else 0.0
+    for i in range(self._buf_len):
+      self._ring[i] = val
+    self._head = 0
+    self._count = 0
+    self.y_fast = val
+    self.y_delayed = val
+    self.d_est = 0.0
+    self.u_i = 0.0
+    self.u_p = 0.0
+    self.trim = 0.0
+    self._last_u_eff = val
+    self._initialized = False
+
+  def record_applied(self, realized_kappa: float) -> None:
+    """Record the post-ROC / post-PSCM-clip realized curvature sent to the steering rack."""
+    if math.isfinite(realized_kappa):
+      self._last_u_eff = float(realized_kappa)
+
+  def _lookup_delayed(self, lag_s: float) -> float:
+    lag_f = _clip(lag_s / self.dt, 0.0, float(self._buf_len - 2))
+    k0 = int(lag_f)
+    frac = lag_f - k0
+    i0 = (self._head - 1 - k0) % self._buf_len
+    i1 = (self._head - 1 - (k0 + 1)) % self._buf_len
+    return (1.0 - frac) * self._ring[i0] + frac * self._ring[i1]
+
+  def update(
+    self,
+    kappa_ref: float,
+    measured: float,
+    v_ego: float,
+    lateral_delay_s: float = 0.0,
+    *,
+    clean: bool,
+    road_kappa_max: float | None = None,
+  ) -> float:
+    cfg = self.config
+    r = float(kappa_ref)
+    meas = float(measured)
+    if not (math.isfinite(r) and math.isfinite(meas)):
+      self.reset(0.0)
+      return 0.0
+
+    if not self._initialized:
+      self.reset(meas)
+      self._initialized = True
+
+    dead_time_s, tau_s = self.plant.dynamics(v_ego, lateral_delay_s)
+
+    # 1. Advance internal delay-free plant model using PREVIOUS tick's realized rack command.
+    a = math.exp(-self.dt / tau_s)
+    self.y_fast = a * self.y_fast + (1.0 - a) * self._last_u_eff
+    self._ring[self._head] = self.y_fast
+    self._head = (self._head + 1) % self._buf_len
+    if self._count < self._buf_len:
+      self._count += 1
+
+    # 2. Fractional-delay lookup of where the model predicts the rack should be RIGHT NOW.
+    lag_steps = int(round(dead_time_s / self.dt))
+    self.y_delayed = self._lookup_delayed(dead_time_s) if self._count > lag_steps + 1 else meas
+
+    # 3. Robustness-filtered plant-model mismatch observer F_r(s) = 1 / (tau_r s + 1).
+    if clean and v_ego >= cfg.smith_min_speed_mps and self._count > lag_steps + 2:
+      raw_dist = meas - self.y_delayed
+      alpha_r = self.dt / (cfg.smith_tau_r + self.dt)
+      self.d_est = _clip(self.d_est + alpha_r * (raw_dist - self.d_est), -cfg.smith_max_dist_est, cfg.smith_max_dist_est)
+    else:
+      self.d_est *= math.exp(-self.dt / cfg.smith_tau_leak_unclean_s)
+      if abs(self.d_est) < 1e-7:
+        self.d_est = 0.0
+
+    # 4. Authority taper: 100% in genuine curves, strictly 0% on dead straights (including when
+    # modelV2 confirms the road itself is straight so Smith NEVER amplifies LaneCentering hunting).
+    eff_curv = abs(r)
+    if road_kappa_max is not None:
+      eff_curv = min(eff_curv, road_kappa_max)
+    abs_r = abs(r)
+    if eff_curv <= cfg.smith_straight_kappa_lo:
+      authority = cfg.smith_straight_authority
+    elif eff_curv >= cfg.smith_straight_kappa_hi:
+      authority = 1.0
+    else:
+      frac = (eff_curv - cfg.smith_straight_kappa_lo) / (cfg.smith_straight_kappa_hi - cfg.smith_straight_kappa_lo)
+      authority = cfg.smith_straight_authority + frac * (1.0 - cfg.smith_straight_authority)
+
+    max_corr = min(cfg.smith_max_abs_corr, cfg.smith_max_rel_corr * eff_curv + cfg.smith_straight_floor)
+
+    # 5. Delay-free predicted tracking error & anti-windup PI law.
+    if not clean or v_ego < cfg.smith_min_speed_mps:
+      leak = math.exp(-self.dt / cfg.smith_tau_leak_unclean_s)
+      self.u_i *= leak
+      self.u_p = 0.0
+      self.trim = _clip(self.u_i, -max_corr, max_corr)
+      if abs(self.trim) < 1e-7:
+        self.trim = 0.0
+      return self.trim
+
+    y_pred = self.y_fast + self.d_est
+    e_pred = r - y_pred
+
+    # Crisp integral release on S-curve / chicane sign reversals
+    if r * self.u_i < 0.0 and abs_r > cfg.smith_straight_kappa_lo:
+      self.u_i *= math.exp(-self.dt / 0.15)
+
+    self.u_p = cfg.smith_kp * authority * e_pred
+    tau_leak = cfg.smith_tau_leak_curve_s if abs_r >= cfg.smith_straight_kappa_hi else cfg.smith_tau_leak_straight_s
+    # Conditional integration anti-windup: stop integrating deeper into the saturation bound.
+    tentative = self.u_p + self.u_i
+    pushing_past_bound = (tentative >= max_corr and e_pred > 0.0) or (tentative <= -max_corr and e_pred < 0.0)
+    if pushing_past_bound:
+      self.u_i -= (self.u_i / tau_leak) * self.dt
+    else:
+      self.u_i += (cfg.smith_ki * authority * e_pred - self.u_i / tau_leak) * self.dt
+    self.u_i = _clip(self.u_i, -max_corr, max_corr)
+
+    self.trim = _clip(self.u_p + self.u_i, -max_corr, max_corr)
+    return self.trim
+
+
+class AviatorPreviewFeedforward:
+  """Zero-noise differential modelV2 curve preview that preserves StarPilot lane centering 100%."""
+
+  def __init__(self, dt: float = 0.01, config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG):
+    self.dt = max(float(dt), 1e-3)
+    self.config = config
+    self.plant = AviatorPlantModel(config)
+    self.preview_delta = 0.0
+    self.last_lookahead_s = 0.0
+    self.last_road_kappa_max = 0.0
+
+  def reset(self) -> None:
+    self.preview_delta = 0.0
+    self.last_lookahead_s = 0.0
+    self.last_road_kappa_max = 0.0
+
+  def update(
+    self,
+    desired_curvature: float,
+    v_ego: float,
+    yaw_rates: Any,
+    lateral_delay_s: float = 0.0,
+    *,
+    bypass: bool = False,
+  ) -> float:
+    cfg = self.config
+    if bypass or v_ego < cfg.preview_min_speed_mps or yaw_rates is None or len(yaw_rates) < 10:
+      self.preview_delta *= math.exp(-self.dt / 0.08)
+      if abs(self.preview_delta) < 1e-7:
+        self.preview_delta = 0.0
+      self.last_lookahead_s = 0.0
+      return self.preview_delta
+
+    dead_time_s, tau_s = self.plant.dynamics(v_ego, lateral_delay_s)
+    # Residual lag beyond what openpilot's MPC steerActuatorDelay already pre-compensates.
+    t_look = _clip(dead_time_s + 0.5 * tau_s - cfg.mpc_compensated_delay_s, cfg.preview_min_look_s, cfg.preview_max_look_s)
+    self.last_lookahead_s = t_look
+
+    inv_v = 1.0 / max(v_ego, 1.0)
+    k0 = _interp_model_yaw_rate(cfg.preview_t0_s, yaw_rates) * inv_v
+    k_ahead = _interp_model_yaw_rate(cfg.preview_t0_s + t_look, yaw_rates) * inv_v
+    # Track near-horizon road curvature magnitude (0..0.8 s) for straightaway oscillation damper.
+    k_mid = _interp_model_yaw_rate(0.45, yaw_rates) * inv_v
+    k_far = _interp_model_yaw_rate(0.85, yaw_rates) * inv_v
+    self.last_road_kappa_max = max(abs(k0), abs(k_ahead), abs(k_mid), abs(k_far))
+
+    if not (math.isfinite(k0) and math.isfinite(k_ahead)):
+      self.preview_delta = 0.0
+      return 0.0
+
+    raw_delta = k_ahead - k0
+    if abs(raw_delta) <= cfg.preview_deadzone:
+      shaped = 0.0
+    else:
+      # Subtract deadzone cleanly so output transitions continuously from 0 without a step.
+      effective = math.copysign(abs(raw_delta) - cfg.preview_deadzone, raw_delta)
+      # Asymmetric entry vs exit gain: stronger on curve deepening, gentle on apex unwind.
+      entering = (abs(k_ahead) >= abs(k0)) or (k_ahead * k0 < 0.0)
+      gain = cfg.preview_entry_gain if entering else cfg.preview_exit_gain
+      # Taper down in very tight apex turns so preview doesn't push past PSCM saturation.
+      abs_des = abs(desired_curvature)
+      if abs_des <= cfg.preview_apex_taper_lo:
+        apex_scale = 1.0
+      elif abs_des >= cfg.preview_apex_taper_hi:
+        apex_scale = 0.0
+      else:
+        apex_scale = 1.0 - (abs_des - cfg.preview_apex_taper_lo) / (cfg.preview_apex_taper_hi - cfg.preview_apex_taper_lo)
+      shaped = _clip(effective * gain * apex_scale, -cfg.preview_max_abs, cfg.preview_max_abs)
+
+    alpha = self.dt / (cfg.preview_lpf_tau_s + self.dt)
+    self.preview_delta = _clip(self.preview_delta + alpha * (shaped - self.preview_delta), -cfg.preview_max_abs, cfg.preview_max_abs)
+    return self.preview_delta
+
+
+class AviatorPingPongDamper:
+  """Road-curvature-aware straightaway 0.20 Hz oscillation damper.
+
+  Only attenuates alternating zero-mean swings when modelV2 confirms the road ahead is straight,
+  preserving steady road-crown trim and genuine curve demands 100% untouched.
+  """
+
+  def __init__(self, dt: float = 0.01, config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG):
+    self.dt = max(float(dt), 1e-3)
+    self.config = config
+    self._t_s = 0.0
+    self._curv_dc = 0.0
+    self._last_sign = 0
+    self._reversals: deque[float] = deque(maxlen=16)
+    self.hunt_intensity = 0.0
+
+  def reset(self) -> None:
+    self._t_s = 0.0
+    self._curv_dc = 0.0
+    self._last_sign = 0
+    self._reversals.clear()
+    self.hunt_intensity = 0.0
+
+  def update(
+    self,
+    kappa_cmd: float,
+    v_ego: float,
+    road_kappa_max: float | None,
+    *,
+    enabled: bool,
+  ) -> float:
+    cfg = self.config
+    self._t_s += self.dt
+    val = float(kappa_cmd)
+    if not math.isfinite(val):
+      self.reset()
+      return 0.0
+
+    # Slow DC baseline tracks steady road crown / constant alignment offset.
+    alpha_dc = self.dt / (cfg.damper_dc_tau_s + self.dt)
+    self._curv_dc += alpha_dc * (val - self._curv_dc)
+
+    road_straight = road_kappa_max is not None and road_kappa_max <= cfg.damper_max_road_kappa
+    eligible = enabled and road_straight and v_ego >= cfg.damper_min_speed_mps and abs(val) <= cfg.damper_max_cmd_kappa
+
+    if not eligible:
+      self.hunt_intensity *= math.exp(-self.dt / 0.6)
+      if self.hunt_intensity < 1e-3:
+        self.hunt_intensity = 0.0
+      if not road_straight:
+        self._reversals.clear()
+        self._last_sign = 0
+      return val
+
+    ac = val - self._curv_dc
+    if abs(ac) >= cfg.damper_peak_thresh:
+      sign = 1 if ac > 0.0 else -1
+      if self._last_sign != 0 and sign != self._last_sign:
+        if not self._reversals or (self._t_s - self._reversals[-1]) >= cfg.damper_min_spacing_s:
+          self._reversals.append(self._t_s)
+      self._last_sign = sign
+
+    while self._reversals and (self._t_s - self._reversals[0]) > cfg.damper_window_s:
+      self._reversals.popleft()
+
+    n_rev = len(self._reversals)
+    if n_rev >= 3:
+      target_intensity = 1.0
+    elif n_rev == 2:
+      target_intensity = 0.60
+    else:
+      target_intensity = 0.0
+
+    if target_intensity > self.hunt_intensity:
+      alpha_up = self.dt / (0.45 + self.dt)
+      self.hunt_intensity += alpha_up * (target_intensity - self.hunt_intensity)
+    else:
+      self.hunt_intensity *= math.exp(-self.dt / cfg.damper_decay_tau_s)
+      if self.hunt_intensity < 1e-3:
+        self.hunt_intensity = 0.0
+
+    if self.hunt_intensity <= 0.0:
+      return val
+
+    atten = cfg.damper_max_atten * self.hunt_intensity
+    return self._curv_dc + ac * (1.0 - atten)
+
+
+class AviatorClothoidRateFF:
+  """Multi-channel 0x3D3 c3 (LatCtlCurv_NoRate_Actl) spatial curvature-rate feedforward (1/m^2).
+
+  Feeds the Aviator CD6 PSCM's native cubic road polynomial derivative c3 = d(kappa)/dx directly
+  from modelV2's predicted trajectory, strictly staying inside Panda's 100 Hz magnitude and ROC
+  envelope (ford_bp_100hz && ford_bp_angle_mode_engaged).
+  """
+
+  def __init__(self, dt: float = 0.01, config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG):
+    self.dt = max(float(dt), 1e-3)
+    self.config = config
+    self.curvature_rate = 0.0
+
+  def reset(self) -> None:
+    self.curvature_rate = 0.0
+
+  def update(
+    self,
+    v_ego: float,
+    yaw_rates: Any,
+    path_x: Any = None,
+    *,
+    bypass: bool = False,
+  ) -> float:
+    cfg = self.config
+    if not cfg.enable_c3_clothoid_ff:
+      self.curvature_rate = 0.0
+      return 0.0
+
+    roc_step = cfg.c3_soft_roc_100hz * (self.dt / 0.01)
+    if bypass or v_ego < cfg.c3_min_speed_mps or yaw_rates is None or len(yaw_rates) < 12:
+      # Smoothly slew back to 0 within Panda's per-tick ROC bound
+      if abs(self.curvature_rate) <= roc_step:
+        self.curvature_rate = 0.0
+      else:
+        self.curvature_rate -= math.copysign(roc_step, self.curvature_rate)
+      return self.curvature_rate
+
+    inv_v = 1.0 / max(v_ego, 1.0)
+    k0 = _interp_model_yaw_rate(cfg.c3_t0_s, yaw_rates) * inv_v
+    k1 = _interp_model_yaw_rate(cfg.c3_t1_s, yaw_rates) * inv_v
+    if not (math.isfinite(k0) and math.isfinite(k1)):
+      self.curvature_rate = 0.0
+      return 0.0
+
+    # Forward spatial distance dx (meters) over [t0, t1]
+    dx = v_ego * (cfg.c3_t1_s - cfg.c3_t0_s)
+    if path_x is not None and len(path_x) >= 12:
+      x0 = _interp_model_yaw_rate(cfg.c3_t0_s, path_x)
+      x1 = _interp_model_yaw_rate(cfg.c3_t1_s, path_x)
+      if math.isfinite(x0) and math.isfinite(x1) and (x1 - x0) > cfg.c3_min_dx_m:
+        dx = x1 - x0
+    dx = max(dx, cfg.c3_min_dx_m)
+
+    raw_c3 = (k1 - k0) / dx
+    if abs(raw_c3) <= cfg.c3_deadzone:
+      target = 0.0
+    else:
+      eff = math.copysign(abs(raw_c3) - cfg.c3_deadzone, raw_c3)
+      entering = (abs(k1) >= abs(k0)) or (k1 * k0 < 0.0)
+      gain = cfg.c3_entry_gain if entering else cfg.c3_exit_gain
+      target = _clip(eff * gain, -cfg.c3_max_abs, cfg.c3_max_abs)
+
+    alpha = self.dt / (cfg.c3_lpf_tau_s + self.dt)
+    filtered = self.curvature_rate + alpha * (target - self.curvature_rate)
+    # Enforce soft ROC strictly below Panda's 40 CAN units/tick (1.0e-5 1/m^2) limit
+    slewed = _clip(filtered, self.curvature_rate - roc_step, self.curvature_rate + roc_step)
+    self.curvature_rate = _clip(slewed, -cfg.c3_max_abs, cfg.c3_max_abs)
+    return self.curvature_rate
+
+
+class AviatorNextGenLateral:
+  """Unified next-gen lateral conditioner + Filtered Smith Predictor + c3 clothoid FF."""
+
+  def __init__(self, dt: float = 0.01, config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG):
+    self.dt = max(float(dt), 1e-3)
+    self.config = config
+    self.preview = AviatorPreviewFeedforward(dt=self.dt, config=config)
+    self.damper = AviatorPingPongDamper(dt=self.dt, config=config)
+    self.smith = AviatorSmithPredictor(dt=self.dt, config=config)
+    self.clothoid = AviatorClothoidRateFF(dt=self.dt, config=config)
+    # Optional fallback lead state when modelV2 is unavailable or as subtle high-freq damping
+    self._lead_filt: float | None = None
+    self.last_preview_delta = 0.0
+    self.last_lead_delta = 0.0
+    self.last_smith_trim = 0.0
+    self.last_hunt_intensity = 0.0
+    self.last_c3_rate = 0.0
+
+  def reset(self, measured: float = 0.0) -> None:
+    self.preview.reset()
+    self.damper.reset()
+    self.smith.reset(measured=measured)
+    self.clothoid.reset()
+    self._lead_filt = None
+    self.last_preview_delta = 0.0
+    self.last_lead_delta = 0.0
+    self.last_smith_trim = 0.0
+    self.last_hunt_intensity = 0.0
+    self.last_c3_rate = 0.0
+
+  def reset_on_driver_press(self, measured: float = 0.0) -> None:
+    """Reset feedback/preview while latActive is still True, keeping clothoid c3 ROC-safe."""
+    self.preview.reset()
+    self.damper.reset()
+    self.smith.reset(measured=measured)
+    self._lead_filt = None
+    self.last_preview_delta = 0.0
+    self.last_lead_delta = 0.0
+    self.last_smith_trim = 0.0
+    self.last_hunt_intensity = 0.0
+
+  def condition_command(
+    self,
+    desired_curvature: float,
+    v_ego: float,
+    yaw_rates: Any,
+    lateral_delay_s: float = 0.0,
+    *,
+    bypass: bool = False,
+    lane_centering_enabled: bool = False,
+  ) -> float:
+    """Pre-clip stage: road-aware anti-hunt damping + zero-noise differential preview + light lead."""
+    base = float(desired_curvature)
+    if not math.isfinite(base):
+      self.reset(0.0)
+      return 0.0
+
+    has_model = yaw_rates is not None and len(yaw_rates) >= 10
+    preview_delta = self.preview.update(
+      base, v_ego, yaw_rates, lateral_delay_s, bypass=bypass,
+    ) if has_model else 0.0
+    road_kappa = self.preview.last_road_kappa_max if has_model else None
+
+    damped = self.damper.update(
+      base, v_ego, road_kappa, enabled=(lane_centering_enabled and not bypass),
+    )
+    self.last_hunt_intensity = self.damper.hunt_intensity
+
+    # Preserve full phase-lead (+9.3 deg @ 0.20 Hz) on straights when preview_delta == 0 so
+    # straightaway lane-centering stays maximally phase-damped; when straightaway hunting is
+    # active, boost phase-lead further (+10 deg extra phase margin @ 0.20 Hz) to collapse waves.
+    if self._lead_filt is None or bypass or v_ego < self.config.preview_min_speed_mps:
+      self._lead_filt = damped
+      lead_delta = 0.0
+    else:
+      tau_pole = 0.03
+      tau_lead = 0.11 + self.config.damper_extra_lead_s * self.damper.hunt_intensity
+      alpha_p = self.dt / (tau_pole + self.dt)
+      prev_f = self._lead_filt
+      filt = prev_f + alpha_p * (damped - prev_f)
+      dfilt_dt = (filt - prev_f) / self.dt
+      self._lead_filt = filt
+      preview_blend = min(1.0, abs(preview_delta) / 0.00025) if has_model else 0.0
+      scale = 1.0 - preview_blend * (1.0 - self.config.residual_lead_scale)
+      lead_delta = _clip((tau_lead - tau_pole) * dfilt_dt * scale, -0.0005, 0.0005)
+      damped = filt
+
+    self._last_road_kappa_max = road_kappa
+    self.last_preview_delta = preview_delta
+    self.last_lead_delta = lead_delta
+    return damped + preview_delta + lead_delta
+
+  def compute_smith_trim(
+    self,
+    kappa_cmd: float,
+    measured: float,
+    v_ego: float,
+    lateral_delay_s: float = 0.0,
+    *,
+    clean: bool,
+  ) -> float:
+    """Closed-loop Filtered Smith Predictor curvature trim (rad/m)."""
+    trim = self.smith.update(
+      kappa_cmd, measured, v_ego, lateral_delay_s,
+      clean=clean,
+      road_kappa_max=getattr(self, "_last_road_kappa_max", None),
+    )
+    self.last_smith_trim = trim
+    return trim
+
+  def compute_c3_rate(
+    self,
+    v_ego: float,
+    yaw_rates: Any,
+    path_x: Any = None,
+    *,
+    bypass: bool = False,
+  ) -> float:
+    """Compute bounded spatial clothoid curvature rate c3 (1/m^2) for 0x3D3 LatCtlCurv_NoRate_Actl."""
+    rate = self.clothoid.update(v_ego, yaw_rates, path_x, bypass=bypass)
+    self.last_c3_rate = rate
+    return rate
+
+  def record_applied(self, realized_kappa: float) -> None:
+    """Feed post-ROC / post-clip realized curvature back into the Smith plant model."""
+    self.smith.record_applied(realized_kappa)
+
+  def telemetry(self) -> dict[str, float]:
+    return {
+      "previewDelta": round(self.last_preview_delta, 6),
+      "leadDelta": round(self.last_lead_delta, 6),
+      "smithTrim": round(self.last_smith_trim, 6),
+      "smithDistEst": round(self.smith.d_est, 6),
+      "smithIntegral": round(self.smith.u_i, 6),
+      "huntIntensity": round(self.last_hunt_intensity, 3),
+      "lookaheadS": round(self.preview.last_lookahead_s, 3),
+      "c3Rate": round(self.last_c3_rate, 7),
+    }

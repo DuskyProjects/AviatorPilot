@@ -899,6 +899,27 @@ class AviatorReviewManager:
           events_loader=self._events_loader,
           progress_cb=on_progress,
         )
+        with self._lock:
+          prior = self._cached_review
+          if prior is not None and prior.get("routeId") and prior.get("routeId") != route_id:
+            prev_summary = {
+              "routeId": prior.get("routeId"),
+              "curveTrackingPct": (prior.get("curves") or {}).get("trackingPct"),
+              "curveRmseMrad": (prior.get("curves") or {}).get("rmseMrad"),
+              "laneBiasCm": (prior.get("laneCentering") or {}).get("biasCm"),
+              "laneStdCm": (prior.get("laneCentering") or {}).get("stdCm"),
+              "pingPongEpisodes": (prior.get("laneCentering") or {}).get("pingPongEpisodes"),
+              "steerFaults": (prior.get("health") or {}).get("steerFaults"),
+              "pandaFaults": (prior.get("health") or {}).get("pandaFaults"),
+              "lagAlerts": (prior.get("health") or {}).get("lagAlerts"),
+              "liveDelayS": (prior.get("health") or {}).get("liveDelayS"),
+            }
+          elif prior is not None and isinstance(prior.get("previousDrive"), dict):
+            prev_summary = prior["previousDrive"]
+          else:
+            prev_summary = None
+        if prev_summary is not None:
+          result["previousDrive"] = prev_summary
         self._save_cache(result)
         with self._lock:
           self._cached_review = result
@@ -1024,6 +1045,12 @@ class AviatorReviewManager:
         "laneCenterOffsetCm": round(_read_float_param(params, "LaneCenterOffset", 0.0) * 100.0, 1),
         "alwaysOnLateral": _read_bool_param(params, "AlwaysOnLateral", False),
         "opLong": _read_bool_param(params, "AlphaLongitudinalEnabled", False),
+        "nextGenFeatures": [
+          "Filtered Smith Predictor",
+          "Model Preview FF",
+          "0.20 Hz Anti-Hunt",
+          "c3 Clothoid FF",
+        ],
       },
       "sliders": sliders,
       "allAtBaseline": all(row["atBaseline"] for row in sliders),

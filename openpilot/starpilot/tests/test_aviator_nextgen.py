@@ -1,0 +1,204 @@
+"""Comprehensive unit & closed-loop tests for AviatorPilot Next-Gen Lateral Control.
+
+Covers:
+- AviatorPlantModel speed scheduling and bounded lagd fusion
+- AviatorSmithPredictor understeer elimination, exact post-ROC anti-windup, S-curve release,
+  bumpless reset, and 9-corner robust stability (+-120 ms delay x +-25% gain mismatch)
+- AviatorPreviewFeedforward zero-noise curve entry, asymmetric exit, zero attenuation of
+  StarPilot lane centering on straightaways, and apex tapering
+- AviatorPingPongDamper transparency on curves & steady DC crown vs rapid 0.20 Hz damping
+- AviatorClothoidRateFF (c3 LatCtlCurv_NoRate_Actl) spatial units, deadzone, and strict
+  compliance with Panda ford.h 100 Hz magnitude (+-1600 CAN) & ROC (+-40 CAN/10ms) bounds
+  across engagement, curves, mid-turn driver press, and disengagement
+- End-to-end simulation & PandaSafetyMirror zero-violation proof
+"""
+from __future__ import annotations
+
+import math
+import unittest
+
+from opendbc.bluepilot_lateral.host_types import MODEL_T_IDXS
+from openpilot.starpilot.car.ford.aviator_nextgen_control import (
+  AviatorClothoidRateFF,
+  AviatorNextGenLateral,
+  AviatorPingPongDamper,
+  AviatorPlantConfig,
+  AviatorPlantModel,
+  AviatorPreviewFeedforward,
+  AviatorSmithPredictor,
+)
+from tools.aviator.calibrate_nextgen import (
+  PANDA_C3_CAN_SCALE,
+  PANDA_C3_MAX_CAN,
+  PANDA_C3_ROC_100HZ,
+  run_pingpong_scenario,
+  run_simulation_suite,
+)
+
+
+class TestAviatorNextGenControl(unittest.TestCase):
+  def test_plant_model_speed_schedule_and_bounded_lagd_fusion(self):
+    pm = AviatorPlantModel()
+    l_city, t_city = pm.dynamics(10.0, 0.0)
+    l_hwy, t_hwy = pm.dynamics(30.0, 0.0)
+    self.assertGreater(l_city, l_hwy)
+    self.assertLess(t_city, t_hwy)
+
+    # Extreme noisy lagd must stay tightly clamped within +-lagd_max_dev_s
+    l_hi, _ = pm.dynamics(22.0, 0.59)
+    l_nom, _ = pm.dynamics(22.0, 0.0)
+    self.assertLessEqual(abs(l_hi - l_nom), pm.config.lagd_max_dev_s + 1e-6)
+
+  def test_smith_predictor_closes_understeer_without_oscillation(self):
+    sp = AviatorSmithPredictor(dt=0.01)
+    # Simulate 20% EPS understeer with 350 ms dead-time & 90 ms lag
+    delay_steps = 35
+    pipe = [0.0] * delay_steps
+    y = 0.0
+    a = math.exp(-0.01 / 0.09)
+    ref = 0.0040
+    peak = 0.0
+    for step in range(800):  # 8 s
+      trim = sp.update(ref, y, v_ego=16.0, lateral_delay_s=0.44, clean=True)
+      u = ref + trim
+      sp.record_applied(u)
+      delayed = pipe.pop(0)
+      pipe.append(u)
+      y = a * y + (1.0 - a) * (0.80 * delayed)
+      peak = max(peak, y)
+    # Without Smith, y settles to 0.80 * 0.0040 = 0.00320 (80%).
+    # With Smith (+-24% cap), y should reach >= 0.00385 (>= 96%) with negligible overshoot.
+    self.assertGreater(y, 0.00385)
+    self.assertLess(peak, 0.00420)
+
+  def test_smith_predictor_post_roc_anti_windup_and_unclean_leak(self):
+    sp = AviatorSmithPredictor(dt=0.01)
+    # Feed a large target while realized rack command is clamped at 0.001 (simulated PSCM sat)
+    for _ in range(300):
+      sp.update(0.008, 0.001, v_ego=18.0, lateral_delay_s=0.44, clean=False)
+      sp.record_applied(0.001)
+    self.assertAlmostEqual(sp.u_i, 0.0, places=5)
+    self.assertAlmostEqual(sp.d_est, 0.0, places=5)
+
+    # Clean curve then abrupt driver press must leak integral back down
+    for _ in range(300):
+      tr = sp.update(0.004, 0.0032, v_ego=18.0, lateral_delay_s=0.44, clean=True)
+      sp.record_applied(0.004 + tr)
+    built = sp.u_i
+    self.assertGreater(built, 0.0003)
+    for _ in range(150):
+      sp.update(0.004, 0.0032, v_ego=18.0, lateral_delay_s=0.44, clean=False)
+      sp.record_applied(0.0032)
+    self.assertLess(sp.u_i, built * 0.15)
+
+  def test_preview_feedforward_leads_curves_and_preserves_straight_lane_centering(self):
+    pf = AviatorPreviewFeedforward(dt=0.01)
+    v = 20.0
+    # 1. Straight road (model yaw rate = 0) with non-zero LaneCentering desiredCurvature:
+    # Differential preview MUST output strictly 0.0 (zero attenuation of StarPilot centering!).
+    zeros = [0.0] * len(MODEL_T_IDXS)
+    for _ in range(50):
+      delta = pf.update(0.0006, v, zeros, 0.44, bypass=False)
+    self.assertAlmostEqual(delta, 0.0, places=7)
+
+    # 2. Curve approaching ahead (yaw rate ramps from 0 -> 0.004 * v over 0.5 s):
+    entering_yr = [0.004 * min(1.0, t / 0.5) * v for t in MODEL_T_IDXS]
+    for _ in range(40):
+      delta_entry = pf.update(0.0005, v, entering_yr, 0.44, bypass=False)
+    self.assertGreater(delta_entry, 0.00025)
+    self.assertLessEqual(delta_entry, pf.config.preview_max_abs + 1e-9)
+
+    # 3. Curve exiting ahead (symmetric reverse ramp) must be gentler than entry (asymmetric gain)
+    pf.reset()
+    exiting_yr = [0.004 * max(0.0, 1.0 - t / 0.5) * v for t in MODEL_T_IDXS]
+    for _ in range(40):
+      delta_exit = pf.update(0.0040, v, exiting_yr, 0.44, bypass=False)
+    self.assertLess(delta_exit, 0.0)
+    self.assertLess(abs(delta_exit), abs(delta_entry))
+
+  def test_pingpong_damper_kills_straight_hunting_but_passes_curves_and_crown(self):
+    damper = AviatorPingPongDamper(dt=0.01)
+    # 1. On a real curve (road_kappa_max = 0.0020 > 0.0006): must pass 100% unmodified
+    out_curve = damper.update(0.0020, 20.0, road_kappa_max=0.0020, enabled=True)
+    self.assertEqual(out_curve, 0.0020)
+    self.assertEqual(damper.hunt_intensity, 0.0)
+
+    # 2. Steady DC crown bias on a straightaway (no sign reversals): must pass unmodified
+    damper.reset()
+    for _ in range(600):
+      out_dc = damper.update(0.0003, 20.0, road_kappa_max=0.0001, enabled=True)
+    self.assertEqual(damper.hunt_intensity, 0.0)
+    self.assertAlmostEqual(out_dc, 0.0003, places=6)
+
+    # 3. Alternating 0.20 Hz straightaway ping-pong (+-0.0004): damper must engage & attenuate
+    damper.reset()
+    peak_out_late = 0.0
+    for step in range(2000):  # 20 s = 4 cycles @ 0.20 Hz
+      t = step * 0.01
+      cmd = 0.0004 * math.sin(2.0 * math.pi * 0.20 * t)
+      out = damper.update(cmd, 20.0, road_kappa_max=0.00005, enabled=True)
+      if t >= 12.0:
+        peak_out_late = max(peak_out_late, abs(out))
+    self.assertGreater(damper.hunt_intensity, 0.85)
+    self.assertLess(peak_out_late, 0.00028)  # >= 30% peak attenuation
+
+  def test_c3_clothoid_rate_stays_inside_panda_100hz_bounds_including_driver_press(self):
+    ng = AviatorNextGenLateral(dt=0.01)
+    v = 18.0
+    path_x = [v * t for t in MODEL_T_IDXS]
+
+    # Straight road: strictly 0.0
+    zeros = [0.0] * len(MODEL_T_IDXS)
+    self.assertEqual(ng.compute_c3_rate(v, zeros, path_x, bypass=False), 0.0)
+
+    # Huge sudden sharp curve entry -> must NEVER exceed Panda magnitude or 100 Hz ROC!
+    sharp_yr = [0.012 * min(1.0, t / 0.4) * v for t in MODEL_T_IDXS]
+    last_can = 0
+    for step in range(120):
+      c3 = ng.compute_c3_rate(v, sharp_yr, path_x, bypass=False)
+      cur_can = int(round(c3 * PANDA_C3_CAN_SCALE))
+      self.assertLessEqual(abs(cur_can), PANDA_C3_MAX_CAN)
+      self.assertLessEqual(abs(cur_can - last_can), PANDA_C3_ROC_100HZ)
+      last_can = cur_can
+    self.assertGreater(last_can, 800)  # genuinely commanding non-trivial c3 clothoid FF
+
+    # Mid-turn driver press (latActive STILL True): reset_on_driver_press + bypass=True
+    # MUST slew smoothly back to 0 without violating Panda's 40 CAN/tick ROC check!
+    ng.reset_on_driver_press(measured=0.004)
+    for _ in range(60):
+      c3 = ng.compute_c3_rate(v, sharp_yr, path_x, bypass=True)
+      cur_can = int(round(c3 * PANDA_C3_CAN_SCALE))
+      self.assertLessEqual(abs(cur_can - last_can), PANDA_C3_ROC_100HZ)
+      last_can = cur_can
+    self.assertEqual(last_can, 0)
+
+  def test_full_closed_loop_simulation_beats_baseline_with_zero_panda_violations(self):
+    report = run_simulation_suite()
+    # Every single scenario and robustness corner must have ZERO Panda safety violations
+    for base, ng in report["scenarios"]:
+      self.assertEqual(ng.panda_violations, 0, f"{ng.name}: {ng.extra}")
+    self.assertEqual(report["pingpong"]["nextgen"]["panda_violations"], 0)
+    for rob in report["robustness"]:
+      self.assertEqual(rob.panda_violations, 0, f"{rob.name}: {rob.extra}")
+      if "gain=1.25" in rob.name:
+        # Even under extreme +25% over-gain + +-120 ms dead-time mismatch, Smith pulls
+        # tracking well down from 125% open-loop without diverging.
+        self.assertLess(rob.tracking_pct, 116.0, f"Failed to pull down over-gain on {rob.name}")
+        self.assertLess(rob.overshoot_pct, 32.0, f"Diverged on {rob.name}")
+      else:
+        self.assertLess(rob.overshoot_pct, 10.0, f"Excessive overshoot on {rob.name}")
+
+    # City turn (20% understeer): Next-Gen must substantially beat baseline tracking, RMSE, and entry lag
+    city_base, city_ng = report["scenarios"][0]
+    self.assertGreater(city_ng.tracking_pct, city_base.tracking_pct + 8.0)
+    self.assertLess(city_ng.rmse_mrad, city_base.rmse_mrad * 0.85)
+    self.assertLess(city_ng.entry_lag_ms, city_base.entry_lag_ms - 50.0)
+
+    # Straightaway 0.20 Hz ping-pong: Next-Gen must crush late oscillation RMS by >50%
+    pp_base = report["pingpong"]["baseline"]
+    pp_ng = report["pingpong"]["nextgen"]
+    self.assertLess(pp_ng["rms_late_cm"], pp_base["rms_late_cm"] * 0.50)
+
+
+if __name__ == "__main__":
+  unittest.main()

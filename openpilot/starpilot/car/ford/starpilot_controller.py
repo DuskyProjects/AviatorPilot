@@ -29,6 +29,7 @@ from opendbc.bluepilot_lateral.core.values_ext import (
 )
 from opendbc.bluepilot_lateral.params.manifest import default, value
 from openpilot.starpilot.car.ford.aviator_autotune import AviatorAngleAutoTuner
+from openpilot.starpilot.car.ford.aviator_nextgen_control import AviatorNextGenLateral
 
 # The host negates path angle before packing the DBC range [-0.5, 0.5235] rad.
 # Keep saturation and clamping in the internal convention to prevent unsigned wrap.
@@ -241,6 +242,9 @@ class StarPilotFordController:
     self._angle_limits = BP_ANGLE_LIMITS_100HZ if self._is_aviator else BP_ANGLE_LIMITS
     self.conditioner = AviatorLeadConditioner(dt=self._steer_dt) if self._is_aviator else CurvatureConditioner(dt=self._steer_dt)
     self.micro_trim = AviatorCurvatureMicroTrim(dt=self._steer_dt) if self._is_aviator else None
+    self.nextgen = AviatorNextGenLateral(dt=self._steer_dt) if self._is_aviator else None
+    self.use_nextgen_control = self._is_aviator
+    self.nextgen_telemetry: dict[str, float] = {}
     self.native_curvature_bounds: tuple[float, float] | None = None
     # StarPilot uses the platform defaults, not hidden BluePilot user adjustment knobs.
     for attr, key in ANGLE_SETTINGS:
@@ -346,6 +350,8 @@ class StarPilotFordController:
       self.conditioner.reset()
       if self.micro_trim is not None:
         self.micro_trim.reset()
+      if self.nextgen is not None:
+        self.nextgen.reset(measured if math.isfinite(measured) else 0.0)
       self.shared.path_angle_last = 0.0
       self.bp_path_angle_final = 0.0
       self.bp_angle_rate_limited = False
@@ -398,6 +404,8 @@ class StarPilotFordController:
       self.conditioner.reset()
       if self.micro_trim is not None:
         self.micro_trim.reset()
+      if self.nextgen is not None:
+        self.nextgen.reset(measured if math.isfinite(measured) else 0.0)
       self.shared.path_angle_last = 0.0
       self.bp_path_angle_final = 0.0
       self.bp_angle_rate_limited = False
@@ -451,6 +459,8 @@ class StarPilotFordController:
       self.conditioner.reset()
       if self.micro_trim is not None:
         self.micro_trim.reset()
+      if self.nextgen is not None:
+        self.nextgen.reset(measured if math.isfinite(measured) else 0.0)
       self.stall_blip_frames_left -= 1
       self.angle_stall_blip_active = True
       self.shared.path_angle_last = 0.0
@@ -511,9 +521,20 @@ class StarPilotFordController:
 
     # Shared centering is applied upstream; there is no second lane-position controller.
     kappa_cmd = float(requested_curvature)
+    _cond_bypass = bool(CS.out.steeringPressed or self.lane_change or _pscm_lim >= 1 or _in_hard_sat)
+    _model = self.inputs.model
+    _yaw_rates = _model.orientationRate.z if _model is not None else None
+    _path_x = _model.position.x if _model is not None else None
+    _lat_delay = float(getattr(self.inputs, 'lateral_delay', 0.0))
 
-    kappa_cmd = self.conditioner.update(
-      kappa_cmd, v_ego, bypass=bool(CS.out.steeringPressed or self.lane_change or _pscm_lim >= 1 or _in_hard_sat))
+    if self.nextgen is not None and self.use_nextgen_control:
+      kappa_cmd = self.nextgen.condition_command(
+        kappa_cmd, v_ego, _yaw_rates, _lat_delay,
+        bypass=_cond_bypass,
+        lane_centering_enabled=self._lane_centering_enabled,
+      )
+    else:
+      kappa_cmd = self.conditioner.update(kappa_cmd, v_ego, bypass=_cond_bypass)
 
     # BluePilot: clip kappa_cmd to current_curvature (measured, from yaw rate) +- CURVATURE_ERROR,
     # mirroring lateral_curv_ext.py's apply_ford_curvature_limits_ext exactly (same formula, same
@@ -546,6 +567,8 @@ class StarPilotFordController:
       self.conditioner.reset()
       if self.micro_trim is not None:
         self.micro_trim.reset()
+      if self.nextgen is not None:
+        self.nextgen.reset_on_driver_press(measured=current_curvature)
 
     lateral_uncertainty = 0.0  # no curvature-limit ladder until angle-mode torque display is defined
 
@@ -581,8 +604,8 @@ class StarPilotFordController:
       # As the curve gets bigger, we will need a little boost to the signal to to not understeer
       self.curvature_factor = interp(abs(kappa_cmd), [0.0007, 0.001], [self.low_gain_calc, self.high_gain_calc])
 
-    micro_trim = 0.0
-    if self.micro_trim is not None:
+    closed_loop_trim = 0.0
+    if self.nextgen is not None and self.use_nextgen_control:
       eps_amps_trim = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
       trim_clean = (
         not CS.out.steeringPressed
@@ -594,12 +617,29 @@ class StarPilotFordController:
         and abs(float(CS.out.steeringTorque)) < 1.0
         and (eps_amps_trim < 30.0 or eps_amps_trim >= 135.0)
       )
-      micro_trim = self.micro_trim.update(
-        kappa_cmd, current_curvature, v_ego,
-        float(getattr(self.inputs, 'lateral_delay', 0.0)),
-        clean=trim_clean,
+      closed_loop_trim = self.nextgen.compute_smith_trim(
+        kappa_cmd, current_curvature, v_ego, _lat_delay, clean=trim_clean,
       )
-    path_angle_calc = (kappa_cmd + micro_trim) * v_ego * self.curvature_factor
+      curvature_rate = self.nextgen.compute_c3_rate(
+        v_ego, _yaw_rates, _path_x,
+        bypass=bool(_cond_bypass or self.shared.bp_curvature_deviation_limited),
+      )
+    elif self.micro_trim is not None:
+      eps_amps_trim = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
+      trim_clean = (
+        not CS.out.steeringPressed
+        and not self.lane_change
+        and _pscm_lim == 0
+        and not _in_hard_sat
+        and not self.shared.bp_curvature_deviation_limited
+        and not self.bp_angle_rate_limited
+        and abs(float(CS.out.steeringTorque)) < 1.0
+        and (eps_amps_trim < 30.0 or eps_amps_trim >= 135.0)
+      )
+      closed_loop_trim = self.micro_trim.update(
+        kappa_cmd, current_curvature, v_ego, _lat_delay, clean=trim_clean,
+      )
+    path_angle_calc = (kappa_cmd + closed_loop_trim) * v_ego * self.curvature_factor
     path_angle = path_angle_calc
 
     # PSCM authority limit clamp.
@@ -652,6 +692,13 @@ class StarPilotFordController:
                             self.shared.path_angle_last + _soft_roc))
     # BluePilot: did the soft ROC clip actually limit the path_angle we wanted to send this frame?
     self.bp_angle_rate_limited = bool(abs(path_angle - _path_angle_pre_roc) > 1e-9)
+
+    # Feed post-ROC / post-PSCM-clip realized curvature back into Smith internal model (exact anti-windup).
+    if self.nextgen is not None and self.use_nextgen_control:
+      denom = v_ego * self.curvature_factor
+      realized_kappa = (path_angle / denom) if denom > 0.1 else kappa_cmd
+      self.nextgen.record_applied(realized_kappa)
+      self.nextgen_telemetry = self.nextgen.telemetry()
 
     # c0 always zero -- no centering trim in angle mode.
     path_offset = 0.0
