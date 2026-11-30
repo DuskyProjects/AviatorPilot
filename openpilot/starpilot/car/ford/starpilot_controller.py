@@ -443,10 +443,27 @@ class StarPilotFordController:
     if is_aviator and chassis_drive_mode in (3, 4):
       # Lincoln Excite/Sport mode firms EPS rack response; add 5% on-center highway damping
       self.low_gain_calc *= 0.95
-    self.high_gain_calc = interp(v_ego, [13.5, 26.82], [(1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)])
-
-    # As the curve gets bigger, we will need a little boost to the signal to to not understeer
-    self.curvature_factor = interp(abs(kappa_cmd), [0.0007, 0.001], [self.low_gain_calc, self.high_gain_calc])
+    if is_aviator:
+      # 2020 Aviator pinion-calibrated 3-point gain curve:
+      # - Straights (<=0.0007): calm on-center damping
+      # - Gentle/highway curves (0.0025): eliminates +19%..+36% oversteer (curve cutting)
+      # - Sharp turns/ramps (>=0.006): boosts past Nexteer EPS roll-off (lifts 0.82..0.92 -> ~1.00)
+      self.mid_gain_calc = interp(
+        v_ego, [13.5, 26.82],
+        [(1.04 * self.low_speed_curv_factor), (0.86 * self.high_speed_curv_factor)]
+      )
+      self.high_gain_calc = interp(
+        v_ego, [13.5, 26.82],
+        [(1.55 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)]
+      )
+      self.curvature_factor = interp(
+        abs(kappa_cmd), [0.0007, 0.0025, 0.006],
+        [self.low_gain_calc, self.mid_gain_calc, self.high_gain_calc]
+      )
+    else:
+      self.high_gain_calc = interp(v_ego, [13.5, 26.82], [(1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)])
+      # As the curve gets bigger, we will need a little boost to the signal to to not understeer
+      self.curvature_factor = interp(abs(kappa_cmd), [0.0007, 0.001], [self.low_gain_calc, self.high_gain_calc])
 
     path_angle_calc = kappa_cmd * v_ego * self.curvature_factor
     path_angle = path_angle_calc
@@ -482,8 +499,9 @@ class StarPilotFordController:
         # Slippery / Deep Conditions: soften steering rate slightly for low-mu stability
         _soft_roc *= 0.92
       eps_amps = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
-      if eps_amps > 35.0:
+      if 35.0 < eps_amps < 135.0:
         # Predictive EPS motor-current guard: taper ROC smoothly before thermal/current wall
+        # (ignore 0xFFF = 140.75 A NoDataExists startup sentinel)
         _soft_roc *= float(interp(eps_amps, [35.0, 60.0], [1.0, 0.5]))
       delta_req = path_angle - self.shared.path_angle_last
       opposing_tq = (max(0.0, -math.copysign(1.0, delta_req) * float(CS.out.steeringTorque))
@@ -585,6 +603,7 @@ class StarPilotFordController:
         lane_change=bool(self.lane_change),
         eps_current_amps=float(getattr(CS, 'eps_current_amps', 0.0)),
         chassis_drive_mode=chassis_drive_mode,
+        a_ego=float(CS.out.aEgo),
       )
 
     return LateralResult(

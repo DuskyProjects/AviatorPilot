@@ -127,6 +127,7 @@ LANE_CHANGE_MIN_MPS = 15.0         # ~33.5 mph lower edge for lane-change tuning
 MAX_ACCEL_MPS2 = 2.0               # ignore hard braking / hard launches
 MAX_DRIVER_TORQUE_NM = 1.0         # ignore when hands exert >1 Nm on wheel
 MAX_EPS_CURRENT_AMPS = 30.0        # pause learning under high EPS motor current / near-thermal load
+EPS_CURRENT_SENTINEL_AMPS = 135.0  # 0xFFF NoDataExists on 0x082 SteMdule_I_Est decodes to 140.75 A
 DEFAULT_DELAY_S = 0.42             # lagd baseline (0.22 actuator + 0.20 estimator offset)
 MIN_DELAY_S = 0.15
 MAX_DELAY_S = 0.60                 # real 2020 Aviator LiveDelay measures ~0.42-0.49 s
@@ -391,6 +392,7 @@ class AviatorAngleAutoTuner:
     lane_change: bool,
     eps_current_amps: float = 0.0,
     chassis_drive_mode: int = 0,
+    a_ego: float | None = None,
   ) -> None:
     """Ingest one lateral frame (20 Hz or 100 Hz) and adapt Aviator angle factors if clean."""
     if not (math.isfinite(dt) and dt > 0.0):
@@ -421,8 +423,16 @@ class AviatorAngleAutoTuner:
         for bucket in self._buckets.values():
           bucket.reset()
 
-      accel_est = 0.0 if self._prev_v_ego is None else abs(v_ego - self._prev_v_ego) / dt
+      # Prefer Kalman-filtered a_ego from CarState: at 100 Hz (dt=0.01 s), raw 50 Hz
+      # speed quantization steps (0.03 m/s) otherwise look like 3.0 m/s^2 accel spikes.
+      if a_ego is not None and math.isfinite(a_ego):
+        accel_est = abs(a_ego)
+      else:
+        accel_est = 0.0 if self._prev_v_ego is None else abs(v_ego - self._prev_v_ego) / max(dt, STEER_DT)
       self._prev_v_ego = v_ego
+
+      abs_amps = abs(eps_current_amps)
+      eps_current_ok = (abs_amps < MAX_EPS_CURRENT_AMPS) or (abs_amps >= EPS_CURRENT_SENTINEL_AMPS)
 
       # Any disengagement, driver intervention, saturation, high motor current, or limit clip
       # resets the clean-observation window so we never wind up against a physical wall.
@@ -432,7 +442,7 @@ class AviatorAngleAutoTuner:
         and not human_turn
         and not stall_blip
         and abs(steering_torque) < MAX_DRIVER_TORQUE_NM
-        and abs(eps_current_amps) < MAX_EPS_CURRENT_AMPS
+        and eps_current_ok
         and pscm_lim == 0
         and not hard_sat
         and not angle_rate_limited

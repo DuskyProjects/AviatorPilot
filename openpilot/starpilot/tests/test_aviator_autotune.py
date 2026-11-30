@@ -181,6 +181,25 @@ class AviatorAutoTuneTest(unittest.TestCase):
     self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], new_val)
     self.assertEqual(tuner.consume_pending_writes(), {})
 
+  def test_100hz_quantized_speed_steps_learn_cleanly_with_kalman_a_ego(self):
+    tuner = AviatorAngleAutoTuner()
+    # Simulate 50 Hz 0.03 m/s speed quantization on a 100 Hz tick (which used to look like 3.0 m/s^2!)
+    for i in range(450):
+      v = 14.0 + 0.03 * ((i // 2) % 2)
+      tuner.observe(
+        dt=0.01, lat_active=True, v_ego=v, a_ego=0.15, kappa_cmd=0.004, measured_curvature=0.0032,
+        lateral_delay_s=0.45, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=3.0, chassis_drive_mode=1,
+      )
+    self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+
+  def test_eps_current_0xfff_sentinel_does_not_block_learning(self):
+    tuner = AviatorAngleAutoTuner()
+    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032,
+          eps_current_amps=140.75, a_ego=0.1, dt=0.01)
+    self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+
 
 if __name__ == "__main__":
   unittest.main()
