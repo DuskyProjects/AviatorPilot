@@ -56,7 +56,7 @@ CACHE_FILENAME = "aviator-review-cache.json"
 HISTORY_FILENAME = "aviator-autotune-history.jsonl"
 MAX_HISTORY_ITEMS = 80
 MAX_SCAN_SEGMENTS = 36
-MAX_SCAN_WALL_S = 45.0
+MAX_SCAN_WALL_S = 120.0
 SERIES_MAX_POINTS = 140
 SERIES_CADENCE_S = 0.5
 
@@ -557,7 +557,7 @@ def analyze_route_segments(
         which = event.which()
         if which not in (
           "carState", "controlsState", "carControl", "modelV2",
-          "pandaStates", "selfdriveState", "liveDelay", "logMessage",
+          "pandaStates", "selfdriveState", "lateralDelay", "liveDelay", "logMessage",
         ):
           continue
 
@@ -581,8 +581,9 @@ def analyze_route_segments(
         elif which == "carControl":
           lat_active = bool(event.carControl.latActive)
 
-        elif which == "liveDelay":
-          d = float(event.liveDelay.lateralDelay)
+        elif which in ("lateralDelay", "liveDelay"):
+          msg = event.lateralDelay if which == "lateralDelay" else event.liveDelay
+          d = float(msg.lateralDelay)
           if MIN_DELAY_S <= d <= MAX_DELAY_S:
             live_delay_s = d
             if len(delay_samples) < 2000:

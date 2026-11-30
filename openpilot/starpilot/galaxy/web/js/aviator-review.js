@@ -381,7 +381,7 @@ export const AviatorReviewPanel = {
               <div class="gx-aviator__slider-val">
                 <strong>{{ sliderDisplay(slider) }}</strong>
                 <span class="gx-tuner__badge" :data-tone="slider.atBaseline ? 'saved' : 'review'">
-                  {{ slider.atBaseline ? 'Baseline ' + slider.baselineLabel : 'Baseline ' + slider.baselineLabel }}
+                  {{ slider.atBaseline ? 'At baseline' : 'Baseline ' + slider.baselineLabel }}
                 </span>
               </div>
             </div>

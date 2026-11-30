@@ -69,7 +69,7 @@ def _make_synthetic_segment_events() -> list[_FakeEvent]:
       return -0.0050  # sharp
     return 0.0
 
-  events.append(_FakeEvent("liveDelay", t0_ns, SimpleNamespace(lateralDelay=delay_s)))
+  events.append(_FakeEvent("lateralDelay", t0_ns, SimpleNamespace(lateralDelay=delay_s)))
 
   for step in range(int(40.0 / dt)):
     t_s = step * dt
