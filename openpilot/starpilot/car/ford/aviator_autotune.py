@@ -126,9 +126,9 @@ HIGH_SPEED_MIN_MPS = 22.0          # ~49 mph lower edge of highway regime
 LANE_CHANGE_MIN_MPS = 15.0         # ~33.5 mph lower edge for lane-change tuning
 MAX_ACCEL_MPS2 = 2.0               # ignore hard braking / hard launches
 MAX_DRIVER_TORQUE_NM = 1.0         # ignore when hands exert >1 Nm on wheel
-DEFAULT_DELAY_S = 0.25             # fallback lateral delay before lagd converges
+DEFAULT_DELAY_S = 0.42             # lagd baseline (0.22 actuator + 0.20 estimator offset)
 MIN_DELAY_S = 0.15
-MAX_DELAY_S = 0.45
+MAX_DELAY_S = 0.60                 # real 2020 Aviator LiveDelay measures ~0.42-0.49 s
 LEARNING_RATE = 0.12               # damped exponential gain step per update
 LIVE_RAMP_RATE_PER_S = 0.02        # smooth in-memory factor transition (imperceptible)
 MANUAL_OVERRIDE_GRACE_S = 60.0     # pause adapting a key after manual Galaxy change
@@ -194,7 +194,7 @@ class AviatorAngleAutoTuner:
     self._enabled: bool = True
 
     # Delay-alignment command ring buffer: (t, kappa_cmd, v_ego, lane_change)
-    self._history: deque[tuple[float, float, float, bool]] = deque(maxlen=30)
+    self._history: deque[tuple[float, float, float, bool]] = deque(maxlen=40)
 
     # Straightaway oscillation tracker
     self._osc_side: int = 0

@@ -129,7 +129,8 @@ class CarState(CarStateBase):
         self.lat_ctl_ste_stat = int(trailer["LatCtlSte_D_Stat"])
         self.steer_drive_mode = int(trailer["SelDrvMdeSte_D_Stat"])
         if self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2:
-          ret.steerFaultTemporary |= self.lat_ctl_ste_stat not in (1, 2, 3)
+          # Classic CAN 0x417 LatCtlSte_D_Stat: 0=Inactive, 1=Available, 2=Active, 3=RampOut; >=4 is fault/denied
+          ret.steerFaultTemporary |= self.lat_ctl_ste_stat not in (0, 1, 2, 3)
       if cp.ts_nanos["Lane_Assist_Data3_FD1"]["LaActAvail_D_Actl"] > 0:
         lka3 = cp.vl["Lane_Assist_Data3_FD1"]
         self.la_act_avail = int(lka3["LaActAvail_D_Actl"])
