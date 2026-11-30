@@ -10,7 +10,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.swaglog import cloudlog
 from openpilot.starpilot.saved_document import commit_exact
 from openpilot.starpilot.saved_source import read_saved
-from openpilot.starpilot.car.ford.aviator_autotune import AUTOTUNE_KEYS, format_param
+from openpilot.starpilot.car.ford.aviator_autotune import AUTOTUNE_KEYS, KEY_LANE_STRENGTH, format_param
 from openpilot.starpilot.lateral.learning_preferences import read_preference as read_learning_preference
 
 from opendbc.bluepilot_lateral.core.values_ext import BP_LATERAL_PARAMS
@@ -89,6 +89,8 @@ class BluePilotInputs:
     self.controller_choice = FordController.BLUEPILOT_CURVATURE
     self.current_inputs_valid = False
     self.auto_learn_enabled = False
+    self.lane_centering_enabled = False
+    self.lane_center_offset_m = 0.0
     self.aviator_autotuner = None
     self._last_raw_factors: dict[str, bytes | None] = {}
     self._latest_saved_factors: dict[str, float] = {}
@@ -136,7 +138,7 @@ class BluePilotInputs:
         tuner.mark_persisted(key, new_val)
         self._last_raw_factors[key] = format_param(new_val)
         reason = tuner.get_last_reason(key)
-        cloudlog.info(f"AviatorAutoTune persisted {key}: {old_val:.2f} -> {new_val:.2f}" + (f" ({reason})" if reason else ""))
+        cloudlog.info(f"AviatorAutoTune persisted {key}: {old_val:g} -> {new_val:g}" + (f" ({reason})" if reason else ""))
 
   def read_settings(self):
     self.controller_choice, entries = self._read_settings()
@@ -177,6 +179,22 @@ class BluePilotInputs:
             pass
       if value is not None:
         entries.append(FrameInputs.Param(key, encode(value)))
+    if is_aviator:
+      lc_raw, lc_ok = read_saved(self.params, "LaneCentering", 8)
+      self.lane_centering_enabled = bool(lc_ok and lc_raw == b"1")
+      off_raw, off_ok = read_saved(self.params, "LaneCenterOffset", 16)
+      try:
+        self.lane_center_offset_m = float(off_raw) if (off_ok and off_raw is not None) else 0.0
+      except (TypeError, ValueError):
+        self.lane_center_offset_m = 0.0
+      str_raw, str_ok = read_saved(self.params, KEY_LANE_STRENGTH, 16)
+      if str_ok:
+        self._last_raw_factors[KEY_LANE_STRENGTH] = str_raw
+        try:
+          if str_raw is not None:
+            parsed_factors[KEY_LANE_STRENGTH] = float(str_raw)
+        except (TypeError, ValueError):
+          pass
     if is_aviator and parsed_factors:
       self._latest_saved_factors = dict(parsed_factors)
     if is_aviator and self.aviator_autotuner is not None:
@@ -287,6 +305,8 @@ class FordBluePilotController(BluePilotLateral):
         tuner.load_initial(getattr(self.inputs_source, "_latest_saved_factors", {}))
       if self.starpilot_controller is not None:
         self.starpilot_controller._external_saved_sync = True
+        self.starpilot_controller._lane_centering_enabled = bool(getattr(self.inputs_source, "lane_centering_enabled", False))
+        self.starpilot_controller._lane_center_offset_m = float(getattr(self.inputs_source, "lane_center_offset_m", 0.0))
       self.inputs_source.aviator_autotuner = tuner
       if tuner is not None:
         tuner.set_enabled(bool(getattr(self.inputs_source, "auto_learn_enabled", False)))

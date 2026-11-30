@@ -7,6 +7,7 @@ from openpilot.starpilot.car.ford.aviator_autotune import (
   KEY_HIGH_DAMPENING,
   KEY_HIGH_SPEED,
   KEY_LANE_CHANGE,
+  KEY_LANE_STRENGTH,
   KEY_LOW_SPEED,
   SPECS,
   STEER_DT,
@@ -48,11 +49,12 @@ def _feed(tuner: AviatorAngleAutoTuner, *, seconds: float, v_ego: float, cmd_fn,
 class AviatorAutoTuneTest(unittest.TestCase):
   def test_snap_to_step_matches_galaxy_grid(self):
     for key, spec in SPECS.items():
-      for probe in (spec.auto_min - 0.5, spec.auto_min, 1.0, 1.037, 1.124, spec.auto_max, spec.auto_max + 0.5):
+      origin = spec.ui_min if spec.grid_origin is None else spec.grid_origin
+      for probe in (spec.auto_min - 0.5, spec.auto_min, spec.default, 1.037, 1.124, spec.auto_max, spec.auto_max + 0.5):
         snapped = snap_to_step(probe, spec, clamp_auto=True)
         self.assertGreaterEqual(snapped, spec.auto_min - 1e-9, key)
         self.assertLessEqual(snapped, spec.auto_max + 1e-9, key)
-        steps = (snapped - spec.ui_min) / spec.step
+        steps = (snapped - origin) / spec.step
         self.assertTrue(math.isclose(steps, round(steps), rel_tol=0, abs_tol=1e-7), (key, snapped))
 
   def test_low_speed_understeer_adapts_upward_and_persists(self):
@@ -105,7 +107,7 @@ class AviatorAutoTuneTest(unittest.TestCase):
       tuner = AviatorAngleAutoTuner()
       _feed(tuner, seconds=5.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.002, **flag)
       for key in AUTOTUNE_KEYS:
-        self.assertEqual(tuner.get_targets()[key], 1.0, flag)
+        self.assertEqual(tuner.get_targets()[key], SPECS[key].default, flag)
       self.assertEqual(tuner.consume_pending_writes(), {}, flag)
 
   def test_manual_galaxy_override_wins_and_starts_grace_period(self):
@@ -199,6 +201,50 @@ class AviatorAutoTuneTest(unittest.TestCase):
     _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032,
           eps_current_amps=140.75, a_ego=0.1, dt=0.01)
     self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+
+  def test_lane_ping_pong_reduces_lane_centering_strength_on_galaxy_grid(self):
+    tuner = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.65})
+    # 0.4 Hz +/-0.18 m lane ping-pong on highway with LaneCentering enabled -> steps down -5% (1.65 -> 1.575)
+    for i in range(900):
+      t = i * 0.01
+      err = 0.18 * math.sin(2.0 * math.pi * 0.4 * t)
+      tuner.observe(
+        dt=0.01, lat_active=True, v_ego=28.0, a_ego=0.0, kappa_cmd=0.0002, measured_curvature=0.0002,
+        lateral_delay_s=0.42, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=err,
+      )
+    self.assertEqual(tuner.get_targets()[KEY_LANE_STRENGTH], 1.575)
+    self.assertEqual(tuner.get_last_reason(KEY_LANE_STRENGTH), "lane_pingpong")
+    self.assertIn(KEY_LANE_STRENGTH, tuner.consume_pending_writes())
+
+  def test_lane_persistent_drift_boosts_lane_centering_strength(self):
+    tuner = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.50})
+    # Persistent +0.20 m one-side offset for 8 s with zero oscillation -> steps up +3% (1.50 -> 1.545)
+    for i in range(850):
+      tuner.observe(
+        dt=0.01, lat_active=True, v_ego=28.0, a_ego=0.0, kappa_cmd=0.0002, measured_curvature=0.0002,
+        lateral_delay_s=0.42, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=0.20,
+      )
+    self.assertEqual(tuner.get_targets()[KEY_LANE_STRENGTH], 1.545)
+    self.assertTrue(tuner.get_last_reason(KEY_LANE_STRENGTH).startswith("lane_drift="))
+
+  def test_lane_centering_disabled_never_touches_strength(self):
+    tuner = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.65})
+    for i in range(900):
+      t = i * 0.01
+      tuner.observe(
+        dt=0.01, lat_active=True, v_ego=28.0, a_ego=0.0, kappa_cmd=0.0002, measured_curvature=0.0002,
+        lateral_delay_s=0.42, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=False, lane_error_m=0.20 * math.sin(2.0 * math.pi * 0.4 * t),
+      )
+    self.assertEqual(tuner.get_targets()[KEY_LANE_STRENGTH], 1.65)
 
 
 if __name__ == "__main__":

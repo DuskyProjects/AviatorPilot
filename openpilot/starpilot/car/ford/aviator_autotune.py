@@ -28,12 +28,21 @@ KEY_LOW_SPEED = "FordLowSpeedFactor_ang"
 KEY_HIGH_SPEED = "FordHighSpeedFactor_ang"
 KEY_HIGH_DAMPENING = "FordHighSpeedDampening_ang"
 KEY_LANE_CHANGE = "lane_change_factor_high_ang"
+KEY_LANE_STRENGTH = "LaneCenteringStrength"
+
+FORD_FEEL_KEYS = (
+  KEY_LOW_SPEED,
+  KEY_HIGH_SPEED,
+  KEY_HIGH_DAMPENING,
+  KEY_LANE_CHANGE,
+)
 
 AUTOTUNE_KEYS = (
   KEY_LOW_SPEED,
   KEY_HIGH_SPEED,
   KEY_HIGH_DAMPENING,
   KEY_LANE_CHANGE,
+  KEY_LANE_STRENGTH,
 )
 
 
@@ -52,6 +61,7 @@ class ParamSpec:
   deadband_low: float
   deadband_high: float
   min_energy_s: float
+  grid_origin: float | None = None
 
 
 SPECS: dict[str, ParamSpec] = {
@@ -115,6 +125,22 @@ SPECS: dict[str, ParamSpec] = {
     deadband_high=1.06,
     min_energy_s=1.5 * (0.0005 ** 2),
   ),
+  KEY_LANE_STRENGTH: ParamSpec(
+    key=KEY_LANE_STRENGTH,
+    default=1.5,          # 100% on StarPilot Galaxy Lane Centering Strength (0.015 per 1%)
+    ui_min=0.5,
+    ui_max=3.0,
+    auto_min=0.90,        # 60% floor
+    auto_max=2.10,        # 140% ceiling
+    step=0.015,           # exact 1% step grid anchored at 0.0 (feature_settings_owner.py)
+    max_update=0.075,     # max 5% step per event
+    min_duration_s=6.0,
+    cooldown_s=30.0,
+    deadband_low=0.95,
+    deadband_high=1.05,
+    min_energy_s=0.0,
+    grid_origin=0.0,
+  ),
 }
 
 # Cleanliness & timing constants
@@ -142,17 +168,31 @@ OSC_ERROR_AMP = 0.00012            # rad/m tracking residual threshold
 OSC_MIN_REVERSALS = 4              # >= 4 half-cycles in 4 s (~0.5 Hz hunting)
 OSC_MIN_SPACING_S = 0.25
 
+# Lateral lane-position ping-pong & persistent drift detector (LaneCenteringStrength)
+LANE_MIN_VEGO_MPS = 13.5           # ~30 mph minimum for clean lane-position tuning
+LANE_MAX_CURV = 0.0020             # straights and gentle sweepers only
+LANE_PINGPONG_AMP_M = 0.12         # >= 12 cm alternating excursion past lane center
+LANE_PINGPONG_WINDOW_S = 8.0
+LANE_PINGPONG_MIN_REVERSALS = 4    # >= 4 alternating left/right swings in 8 s
+LANE_PINGPONG_MIN_SPACING_S = 0.50
+LANE_PINGPONG_STEP_DOWN = -0.075   # -5% on Galaxy Lane Centering Strength
+LANE_DRIFT_ERR_M = 0.15            # persistent >= 15 cm off-center on one side
+LANE_DRIFT_DEADBAND_M = 0.08
+LANE_DRIFT_HOLD_S = 6.0            # sustained 6 s clean drift with zero ping-pong
+LANE_DRIFT_STEP_UP = 0.045         # +3% on Galaxy Lane Centering Strength
+
 
 def snap_to_step(value: float, spec: ParamSpec, *, clamp_auto: bool = True) -> float:
   low = spec.auto_min if clamp_auto else spec.ui_min
   high = spec.auto_max if clamp_auto else spec.ui_max
+  origin = spec.ui_min if spec.grid_origin is None else spec.grid_origin
   clamped = min(high, max(low, float(value)))
-  steps = round((clamped - spec.ui_min) / spec.step)
-  snapped = spec.ui_min + steps * spec.step
+  steps = round((clamped - origin) / spec.step)
+  snapped = origin + steps * spec.step
   snapped = min(high, max(low, round(snapped, 4)))
   # Re-verify grid alignment after auto clamp
-  steps = round((snapped - spec.ui_min) / spec.step)
-  snapped = round(spec.ui_min + steps * spec.step, 4)
+  steps = round((snapped - origin) / spec.step)
+  snapped = round(origin + steps * spec.step, 4)
   if snapped < low - 1e-9:
     snapped = round(snapped + spec.step, 4)
   elif snapped > high + 1e-9:
@@ -204,6 +244,13 @@ class AviatorAngleAutoTuner:
     self._osc_last_flip_t: float = -1e9
     self._osc_reversals: deque[float] = deque(maxlen=16)
 
+    # Lateral lane-position ping-pong & drift tracker (LaneCenteringStrength)
+    self._lane_osc_side: int = 0
+    self._lane_osc_last_flip_t: float = -1e9
+    self._lane_osc_reversals: deque[float] = deque(maxlen=16)
+    self._lane_drift_side: int = 0
+    self._lane_drift_s: float = 0.0
+
     self._targets: dict[str, float] = {}
     self._live: dict[str, float] = {}
     self._known_disk: dict[str, float] = {}
@@ -238,6 +285,10 @@ class AviatorAngleAutoTuner:
           bucket.reset()
         self._osc_reversals.clear()
         self._osc_side = 0
+        self._lane_osc_reversals.clear()
+        self._lane_osc_side = 0
+        self._lane_drift_side = 0
+        self._lane_drift_s = 0.0
       self._enabled = enabled
 
   def load_initial(self, saved_values: dict[str, float]) -> None:
@@ -323,6 +374,10 @@ class AviatorAngleAutoTuner:
       self._history.clear()
       self._osc_side = 0
       self._osc_reversals.clear()
+      self._lane_osc_side = 0
+      self._lane_osc_reversals.clear()
+      self._lane_drift_side = 0
+      self._lane_drift_s = 0.0
       self._prev_v_ego = None
 
   def _lookup_delayed(self, delay_s: float, dt: float) -> tuple[float, float, bool] | None:
@@ -393,6 +448,8 @@ class AviatorAngleAutoTuner:
     eps_current_amps: float = 0.0,
     chassis_drive_mode: int = 0,
     a_ego: float | None = None,
+    lane_centering_enabled: bool = False,
+    lane_error_m: float | None = None,
   ) -> None:
     """Ingest one lateral frame (20 Hz or 100 Hz) and adapt Aviator angle factors if clean."""
     if not (math.isfinite(dt) and dt > 0.0):
@@ -455,12 +512,26 @@ class AviatorAngleAutoTuner:
         self._history.clear()
         self._osc_side = 0
         self._osc_reversals.clear()
+        self._lane_osc_side = 0
+        self._lane_osc_reversals.clear()
+        self._lane_drift_side = 0
+        self._lane_drift_s = 0.0
         return
 
       self._engaged_s += dt
       self._history.append((self._t, kappa_cmd, v_ego, bool(lane_change)))
       if self._engaged_s < ENGAGED_SETTLE_S:
         return
+
+      # Lateral lane-position ping-pong & persistent drift auto-tuning (LaneCenteringStrength)
+      if (lane_centering_enabled and not lane_change and v_ego >= LANE_MIN_VEGO_MPS
+          and abs(kappa_cmd) <= LANE_MAX_CURV and lane_error_m is not None and math.isfinite(lane_error_m)):
+        self._observe_lane_centering(lane_error_m, dt)
+      else:
+        self._lane_osc_side = 0
+        self._lane_osc_reversals.clear()
+        self._lane_drift_side = 0
+        self._lane_drift_s = 0.0
 
       delay = lateral_delay_s if (math.isfinite(lateral_delay_s) and MIN_DELAY_S <= lateral_delay_s <= MAX_DELAY_S) else DEFAULT_DELAY_S
       delayed = self._lookup_delayed(delay, dt)
@@ -517,6 +588,51 @@ class AviatorAngleAutoTuner:
       self._step_factor(KEY_HIGH_DAMPENING, -spec.step, reason="oscillation")
       self._osc_reversals.clear()
       bucket.reset()
+
+  def _observe_lane_centering(self, lane_error_m: float, dt: float) -> None:
+    """Back off LaneCenteringStrength on lane ping-pong; gently boost on persistent one-side drift."""
+    spec = SPECS[KEY_LANE_STRENGTH]
+    bucket = self._buckets[KEY_LANE_STRENGTH]
+
+    if abs(lane_error_m) >= LANE_PINGPONG_AMP_M:
+      side = 1 if lane_error_m > 0.0 else -1
+      if (self._lane_osc_side != 0 and side != self._lane_osc_side
+          and (self._t - self._lane_osc_last_flip_t) >= LANE_PINGPONG_MIN_SPACING_S):
+        self._lane_osc_reversals.append(self._t)
+        self._lane_osc_last_flip_t = self._t
+        self._lane_osc_side = side
+        self._lane_drift_s = 0.0
+        self._lane_drift_side = 0
+      elif self._lane_osc_side == 0:
+        self._lane_osc_side = side
+        self._lane_osc_last_flip_t = self._t
+
+    while self._lane_osc_reversals and (self._t - self._lane_osc_reversals[0]) > LANE_PINGPONG_WINDOW_S:
+      self._lane_osc_reversals.popleft()
+
+    if self._t < bucket.manual_grace_until or (self._t - bucket.last_update_t) < spec.cooldown_s:
+      return
+
+    if len(self._lane_osc_reversals) >= LANE_PINGPONG_MIN_REVERSALS:
+      self._step_factor(KEY_LANE_STRENGTH, LANE_PINGPONG_STEP_DOWN, reason="lane_pingpong")
+      self._lane_osc_reversals.clear()
+      self._lane_drift_s = 0.0
+      self._lane_drift_side = 0
+      return
+
+    if not self._lane_osc_reversals and abs(lane_error_m) >= LANE_DRIFT_ERR_M:
+      side = 1 if lane_error_m > 0.0 else -1
+      if self._lane_drift_side == side:
+        self._lane_drift_s += dt
+      else:
+        self._lane_drift_side = side
+        self._lane_drift_s = dt
+      if self._lane_drift_s >= LANE_DRIFT_HOLD_S:
+        self._step_factor(KEY_LANE_STRENGTH, LANE_DRIFT_STEP_UP, reason=f"lane_drift={lane_error_m:+.2f}m")
+        self._lane_drift_s = 0.0
+    elif abs(lane_error_m) < LANE_DRIFT_DEADBAND_M:
+      self._lane_drift_s = 0.0
+      self._lane_drift_side = 0
 
   def _observe_gain_bucket(self, key: str, cmd_d: float, meas: float, dt: float) -> None:
     spec = SPECS[key]

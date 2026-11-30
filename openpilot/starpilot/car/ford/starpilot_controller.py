@@ -182,6 +182,8 @@ class StarPilotFordController:
     self.angle_stall_blip_active = False
     self.recovery_ramp_frames_left = 0
     self._external_saved_sync = False
+    self._lane_centering_enabled = False
+    self._lane_center_offset_m = 0.0
     self.autotuner = AviatorAngleAutoTuner() if self._is_aviator else None
 
   def update_angle_params(self, params):
@@ -585,6 +587,15 @@ class StarPilotFordController:
       ramp_type = 2  # Fast ramp in curves, lane changes, Excite mode, and low speed
 
     if self.autotuner is not None:
+      lane_error_m = None
+      if self._lane_centering_enabled and self.inputs.model is not None:
+        md = self.inputs.model
+        if len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and md.laneLineProbs[1] >= 0.7 and md.laneLineProbs[2] >= 0.7:
+          left_y = float(md.laneLines[1].y[0])
+          right_y = float(md.laneLines[2].y[0])
+          width = right_y - left_y
+          if 2.6 <= width <= 4.8:
+            lane_error_m = (left_y + right_y) * 0.5 + self._lane_center_offset_m
       self.autotuner.observe(
         dt=self._steer_dt,
         lat_active=True,
@@ -604,6 +615,8 @@ class StarPilotFordController:
         eps_current_amps=float(getattr(CS, 'eps_current_amps', 0.0)),
         chassis_drive_mode=chassis_drive_mode,
         a_ego=float(CS.out.aEgo),
+        lane_centering_enabled=self._lane_centering_enabled,
+        lane_error_m=lane_error_m,
       )
 
     return LateralResult(
