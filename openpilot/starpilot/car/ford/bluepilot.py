@@ -253,7 +253,7 @@ class BluePilotInputs:
     if updated is None or updated.get("radarState", False):
       if self.sm.seen.get("radarState", False):
         lead = self.sm["radarState"].leadOne
-        self.lead_one = (float(lead.dRel), float(lead.vRel), float(lead.vLead)) if lead.status else None
+        self.lead_one = (float(lead.dRel), float(lead.vRel), float(lead.vLead)) if lead.present else None
       else:
         self.lead_one = None
     inputs_updated = True if updated is None else bool(
