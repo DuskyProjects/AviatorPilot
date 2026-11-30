@@ -102,7 +102,8 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                 starport_client=None, navigation=None, offline_maps=None, drive_state=None, cloud_provider=None, cloud_offroad=None, projection_layout=None,
                 local_access=None, tmux_live=None, starport_logs=None, starport_log_sender=None, log_relay_stager=None, hotspot=None, toyota_tools=None,
                 replay_client=None, replay_root=None,
-                spotify_setup=None, companion=None, phone_location=None, reverse_proxy=None, local_hostnames=None, sound_preview=None):
+                spotify_setup=None, companion=None, phone_location=None, reverse_proxy=None, local_hostnames=None, sound_preview=None,
+                aviator_review=None):
   from openpilot.starpilot.galaxy.local_hostnames import LocalHostnames
   hostname_source = local_hostnames if local_hostnames is not None else LocalHostnames(clock=clock)
   from openpilot.starpilot.galaxy.companion import CompanionRegistry, APK_PATH
@@ -112,6 +113,16 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
     from openpilot.common.params import Params
     training_results = FlmTrainingResults(params=Params())
   training_results_source = training_results
+  aviator_review_source = aviator_review
+  aviator_review_lock = threading.Lock()
+
+  def aviator_review_owner():
+    nonlocal aviator_review_source
+    with aviator_review_lock:
+      if aviator_review_source is None:
+        from openpilot.starpilot.galaxy.aviator_review import AviatorReviewManager
+        aviator_review_source = AviatorReviewManager(log_root=history.root)
+      return aviator_review_source
   phone_location_source = phone_location if phone_location is not None else PhoneGpsPublisher()
   cloud = cloud_provider
   hotspot_source = hotspot
@@ -1482,6 +1493,15 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         result = training_results_source.snapshot()
         if self.require_session():
           self.json(200, result)
+      elif path == '/api/aviator/review':
+        if not self.require_session():
+          return
+        if urlsplit(self.path).query:
+          self.json(400, {'error': 'Unexpected aviator review query'})
+          return
+        result = aviator_review_owner().snapshot()
+        if self.require_session():
+          self.json(200, result)
       elif path.startswith('/api/flm/'):
         if self.require_session():
           self.json(404, {'error': 'Not found'})
@@ -1814,11 +1834,12 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                       '/api/recordings/delete-videos', '/api/sentry/notifications', '/api/sentry/notifications/photo-test', '/api/sentry/events/delete',
                       '/api/crash-reports/delete',
                       '/api/navigation/search', '/api/navigation/action', '/api/navigation/offline', '/api/drive-state/action',
-                      '/api/toyota-tools/action', '/api/vehicle-selection/preview', '/api/vehicle-selection/confirm'):
+                      '/api/toyota-tools/action', '/api/vehicle-selection/preview', '/api/vehicle-selection/confirm',
+                      '/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh'):
         self.json(405, {'error': 'Method unavailable'})
         return
       if (path.startswith(('/api/companion/', '/api/replay/', '/api/recordings/', '/api/connect/', '/api/cameras/', '/api/settings/', '/api/maps/',
-                           '/api/bluetooth/', '/api/logs/',
+                           '/api/bluetooth/', '/api/logs/', '/api/aviator/',
                            '/api/starport/', '/api/spotify/', '/api/controllers/', '/api/vehicle-selection/', '/api/toyota-tools/',
                            '/api/models/', '/api/ui/', '/api/favorites/', '/api/sounds/', '/api/software/',
                            '/api/drives/', '/api/navigation/', '/api/drive-state/', '/api/sentry/', '/api/crash-reports/')) and
@@ -1849,6 +1870,43 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         payload = json.loads(self.rfile.read(size), object_pairs_hook=unique_object)
       except (ValueError, UnicodeError, RecursionError):
         self.json(400, {'error': 'Invalid request'})
+        return
+      if path in ('/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh'):
+        identity = self.settings_session()
+        if identity is None:
+          self.json(401, {'error': 'Sign in to Galaxy'})
+          return
+        from openpilot.starpilot.galaxy.aviator_review import AviatorReviewError
+        try:
+          if path == '/api/aviator/refresh':
+            if type(payload) is not dict:
+              raise AviatorReviewError('Invalid refresh request.')
+            result = aviator_review_owner().trigger_refresh()
+            status_code = 202
+          else:
+            if not configuration_allowed():
+              self.json(409, {'error': 'Park the vehicle before changing tuning sliders.'})
+              return
+            if path == '/api/aviator/slider':
+              if type(payload) is not dict or set(payload) != {'key', 'value'} or type(payload['key']) is not str:
+                raise AviatorReviewError('Invalid slider update.')
+              with effect_lock:
+                result = aviator_review_owner().set_slider(payload['key'], payload['value'])
+            else:
+              if type(payload) is not dict or payload.get('confirmed') is not True:
+                raise AviatorReviewError('Confirm baseline reset first.')
+              with effect_lock:
+                result = aviator_review_owner().reset_baseline()
+            status_code = 200
+        except AviatorReviewError as error:
+          self.json(400, {'error': str(error)})
+        except (OSError, RuntimeError, ValueError, TypeError):
+          self.json(503, {'error': 'Aviator tuning service is unavailable.'})
+        else:
+          if self.settings_session() == identity:
+            self.json(status_code, result)
+          else:
+            self.json(401, {'error': 'Sign in to Galaxy'})
         return
       if path in ('/api/settings/flm-backup/preview', '/api/settings/flm-backup/confirm'):
         identity = self.settings_session()

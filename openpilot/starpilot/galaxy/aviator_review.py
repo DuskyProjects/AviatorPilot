@@ -1,0 +1,1071 @@
+"""AviatorPilot Angle Auto-Tune & Drive Review backend for StarPilot Galaxy.
+
+Provides an O(1) cached drive review, live 5-slider tuning surface, and chronological
+auto-tune activity feed for Lincoln Aviator (CD6 / LINCOLN_AVIATOR_MK2).
+
+Design invariants:
+- GET /api/aviator/review NEVER blocks on rlog decoding; heavy parsing runs in a
+  single background daemon thread only while parked and caches results atomically
+  to `/data/starpilot/aviator-review-cache.json`.
+- Non-Aviator vehicles return `{version: 1, isAviator: False}` in <1 ms with zero
+  disk scanning, keeping Galaxy's original torque FLM experience untouched.
+- Every slider write snaps to the exact Galaxy manifest grid via `aviator_autotune.SPECS`
+  and `snap_to_step(..., clamp_auto=False)`.
+"""
+from __future__ import annotations
+
+import bz2
+from collections import deque
+from collections.abc import Callable, Iterable
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import statistics
+import threading
+import time
+from typing import Any
+
+from openpilot.starpilot.car.ford.aviator_autotune import (
+  AUTOTUNE_KEYS,
+  DEFAULT_DELAY_S,
+  KEY_HIGH_DAMPENING,
+  KEY_HIGH_SPEED,
+  KEY_LANE_CHANGE,
+  KEY_LANE_STRENGTH,
+  KEY_LOW_SPEED,
+  LANE_DROPOUT_GRACE_S,
+  LANE_MAX_CURV,
+  LANE_MIN_VEGO_MPS,
+  LANE_PINGPONG_AMP_M,
+  LANE_PINGPONG_MIN_REVERSALS,
+  LANE_PINGPONG_MIN_SPACING_S,
+  LANE_PINGPONG_WINDOW_S,
+  MAX_DELAY_S,
+  MIN_DELAY_S,
+  MIN_VEGO_MPS,
+  SPECS,
+  snap_to_step,
+)
+
+AVIATOR_FINGERPRINT = "LINCOLN_AVIATOR_MK2"
+CACHE_SCHEMA_VERSION = 1
+CACHE_FILENAME = "aviator-review-cache.json"
+HISTORY_FILENAME = "aviator-autotune-history.jsonl"
+MAX_HISTORY_ITEMS = 80
+MAX_SCAN_SEGMENTS = 36
+MAX_SCAN_WALL_S = 45.0
+SERIES_MAX_POINTS = 140
+SERIES_CADENCE_S = 0.5
+
+# AviatorPilot verified baseline values (README + Drive 1/2 System-ID).
+AVIATOR_BASELINES: dict[str, float] = {
+  KEY_LOW_SPEED: 1.0,
+  KEY_HIGH_SPEED: 1.0,
+  KEY_HIGH_DAMPENING: 0.95,
+  KEY_LANE_CHANGE: 1.0,
+  KEY_LANE_STRENGTH: 1.2,  # 80% on StarPilot Galaxy Lane Centering Strength
+}
+
+SLIDER_META: dict[str, dict[str, Any]] = {
+  KEY_LOW_SPEED: {
+    "label": "Low-Speed Curve Factor",
+    "shortLabel": "Low-Speed Factor",
+    "description": "Curve authority below 43 mph (city turns, roundabouts, and cloverleaf ramps).",
+    "unit": "×",
+    "isPercent": False,
+    "group": "Angle Steering Feel",
+  },
+  KEY_HIGH_SPEED: {
+    "label": "High-Speed Curve Factor",
+    "shortLabel": "High-Speed Factor",
+    "description": "Highway curve tracking authority at 49+ mph sweepers.",
+    "unit": "×",
+    "isPercent": False,
+    "group": "Angle Steering Feel",
+  },
+  KEY_HIGH_DAMPENING: {
+    "label": "High-Speed Dampening",
+    "shortLabel": "High-Speed Dampening",
+    "description": "Straightaway damping on the highway. Lower softens twitchiness; higher tightens hold.",
+    "unit": "×",
+    "isPercent": False,
+    "group": "Angle Steering Feel",
+  },
+  KEY_LANE_CHANGE: {
+    "label": "Lane Change Factor",
+    "shortLabel": "Lane Change Factor",
+    "description": "Steering authority during blinker-assisted lane changes above 34 mph.",
+    "unit": "×",
+    "isPercent": False,
+    "group": "Angle Steering Feel",
+  },
+  KEY_LANE_STRENGTH: {
+    "label": "Lane Centering Strength",
+    "shortLabel": "Lane Centering",
+    "description": "How firmly StarPilot holds lane center. Auto-tuner dials this down automatically if 0.20 Hz ping-pong appears.",
+    "unit": "%",
+    "isPercent": True,
+    "group": "Lane Centering",
+  },
+}
+
+_SEGMENT_RE = re.compile(
+  r'^(?P<route>(?:[a-f0-9]{8}--[a-f0-9]{10}|[0-9]{4}-[0-9]{2}-[0-9]{2}--[0-9]{2}-[0-9]{2}-[0-9]{2}'
+  r'|[a-f0-9]{16}[|_](?:[a-f0-9]{8}--[a-f0-9]{10}|[0-9]{4}-[0-9]{2}-[0-9]{2}--[0-9]{2}-[0-9]{2}-[0-9]{2})))--(?P<num>[0-9]+)$'
+)
+_AUTOTUNE_LOG_RE = re.compile(
+  r'AviatorAutoTune persisted\s+(?P<key>[A-Za-z0-9_]+):\s*(?P<old>-?[0-9.]+)\s*->\s*(?P<new>-?[0-9.]+)(?:\s*\((?P<reason>[^)]*)\))?'
+)
+
+_LAG_ALERT_NEEDLES = ("lagging", "commissue", "controlsmismatch", "communication issue", "controls mismatch")
+
+
+class AviatorReviewError(ValueError):
+  pass
+
+
+def _default_storage_root() -> Path:
+  from openpilot.starpilot.storage import starpilot_storage_root
+  return starpilot_storage_root()
+
+
+def _default_log_root() -> Path:
+  from openpilot.common.hardware.hw import Paths
+  return Path(Paths.log_root())
+
+
+def format_slider_value(key: str, value: float) -> str:
+  if SLIDER_META[key]["isPercent"]:
+    return f"{round(float(value) / 0.015)}%"
+  step = SPECS[key].step
+  decimals = 2 if step < 0.1 else 1
+  return f"{float(value):.{decimals}f}×"
+
+
+def _read_float_param(params: Any, key: str, fallback: float) -> float:
+  try:
+    raw = params.get(key)
+    if raw is None:
+      return fallback
+    if isinstance(raw, (int, float)):
+      val = float(raw)
+    elif isinstance(raw, bytes):
+      val = float(raw.decode("utf-8").strip())
+    else:
+      val = float(str(raw).strip())
+    return val if math.isfinite(val) else fallback
+  except Exception:
+    return fallback
+
+
+def _read_bool_param(params: Any, key: str, fallback: bool = False) -> bool:
+  try:
+    if hasattr(params, "get_bool"):
+      return bool(params.get_bool(key))
+    raw = params.get(key)
+    if isinstance(raw, bool):
+      return raw
+    if isinstance(raw, bytes):
+      return raw.strip() == b"1"
+    if isinstance(raw, str):
+      return raw.strip() in ("1", "true", "True")
+    return fallback
+  except Exception:
+    return fallback
+
+
+def _write_float_param(params: Any, key: str, value: float) -> None:
+  rounded = round(float(value), 4)
+  try:
+    params.put(key, rounded)
+    return
+  except TypeError:
+    pass
+  params.put(key, str(rounded))
+
+
+def _detect_vehicle(params: Any) -> tuple[bool, str | None, bool | None, Any]:
+  """Return (is_aviator, vehicle_fingerprint, parked, car_params_or_none)."""
+  parked: bool | None = None
+  try:
+    from openpilot.starpilot.saved_source import read_saved
+    offroad_raw, offroad_ok = read_saved(params, "IsOffroad", 8)
+    if offroad_ok and offroad_raw in (b"0", b"1"):
+      parked = offroad_raw == b"1"
+  except Exception:
+    try:
+      parked = _read_bool_param(params, "IsOffroad", True)
+    except Exception:
+      parked = None
+
+  # Prefer live CarParams / CarParamsPersistent (matches FlmTrainingResults).
+  try:
+    from opendbc.car.structs import car
+    from openpilot.starpilot.saved_source import read_saved
+    from openpilot.starpilot.schema_cache import inspect_cache
+    candidates = ("CarParamsPersistent", "CarParams", "CarParamsCache") if parked is not False else (
+      "CarParams", "CarParamsPersistent", "CarParamsCache"
+    )
+    for key in candidates:
+      raw, readable = read_saved(params, key, 1024 * 1024)
+      if not readable or not raw:
+        continue
+      payload = inspect_cache(key, raw).payload if key != "CarParams" else raw
+      if payload is None:
+        payload = raw
+      try:
+        with car.CarParams.from_bytes(payload, traversal_limit_in_words=1024 * 1024 // 8) as cp:
+          fp = str(cp.carFingerprint)
+          if fp:
+            return fp == AVIATOR_FINGERPRINT, fp, parked, cp
+      except Exception:
+        continue
+  except Exception:
+    pass
+
+  # Lightweight fallback for tests or fresh boots without capnp CarParams.
+  for key in ("SelectedVehicle", "CarModel"):
+    try:
+      raw = params.get(key)
+      if raw:
+        text = raw.decode("utf-8", errors="ignore").strip() if isinstance(raw, bytes) else str(raw).strip()
+        if text:
+          is_av = AVIATOR_FINGERPRINT in text.upper() or "LINCOLN AVIATOR" in text.upper()
+          return is_av, AVIATOR_FINGERPRINT if is_av else text, parked, None
+    except Exception:
+      continue
+
+  return False, None, parked, None
+
+
+def _read_auto_learn_status(params: Any, cp: Any) -> bool:
+  if _read_bool_param(params, "SafeMode", False):
+    return False
+  if cp is not None:
+    try:
+      from openpilot.starpilot.lateral.learning_preferences import read_preference
+      pref = read_preference(params, cp)
+      if pref.valid:
+        return bool(pref.enabled)
+    except Exception:
+      pass
+  return not _read_bool_param(params, "ForceAutoTuneOff", False)
+
+
+def _controller_mode_label(params: Any) -> str:
+  raw = _read_float_param(params, "FordPrefLateralControl", 3.0)
+  code = int(round(raw))
+  return {
+    0: "BluePilot Curvature",
+    1: "BluePilot Angle",
+    3: "StarPilot Angle (100 Hz)",
+  }.get(code, f"Ford Lateral ({code})")
+
+
+def _read_history_file(path: Path) -> list[dict[str, Any]]:
+  if not path.is_file():
+    return []
+  items: list[dict[str, Any]] = []
+  try:
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+      line = line.strip()
+      if not line:
+        continue
+      try:
+        row = json.loads(line)
+      except ValueError:
+        continue
+      key = row.get("key")
+      if key not in SPECS:
+        continue
+      try:
+        old_val = float(row["old"])
+        new_val = float(row["new"])
+        ts = float(row.get("ts") or 0.0)
+      except (KeyError, TypeError, ValueError):
+        continue
+      items.append({
+        "ts": ts,
+        "key": key,
+        "label": SLIDER_META[key]["shortLabel"],
+        "old": round(old_val, 4),
+        "new": round(new_val, 4),
+        "oldText": format_slider_value(key, old_val),
+        "newText": format_slider_value(key, new_val),
+        "reason": str(row.get("reason") or ""),
+        "source": str(row.get("source") or "auto"),
+        "routeId": row.get("routeId"),
+      })
+  except OSError:
+    return []
+  return items
+
+
+def _append_history_file(path: Path, key: str, old_val: float, new_val: float, reason: str, *, source: str = "manual") -> None:
+  try:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = json.dumps({
+      "ts": round(time.time(), 1),
+      "key": key,
+      "old": round(float(old_val), 4),
+      "new": round(float(new_val), 4),
+      "reason": reason,
+      "source": source,
+    }, separators=(",", ":")) + "\n"
+    with path.open("a", encoding="utf-8") as handle:
+      handle.write(record)
+  except OSError:
+    pass
+
+
+def _merge_history(disk_items: list[dict[str, Any]], route_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  merged: list[dict[str, Any]] = []
+  seen: set[tuple[str, float, float, int]] = set()
+  for item in [*disk_items, *route_items]:
+    bucket_ts = int(round(float(item.get("ts") or 0.0) / 10.0))
+    sig = (str(item["key"]), round(float(item["old"]), 4), round(float(item["new"]), 4), bucket_ts)
+    if sig in seen:
+      continue
+    seen.add(sig)
+    merged.append(item)
+  merged.sort(key=lambda row: (float(row.get("ts") or 0.0), str(row.get("key"))), reverse=True)
+  return merged[:MAX_HISTORY_ITEMS]
+
+
+def _discover_latest_route(log_root: Path) -> tuple[str | None, list[tuple[int, Path]]]:
+  """Find the newest closed route directory group in log_root."""
+  if not log_root.is_dir():
+    return None, []
+  routes: dict[str, list[tuple[int, Path, float]]] = {}
+  try:
+    with os.scandir(log_root) as entries:
+      for entry in entries:
+        if not entry.is_dir(follow_symlinks=False):
+          continue
+        match = _SEGMENT_RE.match(entry.name)
+        if not match:
+          continue
+        seg_dir = Path(entry.path)
+        locked = False
+        rlog_path: Path | None = None
+        rlog_mtime = 0.0
+        try:
+          with os.scandir(seg_dir) as files:
+            for item in files:
+              if item.name.endswith(".lock"):
+                locked = True
+                break
+              if item.name in ("rlog.zst", "rlog.bz2") and item.is_file(follow_symlinks=False):
+                rlog_path = Path(item.path)
+                rlog_mtime = item.stat(follow_symlinks=False).st_mtime
+        except OSError:
+          continue
+        if locked or rlog_path is None:
+          continue
+        route_id = match.group("route")
+        seg_num = int(match.group("num"))
+        routes.setdefault(route_id, []).append((seg_num, rlog_path, rlog_mtime))
+  except OSError:
+    return None, []
+
+  if not routes:
+    return None, []
+
+  # Prefer routes with >= 2 segments if available; otherwise take the newest route.
+  ranked = sorted(
+    routes.items(),
+    key=lambda kv: (len(kv[1]) >= 2, max(item[2] for item in kv[1]), len(kv[1])),
+    reverse=True,
+  )
+  route_id, seg_rows = ranked[0]
+  seg_rows.sort(key=lambda row: row[0])
+  return route_id, [(num, path) for num, path, _ in seg_rows]
+
+
+def _iter_rlog_events(path: Path) -> Iterable[Any]:
+  """Stream Cereal log.Event records from a closed rlog.zst or rlog.bz2 file."""
+  import zstandard as zstd
+  from openpilot.cereal import log
+
+  raw = path.read_bytes()
+  if path.name.endswith(".zst"):
+    dctx = zstd.ZstdDecompressor()
+    with dctx.stream_reader(io.BytesIO(raw)) as reader:
+      data = reader.read()
+  elif path.name.endswith(".bz2"):
+    data = bz2.decompress(raw)
+  else:
+    data = raw
+  return log.Event.read_multiple_bytes(data, traversal_limit_in_words=1_000_000)
+
+
+def _bucket_verdict(samples: int, ratio: float | None) -> str:
+  if samples < 15 or ratio is None:
+    return "Few samples"
+  if 0.94 <= ratio <= 1.06:
+    return "On target"
+  if ratio < 0.94:
+    return "Slight understeer"
+  return "Slight oversteer"
+
+
+def _downsample_series(points: list[dict[str, Any]], max_points: int = SERIES_MAX_POINTS) -> list[dict[str, Any]]:
+  if len(points) <= max_points:
+    return points
+  step = (len(points) - 1) / float(max_points - 1)
+  return [points[int(round(i * step))] for i in range(max_points)]
+
+
+def _parse_autotune_log_event(msg_text: str, route_id: str, fallback_ts: float) -> dict[str, Any] | None:
+  if "AviatorAutoTune persisted" not in msg_text:
+    return None
+  ts = fallback_ts
+  body = msg_text
+  if msg_text.startswith("{"):
+    try:
+      parsed = json.loads(msg_text)
+      if isinstance(parsed, dict):
+        if isinstance(parsed.get("created"), (int, float)):
+          ts = float(parsed["created"])
+        msg = parsed.get("msg")
+        if isinstance(msg, str):
+          body = msg
+    except ValueError:
+      pass
+  match = _AUTOTUNE_LOG_RE.search(body)
+  if not match:
+    return None
+  key = match.group("key")
+  if key not in SPECS:
+    return None
+  try:
+    old_val = float(match.group("old"))
+    new_val = float(match.group("new"))
+  except ValueError:
+    return None
+  return {
+    "ts": round(ts, 1),
+    "key": key,
+    "label": SLIDER_META[key]["shortLabel"],
+    "old": round(old_val, 4),
+    "new": round(new_val, 4),
+    "oldText": format_slider_value(key, old_val),
+    "newText": format_slider_value(key, new_val),
+    "reason": (match.group("reason") or "").strip(),
+    "source": "auto",
+    "routeId": route_id,
+  }
+
+
+def analyze_route_segments(
+  route_id: str,
+  segments: list[tuple[int, Path]],
+  *,
+  events_loader: Callable[[Path], Iterable[Any]] = _iter_rlog_events,
+  progress_cb: Callable[[int, int], None] | None = None,
+  deadline_s: float = MAX_SCAN_WALL_S,
+) -> dict[str, Any]:
+  """Analyze a route's rlog segments into a compact Galaxy Aviator Drive Review summary."""
+  t_start = time.monotonic()
+  selected = segments[-MAX_SCAN_SEGMENTS:]
+  total_segs = len(selected)
+
+  duration_s = 0.0
+  lat_active_s = 0.0
+  max_speed_mps = 0.0
+  steer_fault_episodes = 0
+  panda_fault_episodes = 0
+  lag_alert_episodes = 0
+  delay_samples: list[float] = []
+
+  # Curve tracking accumulators: [samples, sum_cmd_meas, sum_cmd_sq, sum_err_sq]
+  buckets: dict[str, list[float]] = {
+    "gentle": [0, 0.0, 0.0, 0.0],
+    "medium": [0, 0.0, 0.0, 0.0],
+    "sharp": [0, 0.0, 0.0, 0.0],
+  }
+  total_curve = [0, 0.0, 0.0, 0.0]
+
+  # Lane centering accumulators
+  lane_offsets_cm: list[float] = []
+  ping_pong_episodes = 0
+
+  # Best plot windows (scored per segment so each chart is a clean, contiguous 60 s clip)
+  best_curv_score = -1.0
+  best_curv_seg = None
+  best_curv_points: list[dict[str, Any]] = []
+
+  best_lane_score = -1
+  best_lane_seg = None
+  best_lane_points: list[dict[str, Any]] = []
+
+  autotune_events: list[dict[str, Any]] = []
+  segments_scanned = 0
+
+  for idx, (seg_num, seg_path) in enumerate(selected, 1):
+    if idx > 1 and (time.monotonic() - t_start) > deadline_s:
+      break
+    if progress_cb is not None:
+      progress_cb(idx - 1, total_segs)
+
+    try:
+      seg_mtime = seg_path.stat().st_mtime if seg_path.exists() else time.time()
+    except OSError:
+      seg_mtime = time.time()
+
+    try:
+      events = events_loader(seg_path)
+    except Exception:
+      continue
+
+    segments_scanned += 1
+    seg_first_t: float | None = None
+    seg_last_t: float | None = None
+    last_ctrl_t: float | None = None
+
+    v_ego = 0.0
+    steering_pressed = False
+    lat_active = False
+    desired_curv = 0.0
+    live_delay_s = DEFAULT_DELAY_S
+
+    prev_steer_fault = False
+    prev_panda_fault = False
+    prev_lag_alert = False
+
+    # O(1) delay lookup buffer: (t_s, desired_curv)
+    cmd_buf: deque[tuple[float, float]] = deque(maxlen=200)
+
+    # Per-segment ping-pong state (mirrors aviator_autotune.py 8 cm / 14 s / 4 reversals)
+    lane_reversals: deque[tuple[float, int]] = deque(maxlen=16)
+    lane_last_sign = 0
+    lane_last_valid_t = -1e9
+    lane_last_episode_t = -1e9
+
+    seg_curv_points: list[dict[str, Any]] = []
+    seg_curv_energy = 0.0
+    last_curv_sample_t = -1e9
+
+    seg_lane_points: list[dict[str, Any]] = []
+    last_lane_sample_t = -1e9
+
+    try:
+      for event in events:
+        which = event.which()
+        if which not in (
+          "carState", "controlsState", "carControl", "modelV2",
+          "pandaStates", "selfdriveState", "liveDelay", "logMessage",
+        ):
+          continue
+
+        t_s = float(event.logMonoTime) * 1e-9
+        if seg_first_t is None and t_s > 0:
+          seg_first_t = t_s
+        if t_s > 0:
+          seg_last_t = t_s
+
+        if which == "carState":
+          cs = event.carState
+          v_ego = float(cs.vEgo)
+          if v_ego > max_speed_mps and v_ego < 90.0:
+            max_speed_mps = v_ego
+          steering_pressed = bool(cs.steeringPressed)
+          sf = bool(cs.steerFaultTemporary or cs.steerFaultPermanent)
+          if sf and not prev_steer_fault:
+            steer_fault_episodes += 1
+          prev_steer_fault = sf
+
+        elif which == "carControl":
+          lat_active = bool(event.carControl.latActive)
+
+        elif which == "liveDelay":
+          d = float(event.liveDelay.lateralDelay)
+          if MIN_DELAY_S <= d <= MAX_DELAY_S:
+            live_delay_s = d
+            if len(delay_samples) < 2000:
+              delay_samples.append(d)
+
+        elif which == "pandaStates":
+          any_fault = False
+          for ps in event.pandaStates:
+            fs = str(getattr(ps, "faultStatus", "none"))
+            faults = getattr(ps, "faults", ())
+            if (fs and fs != "none") or len(faults) > 0:
+              any_fault = True
+              break
+          if any_fault and not prev_panda_fault:
+            panda_fault_episodes += 1
+          prev_panda_fault = any_fault
+
+        elif which == "selfdriveState":
+          ss = event.selfdriveState
+          text = " ".join(str(getattr(ss, f, "") or "") for f in ("alertText1", "alertText2", "alertType")).lower()
+          is_lag = any(needle in text for needle in _LAG_ALERT_NEEDLES)
+          if is_lag and not prev_lag_alert:
+            lag_alert_episodes += 1
+          prev_lag_alert = is_lag
+
+        elif which == "controlsState":
+          ctrl = event.controlsState
+          dt = (t_s - last_ctrl_t) if (last_ctrl_t is not None and 0.0 < (t_s - last_ctrl_t) <= 0.2) else 0.01
+          last_ctrl_t = t_s
+          if lat_active:
+            lat_active_s += dt
+
+          desired_curv = float(ctrl.desiredCurvature)
+          actual_curv = float(ctrl.curvature)
+          if not (math.isfinite(desired_curv) and math.isfinite(actual_curv)):
+            continue
+
+          cmd_buf.append((t_s, desired_curv))
+
+          # Delay-align commanded curvature to actual curvature (O(1) pop-left).
+          target_t = t_s - live_delay_s
+          while len(cmd_buf) > 1 and cmd_buf[1][0] <= target_t:
+            cmd_buf.popleft()
+          aligned_cmd = cmd_buf[0][1] if (cmd_buf and abs(cmd_buf[0][0] - target_t) <= 0.15) else None
+
+          if lat_active and not steering_pressed and v_ego >= MIN_VEGO_MPS and aligned_cmd is not None:
+            abs_cmd = abs(aligned_cmd)
+            err = actual_curv - aligned_cmd
+            if abs_cmd >= 0.0005:
+              bname = "gentle" if abs_cmd < 0.0015 else ("medium" if abs_cmd < 0.0040 else "sharp")
+              for acc in (buckets[bname], total_curve):
+                acc[0] += 1
+                acc[1] += aligned_cmd * actual_curv
+                acc[2] += aligned_cmd * aligned_cmd
+                acc[3] += err * err
+
+            # Downsampled curve series (every 0.5 s) in 1/km (mrad/m) for crisp PlotGraph labels
+            if t_s - last_curv_sample_t >= SERIES_CADENCE_S and seg_first_t is not None:
+              last_curv_sample_t = t_s
+              seg_curv_energy += aligned_cmd * aligned_cmd
+              seg_curv_points.append({
+                "at": int(round((t_s - seg_first_t) * 1000.0)),
+                "desired": round(aligned_cmd * 1000.0, 3),
+                "actual": round(actual_curv * 1000.0, 3),
+              })
+
+        elif which == "modelV2":
+          md = event.modelV2
+          if not (lat_active and not steering_pressed and v_ego >= LANE_MIN_VEGO_MPS and abs(desired_curv) <= LANE_MAX_CURV):
+            if t_s - lane_last_valid_t > LANE_DROPOUT_GRACE_S:
+              lane_reversals.clear()
+              lane_last_sign = 0
+            continue
+          probs = md.laneLineProbs
+          lines = md.laneLines
+          if len(probs) < 3 or len(lines) < 3 or float(probs[1]) < 0.50 or float(probs[2]) < 0.50:
+            if t_s - lane_last_valid_t > LANE_DROPOUT_GRACE_S:
+              lane_reversals.clear()
+              lane_last_sign = 0
+            continue
+          if len(lines[1].y) < 1 or len(lines[2].y) < 1:
+            continue
+          center_m = 0.5 * (float(lines[1].y[0]) + float(lines[2].y[0]))
+          if not math.isfinite(center_m) or abs(center_m) > 2.5:
+            continue
+          lane_last_valid_t = t_s
+          offset_cm = center_m * 100.0
+          if len(lane_offsets_cm) < 50000:
+            lane_offsets_cm.append(offset_cm)
+
+          # Ping-pong excursion check (mirrors aviator_autotune.py)
+          if abs(center_m) >= LANE_PINGPONG_AMP_M:
+            sign = 1 if center_m > 0.0 else -1
+            if lane_last_sign != 0 and sign != lane_last_sign:
+              if not lane_reversals or (t_s - lane_reversals[-1][0]) >= LANE_PINGPONG_MIN_SPACING_S:
+                lane_reversals.append((t_s, sign))
+            lane_last_sign = sign
+            while lane_reversals and (t_s - lane_reversals[0][0]) > LANE_PINGPONG_WINDOW_S:
+              lane_reversals.popleft()
+            if len(lane_reversals) >= LANE_PINGPONG_MIN_REVERSALS and (t_s - lane_last_episode_t) > LANE_PINGPONG_WINDOW_S:
+              ping_pong_episodes += 1
+              lane_last_episode_t = t_s
+              lane_reversals.clear()
+
+          if t_s - last_lane_sample_t >= SERIES_CADENCE_S and seg_first_t is not None:
+            last_lane_sample_t = t_s
+            seg_lane_points.append({
+              "at": int(round((t_s - seg_first_t) * 1000.0)),
+              "offsetCm": round(offset_cm, 2),
+              "zero": 0.0,
+            })
+
+        elif which == "logMessage":
+          text = str(event.logMessage)
+          parsed = _parse_autotune_log_event(text, route_id, seg_mtime)
+          if parsed is not None:
+            autotune_events.append(parsed)
+    except Exception:
+      # Corrupt trailing event in one segment should not discard the rest of the drive.
+      pass
+
+    if seg_first_t is not None and seg_last_t is not None and seg_last_t > seg_first_t:
+      duration_s += min(120.0, seg_last_t - seg_first_t)
+
+    if len(seg_curv_points) >= 12 and seg_curv_energy > best_curv_score:
+      best_curv_score = seg_curv_energy
+      best_curv_seg = seg_num
+      best_curv_points = seg_curv_points
+
+    if len(seg_lane_points) >= 12 and len(seg_lane_points) > best_lane_score:
+      best_lane_score = len(seg_lane_points)
+      best_lane_seg = seg_num
+      best_lane_points = seg_lane_points
+
+  if progress_cb is not None:
+    progress_cb(total_segs, total_segs)
+
+  # Finalize curve buckets
+  def _format_bucket(name: str, label: str, range_text: str, acc: list[float]) -> dict[str, Any]:
+    n = int(acc[0])
+    ratio = (acc[1] / acc[2]) if (n >= 5 and acc[2] > 1e-12) else None
+    rmse = math.sqrt(acc[3] / n) if n > 0 else None
+    return {
+      "id": name,
+      "label": label,
+      "range": range_text,
+      "samples": n,
+      "trackingRatio": round(ratio, 4) if ratio is not None else None,
+      "trackingPct": round(ratio * 100.0, 1) if ratio is not None else None,
+      "rmseMrad": round(rmse * 1000.0, 3) if rmse is not None else None,
+      "verdict": _bucket_verdict(n, ratio),
+    }
+
+  bucket_list = [
+    _format_bucket("gentle", "Gentle sweepers", "0.5 – 1.5 /km", buckets["gentle"]),
+    _format_bucket("medium", "Medium curves", "1.5 – 4.0 /km", buckets["medium"]),
+    _format_bucket("sharp", "Sharp turns", "4.0+ /km", buckets["sharp"]),
+  ]
+  overall_n = int(total_curve[0])
+  overall_ratio = (total_curve[1] / total_curve[2]) if (overall_n >= 10 and total_curve[2] > 1e-12) else None
+  overall_rmse_mrad = (math.sqrt(total_curve[3] / overall_n) * 1000.0) if overall_n > 0 else None
+
+  # Finalize lane centering stats
+  if lane_offsets_cm:
+    bias_cm = sum(lane_offsets_cm) / len(lane_offsets_cm)
+    var_cm = sum((x - bias_cm) ** 2 for x in lane_offsets_cm) / len(lane_offsets_cm)
+    std_cm = math.sqrt(var_cm)
+    abs_mean_cm = sum(abs(x) for x in lane_offsets_cm) / len(lane_offsets_cm)
+  else:
+    bias_cm = std_cm = abs_mean_cm = None
+
+  live_delay_med = round(statistics.median(delay_samples), 3) if delay_samples else None
+
+  curv_series = {
+    "segment": best_curv_seg,
+    "units": "1/km",
+    "durationS": round((best_curv_points[-1]["at"] - best_curv_points[0]["at"]) / 1000.0, 1) if len(best_curv_points) > 1 else 0.0,
+    "points": _downsample_series(best_curv_points),
+  } if best_curv_points else None
+
+  lane_series = {
+    "segment": best_lane_seg,
+    "units": "cm",
+    "durationS": round((best_lane_points[-1]["at"] - best_lane_points[0]["at"]) / 1000.0, 1) if len(best_lane_points) > 1 else 0.0,
+    "points": _downsample_series(best_lane_points),
+  } if best_lane_points else None
+
+  return {
+    "schemaVersion": CACHE_SCHEMA_VERSION,
+    "routeId": route_id,
+    "segmentsTotal": len(segments),
+    "segmentsScanned": segments_scanned,
+    "analyzedAt": round(time.time(), 1),
+    "durationS": round(duration_s, 1),
+    "latActiveS": round(lat_active_s, 1),
+    "maxSpeedMph": round(max_speed_mps * 2.23693629, 1),
+    "health": {
+      "steerFaults": steer_fault_episodes,
+      "pandaFaults": panda_fault_episodes,
+      "lagAlerts": lag_alert_episodes,
+      "liveDelayS": live_delay_med,
+    },
+    "curves": {
+      "samples": overall_n,
+      "trackingRatio": round(overall_ratio, 4) if overall_ratio is not None else None,
+      "trackingPct": round(overall_ratio * 100.0, 1) if overall_ratio is not None else None,
+      "rmseMrad": round(overall_rmse_mrad, 3) if overall_rmse_mrad is not None else None,
+      "verdict": _bucket_verdict(overall_n, overall_ratio),
+      "buckets": bucket_list,
+    },
+    "laneCentering": {
+      "samples": len(lane_offsets_cm),
+      "biasCm": round(bias_cm, 1) if bias_cm is not None else None,
+      "stdCm": round(std_cm, 1) if std_cm is not None else None,
+      "absMeanCm": round(abs_mean_cm, 1) if abs_mean_cm is not None else None,
+      "pingPongEpisodes": ping_pong_episodes,
+    },
+    "curvatureSeries": curv_series,
+    "laneSeries": lane_series,
+    "routeAdaptations": autotune_events,
+  }
+
+
+class AviatorReviewManager:
+  """Cached, non-blocking Galaxy owner for AviatorPilot Angle Auto-Tune & Drive Review."""
+
+  def __init__(
+    self,
+    *,
+    params: Any = None,
+    log_root: Path | None = None,
+    cache_path: Path | None = None,
+    history_path: Path | None = None,
+    events_loader: Callable[[Path], Iterable[Any]] = _iter_rlog_events,
+    vehicle_detector: Callable[[Any], tuple[bool, str | None, bool | None, Any]] | None = None,
+  ):
+    self._params = params
+    self._log_root = log_root
+    self._cache_path = cache_path
+    self._history_path = history_path
+    self._events_loader = events_loader
+    self._vehicle_detector = vehicle_detector or _detect_vehicle
+
+    self._lock = threading.Lock()
+    self._cached_review: dict[str, Any] | None = None
+    self._cache_loaded = False
+    self._scanning = False
+    self._scan_route_id: str | None = None
+    self._scan_done = 0
+    self._scan_total = 0
+    self._last_scan_error: str = ""
+    self._last_route_check_t = 0.0
+    self._latest_route_sig: tuple[str | None, int] = (None, 0)
+
+  def _get_params(self) -> Any:
+    if self._params is None:
+      from openpilot.common.params import Params
+      self._params = Params()
+    return self._params
+
+  def _get_log_root(self) -> Path:
+    return self._log_root if self._log_root is not None else _default_log_root()
+
+  def _get_cache_path(self) -> Path:
+    return self._cache_path if self._cache_path is not None else (_default_storage_root() / CACHE_FILENAME)
+
+  def _get_history_path(self) -> Path:
+    return self._history_path if self._history_path is not None else (_default_storage_root() / HISTORY_FILENAME)
+
+  def _load_cache_locked(self) -> None:
+    if self._cache_loaded:
+      return
+    self._cache_loaded = True
+    path = self._get_cache_path()
+    if not path.is_file():
+      return
+    try:
+      data = json.loads(path.read_text(encoding="utf-8"))
+      if isinstance(data, dict) and data.get("schemaVersion") == CACHE_SCHEMA_VERSION and isinstance(data.get("routeId"), str):
+        self._cached_review = data
+    except (OSError, ValueError):
+      pass
+
+  def _save_cache(self, data: dict[str, Any]) -> None:
+    path = self._get_cache_path()
+    try:
+      path.parent.mkdir(parents=True, exist_ok=True)
+      tmp = path.with_suffix(".json.tmp")
+      tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+      tmp.replace(path)
+    except OSError:
+      pass
+
+  def _start_scan_locked(self, route_id: str, segments: list[tuple[int, Path]]) -> bool:
+    if self._scanning:
+      return False
+    self._scanning = True
+    self._scan_route_id = route_id
+    self._scan_done = 0
+    self._scan_total = min(len(segments), MAX_SCAN_SEGMENTS)
+    self._last_scan_error = ""
+
+    def worker() -> None:
+      try:
+        def on_progress(done: int, total: int) -> None:
+          with self._lock:
+            self._scan_done = done
+            self._scan_total = total
+
+        result = analyze_route_segments(
+          route_id,
+          segments,
+          events_loader=self._events_loader,
+          progress_cb=on_progress,
+        )
+        self._save_cache(result)
+        with self._lock:
+          self._cached_review = result
+          self._last_scan_error = ""
+      except Exception as exc:
+        with self._lock:
+          self._last_scan_error = str(exc) or "Drive review scan failed"
+      finally:
+        with self._lock:
+          self._scanning = False
+          self._scan_route_id = None
+
+    thread = threading.Thread(target=worker, name="aviator-drive-review", daemon=True)
+    thread.start()
+    return True
+
+  def _maybe_schedule_scan(self, *, parked: bool | None, force: bool = False) -> None:
+    if parked is False and not force:
+      return
+    now = time.monotonic()
+    with self._lock:
+      self._load_cache_locked()
+      if self._scanning:
+        return
+      if not force and (now - self._last_route_check_t) < 15.0 and self._cached_review is not None:
+        return
+      self._last_route_check_t = now
+
+    route_id, segments = _discover_latest_route(self._get_log_root())
+    if not route_id or not segments:
+      return
+
+    with self._lock:
+      self._latest_route_sig = (route_id, len(segments))
+      cached = self._cached_review
+      cache_fresh = (
+        cached is not None
+        and cached.get("routeId") == route_id
+        and int(cached.get("segmentsTotal") or 0) == len(segments)
+      )
+      if force or not cache_fresh:
+        self._start_scan_locked(route_id, segments)
+
+  def _build_sliders(self, params: Any) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for key in AUTOTUNE_KEYS:
+      spec = SPECS[key]
+      meta = SLIDER_META[key]
+      val = _read_float_param(params, key, spec.default)
+      baseline = AVIATOR_BASELINES[key]
+      rows.append({
+        "key": key,
+        "label": meta["label"],
+        "shortLabel": meta["shortLabel"],
+        "description": meta["description"],
+        "group": meta["group"],
+        "unit": meta["unit"],
+        "isPercent": meta["isPercent"],
+        "value": round(val, 4),
+        "displayValue": format_slider_value(key, val),
+        "baseline": baseline,
+        "baselineLabel": format_slider_value(key, baseline),
+        "defaultValue": spec.default,
+        "min": spec.ui_min,
+        "max": spec.ui_max,
+        "step": spec.step,
+        "autoMin": spec.auto_min,
+        "autoMax": spec.auto_max,
+        "gridOrigin": spec.ui_min if spec.grid_origin is None else spec.grid_origin,
+        "atBaseline": abs(val - baseline) < 1e-4,
+      })
+    return rows
+
+  def snapshot(self, *, allow_auto_scan: bool = True) -> dict[str, Any]:
+    params = self._get_params()
+    is_aviator, vehicle, parked, cp = self._vehicle_detector(params)
+    if not is_aviator:
+      return {
+        "version": 1,
+        "isAviator": False,
+        "vehicle": vehicle,
+        "parked": parked,
+      }
+
+    if allow_auto_scan:
+      self._maybe_schedule_scan(parked=parked, force=False)
+    else:
+      with self._lock:
+        self._load_cache_locked()
+
+    with self._lock:
+      review = dict(self._cached_review) if self._cached_review is not None else None
+      scanning = self._scanning
+      scan_state = {
+        "active": scanning,
+        "routeId": self._scan_route_id,
+        "done": self._scan_done,
+        "total": self._scan_total,
+        "error": self._last_scan_error,
+      }
+
+    sliders = self._build_sliders(params)
+    auto_learn = _read_auto_learn_status(params, cp)
+    disk_history = _read_history_file(self._get_history_path())
+    route_history = list(review.get("routeAdaptations") or []) if review else []
+    history = _merge_history(disk_history, route_history)
+
+    # Strip raw routeAdaptations from review body to avoid duplicating payload bytes
+    if review is not None:
+      review.pop("routeAdaptations", None)
+
+    return {
+      "version": 1,
+      "isAviator": True,
+      "vehicle": AVIATOR_FINGERPRINT,
+      "vehicleLabel": "Lincoln Aviator MK2",
+      "parked": parked,
+      "autoLearnEnabled": auto_learn,
+      "controller": {
+        "mode": _controller_mode_label(params),
+        "steerAngleCurvature": _read_bool_param(params, "FordPrefSteerAngleCurvature", True),
+        "laneCentering": _read_bool_param(params, "LaneCentering", False),
+        "laneCenterOffsetCm": round(_read_float_param(params, "LaneCenterOffset", 0.0) * 100.0, 1),
+        "alwaysOnLateral": _read_bool_param(params, "AlwaysOnLateral", False),
+        "opLong": _read_bool_param(params, "AlphaLongitudinalEnabled", False),
+      },
+      "sliders": sliders,
+      "allAtBaseline": all(row["atBaseline"] for row in sliders),
+      "scan": scan_state,
+      "review": review,
+      "history": history,
+    }
+
+  def trigger_refresh(self) -> dict[str, Any]:
+    params = self._get_params()
+    is_aviator, _, parked, _ = self._vehicle_detector(params)
+    if not is_aviator:
+      raise AviatorReviewError("Aviator Angle Review is only available on Lincoln Aviator MK2.")
+    self._maybe_schedule_scan(parked=parked, force=True)
+    return self.snapshot(allow_auto_scan=False)
+
+  def set_slider(self, key: str, value: float) -> dict[str, Any]:
+    if key not in SPECS:
+      raise AviatorReviewError(f"Unknown Aviator parameter: {key}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+      raise AviatorReviewError("Slider value must be a finite number.")
+    params = self._get_params()
+    spec = SPECS[key]
+    old_val = _read_float_param(params, key, spec.default)
+    snapped = snap_to_step(float(value), spec, clamp_auto=False)
+    _write_float_param(params, key, snapped)
+    if abs(snapped - old_val) >= 1e-4:
+      _append_history_file(self._get_history_path(), key, old_val, snapped, "manual_galaxy", source="manual")
+    snap = self.snapshot(allow_auto_scan=False)
+    snap["updated"] = {"key": key, "value": snapped, "displayValue": format_slider_value(key, snapped)}
+    return snap
+
+  def reset_baseline(self) -> dict[str, Any]:
+    params = self._get_params()
+    changed: list[str] = []
+    for key, target in AVIATOR_BASELINES.items():
+      spec = SPECS[key]
+      old_val = _read_float_param(params, key, spec.default)
+      snapped = snap_to_step(target, spec, clamp_auto=False)
+      _write_float_param(params, key, snapped)
+      if abs(snapped - old_val) >= 1e-4:
+        _append_history_file(self._get_history_path(), key, old_val, snapped, "reset_aviator_baseline", source="reset")
+        changed.append(key)
+    snap = self.snapshot(allow_auto_scan=False)
+    snap["resetKeys"] = changed
+    return snap

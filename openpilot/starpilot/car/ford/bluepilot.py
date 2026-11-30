@@ -2,7 +2,9 @@
 (opendbc bluepilot_lateral/hosts/starpilot)."""
 from collections import deque
 from dataclasses import replace
+import json
 import math
+import time
 from typing import TYPE_CHECKING, cast
 import numpy as np
 
@@ -80,6 +82,38 @@ def encode(value) -> bytes:
   return (b"1" if value else b"0") if isinstance(value, bool) else str(value).encode()
 
 
+AVIATOR_HISTORY_FILENAME = "aviator-autotune-history.jsonl"
+AVIATOR_HISTORY_MAX_BYTES = 64 * 1024
+AVIATOR_HISTORY_KEEP_LINES = 200
+
+
+def _append_aviator_history(key: str, old_val: float, new_val: float, reason: str, *, source: str = "auto") -> None:
+  """Best-effort append-only history for Galaxy's Aviator Activity tab (no fsync, never raises)."""
+  try:
+    from openpilot.starpilot.storage import starpilot_storage_root
+    path = starpilot_storage_root() / AVIATOR_HISTORY_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = json.dumps({
+      "ts": round(time.time(), 1),
+      "key": str(key),
+      "old": round(float(old_val), 4),
+      "new": round(float(new_val), 4),
+      "reason": str(reason or ""),
+      "source": str(source),
+    }, separators=(",", ":")) + "\n"
+    if path.exists() and path.stat().st_size > AVIATOR_HISTORY_MAX_BYTES:
+      lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+      trimmed = "\n".join(lines[-(AVIATOR_HISTORY_KEEP_LINES - 1):]) + "\n" + record
+      tmp = path.with_suffix(".jsonl.tmp")
+      tmp.write_text(trimmed, encoding="utf-8")
+      tmp.replace(path)
+    else:
+      with path.open("a", encoding="utf-8") as handle:
+        handle.write(record)
+  except Exception:
+    pass
+
+
 class BluePilotInputs:
   """Card-owned: this frame's model and vehicle-parameter inputs, and the per-frame settings (BP_LATERAL_PARAMS)."""
 
@@ -141,6 +175,7 @@ class BluePilotInputs:
         self._last_raw_factors[key] = format_param(new_val)
         reason = tuner.get_last_reason(key)
         cloudlog.info(f"AviatorAutoTune persisted {key}: {old_val:g} -> {new_val:g}" + (f" ({reason})" if reason else ""))
+        _append_aviator_history(key, old_val, new_val, reason or "")
       # Persist at most one key per refresh cycle to avoid back-to-back flash fsync stalls.
       break
 
