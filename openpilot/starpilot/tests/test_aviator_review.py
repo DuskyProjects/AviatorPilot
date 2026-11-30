@@ -139,7 +139,7 @@ class TestAviatorReview(unittest.TestCase):
         KEY_HIGH_SPEED: 1.0,
         KEY_HIGH_DAMPENING: 0.95,
         KEY_LANE_CHANGE: 1.0,
-        KEY_LANE_STRENGTH: 1.2,
+        KEY_LANE_STRENGTH: 1.05,
       })
       mgr = AviatorReviewManager(
         params=params,

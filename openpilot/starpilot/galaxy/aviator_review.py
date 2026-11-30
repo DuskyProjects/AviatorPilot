@@ -60,13 +60,13 @@ MAX_SCAN_WALL_S = 120.0
 SERIES_MAX_POINTS = 140
 SERIES_CADENCE_S = 0.5
 
-# AviatorPilot verified baseline values (README + Drive 1/2 System-ID).
+# AviatorPilot verified baseline values (README + Drive 1-3 System-ID).
 AVIATOR_BASELINES: dict[str, float] = {
   KEY_LOW_SPEED: 1.0,
   KEY_HIGH_SPEED: 1.0,
   KEY_HIGH_DAMPENING: 0.95,
   KEY_LANE_CHANGE: 1.0,
-  KEY_LANE_STRENGTH: 1.2,  # 80% on StarPilot Galaxy Lane Centering Strength
+  KEY_LANE_STRENGTH: 1.05,  # 70% on StarPilot Galaxy Lane Centering Strength (Drive 3 converged sweet spot)
 }
 
 SLIDER_META: dict[str, dict[str, Any]] = {

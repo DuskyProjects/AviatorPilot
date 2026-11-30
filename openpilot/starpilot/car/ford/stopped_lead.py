@@ -19,7 +19,7 @@ MAX_BRAKE = .26
 
 def owner_for(cp, stop_distance):
   try:
-    if (cp.brand == 'ford' and cp.carFingerprint in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.LINCOLN_AVIATOR_MK2) and
+    if (cp.brand == 'ford' and cp.carFingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 and
         cp.openpilotLongitudinalControl and qualified(cp)):
       return RollingStoppedLead(stop_distance)
   except (AttributeError, TypeError, ValueError):

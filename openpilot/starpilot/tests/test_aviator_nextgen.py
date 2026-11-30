@@ -147,9 +147,12 @@ class TestAviatorNextGenControl(unittest.TestCase):
     v = 18.0
     path_x = [v * t for t in MODEL_T_IDXS]
 
-    # Straight road: strictly 0.0
+    # Straight road: strictly 0.0 (including Drive 3 p95 straightaway modelV2 noise 4.4e-5 1/m^2)
     zeros = [0.0] * len(MODEL_T_IDXS)
     self.assertEqual(ng.compute_c3_rate(v, zeros, path_x, bypass=False), 0.0)
+    noisy_straight_yr = [0.00045 * min(1.0, t / 0.65) * v for t in MODEL_T_IDXS]
+    for _ in range(30):
+      self.assertEqual(ng.compute_c3_rate(v, noisy_straight_yr, path_x, bypass=False), 0.0)
 
     # Huge sudden sharp curve entry -> must NEVER exceed Panda magnitude or 100 Hz ROC!
     sharp_yr = [0.012 * min(1.0, t / 0.4) * v for t in MODEL_T_IDXS]

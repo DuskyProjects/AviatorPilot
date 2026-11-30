@@ -33,6 +33,13 @@ def anti_overshoot(apply_curvature, apply_curvature_last, v_ego):
 def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *, standstill: bool, stopping: bool) -> float:
   if car_fingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 and not (standstill and stopping):
     return accel
+  if car_fingerprint == CAR.LINCOLN_AVIATOR_MK2 and not stopping:
+    # Drive 3 telemetry: Aviator 10R60 rolling creep is ~0.20 m/s^2 below 4.5 mph (not 0.60 below 6.7 mph).
+    # Keeping rolling compensation gentle prevents early stops at 7-8 m and harsh 1-5 mph brake stabs,
+    # while keeping full -0.60 m/s^2 when stopping==True for firm uphill standstill hold.
+    creep_accel = np.interp(v_ego, [0.5, 2.0], [0.20, 0.])
+    creep_accel = np.interp(accel, [0., 0.10], [creep_accel, 0.])
+    return float(accel - creep_accel)
   creep_accel = np.interp(v_ego, [1., 3.], [0.6, 0.])
   creep_accel = np.interp(accel, [0., 0.2], [creep_accel, 0.])
   accel -= creep_accel
@@ -258,21 +265,22 @@ class CarController(CarControllerBase):
         else:
           self.bp_accel_last = accel
 
-        # Split brake pre-charge (-0.12) vs brake decel (-0.14) and release (-0.06) from BluePilot longitudinal_ext:
-        # eliminates initial brake tap and brake drag during coasting/re-acceleration, while keeping standstill
-        # hold firmly latched on uphill grades whenever stopping is active.
+        # Split brake pre-charge (-0.18) vs brake decel (-0.22) and release (-0.08):
+        # Lets the 3.0L TT V6 + 10R60 coast naturally through mild slowdowns without early hydraulic brake bite,
+        # preserves PCM engine-braking modulation down to MIN_GAS (-0.50) instead of hard-cutting gas at -0.14,
+        # and keeps standstill hold firmly latched on uphill grades whenever stopping is active.
         if not CC.longActive:
           self.precharge_request = False
           self.brake_request = False
-        elif not stopping and accel_pitch_compensated > -0.06:
+        elif not stopping and accel_pitch_compensated > -0.08:
           self.precharge_request = False
           self.brake_request = False
         else:
-          if stopping or accel_pitch_compensated < -0.12:
+          if stopping or accel_pitch_compensated < -0.18:
             self.precharge_request = True
-          if stopping or accel_pitch_compensated < -0.14:
+          if stopping or accel_pitch_compensated < -0.22:
             self.brake_request = True
-        if self.brake_request:
+        if stopping:
           gas = CarControllerParams.INACTIVE_GAS
       else:
         if accel_pitch_compensated > 0.3 or not CC.longActive:

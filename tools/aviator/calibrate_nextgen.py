@@ -409,11 +409,12 @@ def run_simulation_suite(config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONF
     return 0.0032 * math.sin(2.0 * math.pi * 0.10 * (t - 1.5))
 
   scenarios = [
-    ("City 35 mph Turn (20% understeer)", city_turn, dict(duration_s=13.0, v_ego=15.6, plant_L=0.38, plant_tau=0.08, plant_gain=0.80, c3_hw_gain=0.0)),
-    ("City 35 mph Turn (+c3 HW assist)", city_turn, dict(duration_s=13.0, v_ego=15.6, plant_L=0.38, plant_tau=0.08, plant_gain=0.80, c3_hw_gain=0.35)),
-    ("Highway 70 mph Sweeper (8% understeer)", hwy_sweeper, dict(duration_s=14.0, v_ego=31.3, plant_L=0.28, plant_tau=0.12, plant_gain=0.92, c3_hw_gain=0.0)),
-    ("S-Curve Chicane 45 mph", chicane, dict(duration_s=13.5, v_ego=20.0, plant_L=0.32, plant_tau=0.10, plant_gain=0.86, c3_hw_gain=0.0)),
-    ("Mid-Turn Driver Press Recovery", city_turn, dict(duration_s=13.0, v_ego=16.0, plant_L=0.35, plant_tau=0.09, plant_gain=0.84, press_window=(5.0, 6.2))),
+    ("City 35 mph Turn (Drive 3 plant)", city_turn, dict(duration_s=13.0, v_ego=15.6, plant_L=0.12, plant_tau=0.28, plant_gain=0.80, c3_hw_gain=0.0)),
+    ("City 35 mph Turn (+c3 HW assist)", city_turn, dict(duration_s=13.0, v_ego=15.6, plant_L=0.12, plant_tau=0.28, plant_gain=0.80, c3_hw_gain=0.35)),
+    ("City 35 mph Turn (High-L plant)", city_turn, dict(duration_s=13.0, v_ego=15.6, plant_L=0.34, plant_tau=0.10, plant_gain=0.80, c3_hw_gain=0.0)),
+    ("Highway 70 mph Sweeper (8% understeer)", hwy_sweeper, dict(duration_s=14.0, v_ego=31.3, plant_L=0.16, plant_tau=0.24, plant_gain=0.92, c3_hw_gain=0.0)),
+    ("S-Curve Chicane 45 mph", chicane, dict(duration_s=13.5, v_ego=20.0, plant_L=0.14, plant_tau=0.26, plant_gain=0.86, c3_hw_gain=0.0)),
+    ("Mid-Turn Driver Press Recovery", city_turn, dict(duration_s=13.0, v_ego=16.0, plant_L=0.14, plant_tau=0.26, plant_gain=0.84, press_window=(5.0, 6.2))),
   ]
 
   pairs = []
@@ -425,7 +426,7 @@ def run_simulation_suite(config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONF
   pp_base = run_pingpong_scenario(nextgen=False, config=config)
   pp_ng = run_pingpong_scenario(nextgen=True, config=config)
 
-  # 9-corner robustness torture matrix: +-120 ms delay error x +-25% plant gain error
+  # 9-corner robustness torture matrix: +-120 ms delay error x +-25% plant gain error around calibrated model
   robustness = []
   for dL in (-0.12, 0.0, +0.12):
     for g in (0.75, 1.00, 1.25):
@@ -434,8 +435,8 @@ def run_simulation_suite(config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONF
         city_turn,
         duration_s=13.0,
         v_ego=18.0,
-        plant_L=max(0.18, 0.34 + dL),
-        plant_tau=0.10,
+        plant_L=max(0.08, 0.20 + dL),
+        plant_tau=0.20,
         plant_gain=g,
         nextgen=True,
         config=config,

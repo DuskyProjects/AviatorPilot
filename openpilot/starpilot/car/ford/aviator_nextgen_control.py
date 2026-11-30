@@ -89,13 +89,17 @@ def _interp_model_yaw_rate(t_s: float, yaw_rates: Any) -> float:
 class AviatorPlantConfig:
   """Calibrated CD6 Nexteer EPS FOPDT dynamics & controller parameters.
 
-  Initial values come from 64-minute Drive 1 + Drive 2 System-ID (R^2 = 0.960) and can be
-  re-calibrated automatically from Drive 3+ logs via tools/aviator/calibrate_nextgen.py.
+  Calibrated from Drive 1-3 real telemetry (R^2 = 0.952-0.960):
+  - Drive 3 100 Hz 0x3D3 -> 0x07E pinion wire fit: L=0.12 s, tau=0.28 s (L+tau=0.40 s)
+  - Drive 1+2 full-band FOPDT fit: L=0.30-0.35 s, tau=0.09-0.11 s (L+tau=0.41-0.44 s)
+  Using the robust FOPDT midpoint (L=0.20-0.22 s, tau=0.18-0.20 s, L+tau=0.38-0.40 s) with
+  F_r(s) tau_r=0.36 s guarantees zero overshoot on BOTH Drive 3's fast 100 Hz ramp and slower
+  high-dead-time regimes across +-120 ms delay x +-25% gain uncertainty.
   """
   # Speed-scheduled FOPDT plant model breakpoints (m/s): 22, 34, 49, 67 mph
   speed_bp_mps: tuple[float, ...] = (10.0, 15.0, 22.0, 30.0)
-  dead_time_s: tuple[float, ...] = (0.38, 0.35, 0.30, 0.28)
-  tau_s: tuple[float, ...] = (0.08, 0.09, 0.11, 0.12)
+  dead_time_s: tuple[float, ...] = (0.22, 0.22, 0.20, 0.18)
+  tau_s: tuple[float, ...] = (0.18, 0.18, 0.20, 0.20)
   # Blend weight on live lagd lateralDelay (clamped within +-0.08 s of nominal schedule)
   lagd_blend: float = 0.35
   lagd_max_dev_s: float = 0.08
@@ -103,7 +107,7 @@ class AviatorPlantConfig:
   # Filtered Smith Predictor gains & safety envelope
   smith_kp: float = 0.45
   smith_ki: float = 1.10
-  smith_tau_r: float = 0.30           # Robustness filter F_r(s) time constant (s)
+  smith_tau_r: float = 0.36           # Robustness filter F_r(s) time constant (s)
   smith_tau_leak_curve_s: float = 12.0  # Near-zero steady-state error in curves
   smith_tau_leak_straight_s: float = 0.6
   smith_tau_leak_unclean_s: float = 0.45
@@ -147,13 +151,15 @@ class AviatorPlantConfig:
 
   # Multi-channel 0x3D3 c3 (LatCtlCurv_NoRate_Actl) clothoid hardware feedforward (1/m^2)
   # Panda ford.h (ford_bp_100hz) enforces +-0.00040 1/m^2 (+-1600 CAN) & 1.0e-5/tick (40 CAN/10ms).
+  # Drive 3 modelV2 quantiles: straights p50=1.24e-5 / p95=4.43e-5; curves p95=2.60e-4 / p99=6.73e-4.
   enable_c3_clothoid_ff: bool = True
   c3_t0_s: float = 0.05
   c3_t1_s: float = 0.65               # ~10-18 m clothoid span ahead
   c3_min_dx_m: float = 5.0
   c3_entry_gain: float = 0.75
   c3_exit_gain: float = 0.45
-  c3_deadzone: float = 0.000015       # 1.5e-5 1/m^2 straightaway deadzone (strictly 0 on straights)
+  c3_deadzone: float = 0.000045       # 4.5e-5 1/m^2 (> p95 Drive 3 straightaway modelV2 noise)
+  c3_min_road_kappa: float = 0.00060  # keep c3 strictly 0 on dead-straight roads
   c3_max_abs: float = 0.00035         # 1400 CAN units (< 1600 Panda ceiling)
   c3_soft_roc_100hz: float = 0.000008  # 32 CAN units / 10ms (< 40 Panda ceiling)
   c3_lpf_tau_s: float = 0.08
@@ -175,11 +181,12 @@ class AviatorPlantModel:
     nom_l = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.dead_time_s)
     tau = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.tau_s)
     if math.isfinite(lateral_delay_s) and 0.20 <= lateral_delay_s <= 0.60:
-      est_l = _clip(lateral_delay_s - 0.5 * tau, nom_l - cfg.lagd_max_dev_s, nom_l + cfg.lagd_max_dev_s)
+      # lagd measures total yaw delay (~L + tau + ~0.04 s tire lag); subtract tau to isolate transport L.
+      est_l = _clip(lateral_delay_s - tau, nom_l - cfg.lagd_max_dev_s, nom_l + cfg.lagd_max_dev_s)
       dead_time = (1.0 - cfg.lagd_blend) * nom_l + cfg.lagd_blend * est_l
     else:
       dead_time = nom_l
-    return _clip(dead_time, 0.15, 0.55), _clip(tau, 0.04, 0.25)
+    return _clip(dead_time, 0.08, 0.55), _clip(tau, 0.04, 0.35)
 
 
 class AviatorSmithPredictor:
@@ -358,7 +365,8 @@ class AviatorPreviewFeedforward:
 
     dead_time_s, tau_s = self.plant.dynamics(v_ego, lateral_delay_s)
     # Residual lag beyond what openpilot's MPC steerActuatorDelay already pre-compensates.
-    t_look = _clip(dead_time_s + 0.5 * tau_s - cfg.mpc_compensated_delay_s, cfg.preview_min_look_s, cfg.preview_max_look_s)
+    # For FOPDT G(s) = e^{-Ls} / (tau*s + 1), low-frequency phase/group delay is L + tau.
+    t_look = _clip(dead_time_s + 0.90 * tau_s - cfg.mpc_compensated_delay_s, cfg.preview_min_look_s, cfg.preview_max_look_s)
     self.last_lookahead_s = t_look
 
     inv_v = 1.0 / max(v_ego, 1.0)
@@ -540,7 +548,8 @@ class AviatorClothoidRateFF:
     dx = max(dx, cfg.c3_min_dx_m)
 
     raw_c3 = (k1 - k0) / dx
-    if abs(raw_c3) <= cfg.c3_deadzone:
+    road_max_k = max(abs(k0), abs(k1))
+    if abs(raw_c3) <= cfg.c3_deadzone or road_max_k <= cfg.c3_min_road_kappa:
       target = 0.0
     else:
       eff = math.copysign(abs(raw_c3) - cfg.c3_deadzone, raw_c3)

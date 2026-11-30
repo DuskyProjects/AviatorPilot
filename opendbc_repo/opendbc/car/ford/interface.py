@@ -48,10 +48,11 @@ class CarInterface(CarInterfaceBase):
     if candidate == CAR.FORD_MUSTANG_MACH_E_MK1:
       ret.longitudinalTuning.kiV = [0.3]
     elif candidate == CAR.LINCOLN_AVIATOR_MK2:
-      # 3.0L TT V6 + 10R60 10-speed Reserve AWD: soft 0.35 low-speed avoids stop-and-go surge,
-      # 0.55 highway keeps cruise & hill climbing crisp without 10th-gear droop.
-      ret.longitudinalTuning.kiBP = [10., 25.]
-      ret.longitudinalTuning.kiV = [0.35, 0.55]
+      # 3.0L TT V6 + 10R60 10-speed Reserve AWD: keep Drive 1's smooth 0.35 across all city/suburban
+      # speeds (0-49 mph) so braking never overshoots aTarget, and only gently boost above 50 mph for
+      # highway hill-climb speed hold without 10th-gear droop.
+      ret.longitudinalTuning.kiBP = [22., 32.]
+      ret.longitudinalTuning.kiV = [0.35, 0.48]
     else:
       ret.longitudinalTuning.kiV = [0.5]
 
