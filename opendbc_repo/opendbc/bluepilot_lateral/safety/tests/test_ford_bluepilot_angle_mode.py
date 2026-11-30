@@ -101,7 +101,7 @@ class TestFordBPAviator100HzC3ClothoidSafety(BPFordTestCase):
   # BP_LATERAL (32) | STEER_ANGLE_CURVATURE (1) | (13 << 1) = 59
   PARAM_SP = 32 | 1 | (13 << 1)
 
-  def _c3_msg(self, enabled: bool, c3_can: int, path_angle: float = SMALL_ANGLE, curvature: float = 0.0):
+  def _c3_msg(self, enabled: bool, c3_can: int, path_angle: float = 0.005, curvature: float = 0.0):
     c3_phys = c3_can / 4000000.0
     return self.lat(enabled, 0.0, path_angle if enabled else 0.0, curvature, c3_phys)
 
