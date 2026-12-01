@@ -130,7 +130,7 @@ SPECS: dict[str, ParamSpec] = {
     default=1.5,          # 100% on StarPilot Galaxy Lane Centering Strength (0.015 per 1%)
     ui_min=0.5,
     ui_max=3.0,
-    auto_min=0.75,        # 50% floor
+    auto_min=1.05,        # 70% floor (never weaken centering below 70% into corner clipping)
     auto_max=1.95,        # 130% ceiling
     step=0.015,           # exact 1% step grid anchored at 0.0 (feature_settings_owner.py)
     max_update=0.075,     # max 5% step per event
@@ -147,6 +147,7 @@ SPECS: dict[str, ParamSpec] = {
 STEER_DT = 0.05                    # default 20 Hz tick (observe() supports 100 Hz dt=0.01 seamlessly)
 ENGAGED_SETTLE_S = 1.5             # wait after engage/override before observing
 MIN_VEGO_MPS = 9.5                 # ~21 mph minimum for clean yaw/pinion curvature
+LOW_SPEED_MIN_MPS = 12.5           # ~28 mph lower edge for FordLowSpeedFactor_ang (avoid <28 mph windup)
 LOW_SPEED_MAX_MPS = 19.0           # ~42.5 mph upper edge of low-speed curve regime
 HIGH_SPEED_MIN_MPS = 22.0          # ~49 mph lower edge of highway regime
 LANE_CHANGE_MIN_MPS = 15.0         # ~33.5 mph lower edge for lane-change tuning
@@ -170,8 +171,8 @@ OSC_MIN_SPACING_S = 0.25
 
 # Lateral lane-position ping-pong & persistent drift detector (LaneCenteringStrength)
 LANE_MIN_VEGO_MPS = 13.5           # ~30 mph minimum for clean lane-position tuning
-LANE_MAX_CURV = 0.0020             # straights and gentle sweepers only
-LANE_PINGPONG_AMP_M = 0.08         # >= 8 cm alternating excursion past lane center (catches 0.20 Hz hunting)
+LANE_MAX_CURV = 0.0008             # straights only (never mistake corner apexing for straightaway hunting)
+LANE_PINGPONG_AMP_M = 0.10         # >= 10 cm alternating excursion past lane center (catches 0.20 Hz hunting)
 LANE_PINGPONG_WINDOW_S = 14.0      # 4 half-cycles at 0.20 Hz (5 s period) take ~10 s
 LANE_PINGPONG_MIN_REVERSALS = 4    # >= 4 alternating left/right swings in 14 s
 LANE_PINGPONG_MIN_SPACING_S = 0.50
@@ -581,7 +582,7 @@ class AviatorAngleAutoTuner:
         return
 
       # 2. Low/mid-speed curve regime (FordLowSpeedFactor_ang)
-      if MIN_VEGO_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= 0.0012 and same_sign:
+      if LOW_SPEED_MIN_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= 0.0012 and same_sign:
         self._observe_gain_bucket(KEY_LOW_SPEED, cmd_d, measured_curvature, dt)
         return
 

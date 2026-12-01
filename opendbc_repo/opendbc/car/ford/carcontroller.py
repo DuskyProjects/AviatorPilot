@@ -33,10 +33,10 @@ def anti_overshoot(apply_curvature, apply_curvature_last, v_ego):
 def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *, standstill: bool, stopping: bool) -> float:
   if car_fingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 and not (standstill and stopping):
     return accel
-  if car_fingerprint in FORD_CD6_CARS and not stopping:
-    # Drive 3-4 telemetry: CD6 10R60 rolling creep is ~0.20 m/s^2 below 4.5 mph (not 0.60 below 6.7 mph).
-    # Keeping rolling compensation gentle prevents early stops at 7-8 m and harsh 1-5 mph brake stabs,
-    # while keeping full -0.60 m/s^2 when stopping==True for firm uphill standstill hold.
+  if car_fingerprint in FORD_CD6_CARS and not (stopping and (standstill or v_ego < 0.3)):
+    # Drive 3-5 telemetry: CD6 10R60 rolling creep is ~0.20 m/s^2 below 4.5 mph (not 0.60 below 6.7 mph).
+    # Keep rolling compensation gentle even during distance-controlled stopping while still moving
+    # (>= 0.3 m/s), and engage full -0.60 m/s^2 standstill hold once actually at rest (< 0.3 m/s).
     creep_accel = np.interp(v_ego, [0.5, 2.0], [0.20, 0.])
     creep_accel = np.interp(accel, [0., 0.10], [creep_accel, 0.])
     return float(accel - creep_accel)
@@ -268,30 +268,34 @@ class CarController(CarControllerBase):
         # Split brake pre-charge (-0.18) vs brake decel (-0.22) and release (-0.08):
         # Lets the 3.0L TT V6 + 10R60 coast naturally through mild slowdowns without early hydraulic brake bite,
         # preserves PCM engine-braking modulation down to MIN_GAS (-0.50) instead of hard-cutting gas at -0.14,
-        # and keeps standstill hold firmly latched on uphill grades whenever stopping is active.
+        # and only latches ABS AccStopStat_B_Rq standstill hold once actually at rest (< 0.3 m/s or standstill)
+        # so distance-controlled Force Stops can roll smoothly all the way to the stop line.
+        cd6_standstill_hold = stopping and (CS.out.standstill or CS.out.vEgo < 0.3)
         if not CC.longActive:
           self.precharge_request = False
           self.brake_request = False
-        elif not stopping and accel_pitch_compensated > -0.08:
+        elif not cd6_standstill_hold and accel_pitch_compensated > -0.08:
           self.precharge_request = False
           self.brake_request = False
         else:
-          if stopping or accel_pitch_compensated < -0.18:
+          if cd6_standstill_hold or accel_pitch_compensated < -0.18:
             self.precharge_request = True
-          if stopping or accel_pitch_compensated < -0.22:
+          if cd6_standstill_hold or accel_pitch_compensated < -0.22:
             self.brake_request = True
-        if stopping:
+        if cd6_standstill_hold:
           gas = CarControllerParams.INACTIVE_GAS
+        acc_stopping = cd6_standstill_hold
       else:
         if accel_pitch_compensated > 0.3 or not CC.longActive:
           self.brake_request = False
         elif accel_pitch_compensated < 0.0:
           self.brake_request = True
         self.precharge_request = self.brake_request
+        acc_stopping = stopping
 
       # TODO: look into using the actuators packet to send the desired speed
       can_sends.append(fordcan.create_acc_msg(
-        self.packer, self.CAN, CC.longActive, gas, accel, stopping, self.brake_request,
+        self.packer, self.CAN, CC.longActive, gas, accel, acc_stopping, self.brake_request,
         v_ego_kph=V_CRUISE_MAX, precharge_request=self.precharge_request,
       ))
 

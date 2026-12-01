@@ -618,7 +618,27 @@ class LongitudinalPlanner:
                                     existing_brake=self.kona_distance_handoff)
       candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
-      candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+      # CD6 (Lincoln Aviator MK2 / Ford Explorer MK6): when slowly closing right behind a radar-confirmed
+      # in-lane stopped car (3.8-12 m), vision-only E2E frequently hits shouldStop at 5-9 m back while
+      # radar MPC brings the car cleanly to ~3.4 m. Let radar lead0 own the final gentle pull-up while
+      # preserving hard E2E emergency braking (<= -1.8 m/s^2) and full E2E authority once <= 3.8 m.
+      lead_one = sm['radarState'].leadOne
+      cd6_radar_queue_pullup = (
+        str(self.CP.carFingerprint) in ('LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6') and
+        self.mpc.solution_status == 0 and
+        self.mpc.source == LongitudinalPlanSource.lead0 and
+        not self.fcw and
+        not self.force_stop_plan.forcing and
+        0.0 <= v_ego < 5.0 and
+        lead_one.present and lead_one.radar and
+        math.isfinite(float(lead_one.dRel)) and math.isfinite(float(lead_one.vLead)) and math.isfinite(float(lead_one.yRel)) and
+        3.8 < float(lead_one.dRel) < 12.0 and
+        float(lead_one.vLead) < 1.0 and
+        abs(float(lead_one.yRel)) < 1.3 and
+        output_a_target_e2e > -1.8
+      )
+      if not cd6_radar_queue_pullup:
+        candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     mpc_source = self.mpc.source
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])

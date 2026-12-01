@@ -125,10 +125,10 @@ class AviatorPlantConfig:
   preview_t0_s: float = 0.05
   preview_min_look_s: float = 0.10
   preview_max_look_s: float = 0.24
-  preview_entry_gain: float = 0.72
+  preview_entry_gain: float = 0.58
   preview_exit_gain: float = 0.38
   preview_deadzone: float = 0.00015   # rad/m straightaway noise floor
-  preview_max_abs: float = 0.00070    # rad/m hard clamp
+  preview_max_abs: float = 0.00055    # rad/m hard clamp (prevents turn-in apex clipping)
   preview_lpf_tau_s: float = 0.05     # smooths 20 Hz model updates at 100 Hz
   preview_min_speed_mps: float = 6.0  # Active down to ~13.4 mph for crisp low-speed city turn-in
   preview_apex_taper_lo: float = 0.008
@@ -156,7 +156,7 @@ class AviatorPlantConfig:
   c3_t0_s: float = 0.05
   c3_t1_s: float = 0.65               # ~10-18 m clothoid span ahead
   c3_min_dx_m: float = 5.0
-  c3_entry_gain: float = 0.75
+  c3_entry_gain: float = 0.60
   c3_exit_gain: float = 0.45
   c3_deadzone: float = 0.000045       # 4.5e-5 1/m^2 (> p95 Drive 3 straightaway modelV2 noise)
   c3_min_road_kappa: float = 0.00060  # keep c3 strictly 0 on dead-straight roads

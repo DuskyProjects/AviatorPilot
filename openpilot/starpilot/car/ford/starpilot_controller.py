@@ -66,12 +66,12 @@ _PRESS_BLIP_MIN_S = 0.5      # continuous press duration before release earns a 
 _BLIP_MAX_PATH_ANGLE = 0.10  # rad
 _AVIATOR_RECOVERY_RAMP_FRAMES = 10  # 0.5 s @ 20 Hz using ramp_type=3 (Immediate) after override/blip recovery
 
-# CD6 Nexteer T3T6 PSCM low-speed effective speed floor (calibrated on 10,433 real Drive 4 frames):
-# The CD6 PSCM keeps a nearly constant path_angle/curvature ratio (~22-24 m) down to ~4 m/s (9 mph),
-# whereas multiplying by raw v_ego collapses authority linearly below 13.5 m/s (causing 37%-65%
-# tracking on 11-22 mph turns). Above 14 m/s (31 mph), v_eff == v_ego identically.
-_CD6_LOW_SPEED_VEFF_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 14.0)
-_CD6_LOW_SPEED_VEFF_VAL = (0.0, 5.0, 9.5, 12.2, 13.2, 13.5, 14.0)
+# CD6 Nexteer T3T6 PSCM low-speed effective speed floor (calibrated on Drive 4-5 real frames):
+# The CD6 PSCM keeps a nearly constant path_angle/curvature ratio (~15-20 m) down to ~4 m/s (9 mph),
+# whereas multiplying by raw v_ego collapses authority linearly below 14 m/s.
+# Above 14.5 m/s (32.4 mph), v_eff == v_ego identically.
+_CD6_LOW_SPEED_VEFF_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 14.5)
+_CD6_LOW_SPEED_VEFF_VAL = (0.0, 5.5, 10.5, 13.5, 14.8, 14.8, 14.5)
 _GAIN_SPEED_BP = (13.5, 26.82)
 _CD6_CURV_BP = (0.0007, 0.0025, 0.006)
 _STD_CURV_BP = (0.0007, 0.001)
@@ -645,17 +645,18 @@ class StarPilotFordController:
       # Lincoln Excite/Sport mode firms EPS rack response; add 5% on-center highway damping
       self.low_gain_calc *= 0.95
     if is_aviator:
-      # CD6 (Lincoln Aviator / Ford Explorer) slip-corrected 3-point gain curve (Drive 1-4 calibrated):
+      # CD6 (Lincoln Aviator / Ford Explorer) slip-corrected 3-point gain curve (Drive 5 exact plant-ID:
+      # measured pa/(act*v) = 1.22x @ 30-40 mph, 1.11-1.18x @ 40-50 mph, 1.05x @ 50+ mph; hi = 1.37x @ 30-40 mph):
       # - Straights (<=0.0007): calm on-center damping
-      # - Gentle/medium curves (0.0025): 1.28 city / 1.08 highway hits ~1.00 across 25-72 mph
-      # - Sharp turns/ramps (>=0.006): 1.48 city / 1.12 highway compensates Nexteer EPS roll-off
+      # - Gentle/medium curves (0.0025): 1.20 city / 1.05 highway eliminates 30-45 mph inside-corner oversteer
+      # - Sharp turns/ramps (>=0.006): 1.34 city / 1.08 highway matches measured Nexteer EPS roll-off cleanly
       self.mid_gain_calc = _interp_1d(
         v_ego, _GAIN_SPEED_BP,
-        ((1.28 * self.low_speed_curv_factor), (1.08 * self.high_speed_curv_factor))
+        ((1.20 * self.low_speed_curv_factor), (1.05 * self.high_speed_curv_factor))
       )
       self.high_gain_calc = _interp_1d(
         v_ego, _GAIN_SPEED_BP,
-        ((1.48 * self.low_speed_curv_factor), (1.12 * self.high_speed_curv_factor))
+        ((1.34 * self.low_speed_curv_factor), (1.08 * self.high_speed_curv_factor))
       )
       self.curvature_factor = _interp_1d(
         abs(kappa_cmd), _CD6_CURV_BP,
@@ -706,7 +707,7 @@ class StarPilotFordController:
         kappa_cmd, current_curvature, v_ego, _lat_delay, clean=trim_clean,
       )
     v_eff = (_interp_1d(v_ego, _CD6_LOW_SPEED_VEFF_BP, _CD6_LOW_SPEED_VEFF_VAL)
-             if (is_aviator and v_ego < 14.0) else v_ego)
+             if (is_aviator and v_ego < 14.5) else v_ego)
     path_angle_calc = (kappa_cmd + closed_loop_trim) * v_eff * self.curvature_factor
     path_angle = path_angle_calc
 

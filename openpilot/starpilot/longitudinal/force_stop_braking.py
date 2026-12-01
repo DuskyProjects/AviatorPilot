@@ -3,6 +3,7 @@
 import math
 
 from openpilot.starpilot.longitudinal.ioniq6_start import eligible as ioniq6_eligible
+from opendbc.car.ford.values import FORD_CD6_CARS
 from opendbc.car.hyundai.canfd_stock_aol import KONA_IDLE_AOL_WORD, kona_idle_handoff_profile
 from opendbc.car.hyundai.ioniq5pe_long_profile import qualified as ioniq5pe_qualified
 
@@ -21,6 +22,9 @@ def eligible(cp):
   try:
     if cp.passive or cp.dashcamOnly or cp.notCar:
       return False
+    if (str(cp.carFingerprint) in FORD_CD6_CARS and cp.openpilotLongitudinalControl and
+        math.isfinite(float(cp.longitudinalActuatorDelay)) and 0.0 <= float(cp.longitudinalActuatorDelay) <= 2.0):
+      return True
     return ioniq6_eligible(cp) or ioniq5pe_qualified(cp) or kona_eligible(cp)
   except (AttributeError, IndexError, TypeError, ValueError, RuntimeError):
     return False

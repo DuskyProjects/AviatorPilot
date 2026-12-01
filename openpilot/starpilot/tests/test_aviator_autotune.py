@@ -301,6 +301,24 @@ class AviatorAutoTuneTest(unittest.TestCase):
     _feed(tuner, seconds=100.0, v_ego=14.0, cmd_fn=lambda _: 0.0001, meas_fn=lambda _: 0.0001)
     self.assertIn(KEY_LOW_SPEED, tuner.consume_pending_writes())
 
+  def test_low_speed_bucket_ignores_sub_28mph_and_lane_pingpong_ignores_curves(self):
+    # Sub-28 mph (<12.5 m/s) turns must NOT wind up FordLowSpeedFactor_ang and oversteer 30-45 mph corners.
+    tuner = AviatorAngleAutoTuner()
+    _feed(tuner, seconds=6.0, v_ego=10.5, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025)
+    self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+    # Curve apex wobble (|kappa|=0.0015 > LANE_MAX_CURV=0.0008) must NOT trigger LaneCenteringStrength backoff.
+    tuner2 = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.50})
+    for i in range(900):
+      t = i * 0.01
+      tuner2.observe(
+        dt=0.01, lat_active=True, v_ego=18.0, a_ego=0.0, kappa_cmd=0.0015, measured_curvature=0.0015,
+        lateral_delay_s=0.40, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=0.18 * math.sin(2.0 * math.pi * 0.4 * t),
+      )
+    self.assertEqual(tuner2.get_targets()[KEY_LANE_STRENGTH], 1.50)
+
 
 if __name__ == "__main__":
   unittest.main()

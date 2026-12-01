@@ -234,12 +234,15 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     )
     self.assertIsNone(owner_for(cp_av, 5.5))
 
-    # 2. Rolling creep compensation is gentle (0.20 below 0.5 m/s, 0 at >=2.0 m/s, 0 at accel>=0.10),
-    # while stopping==True preserves full -0.60 uphill hold.
+    # 2. Rolling creep compensation is gentle (0.20 below 0.5 m/s, 0 at >=2.0 m/s, 0 at accel>=0.10)
+    # even during distance-controlled stopping while moving (>=0.3 m/s), while full -0.60 uphill hold
+    # latches once actually at rest (standstill or v_ego < 0.3 m/s).
     self.assertAlmostEqual(apply_creep_compensation(-0.01, 0.80, CAR.LINCOLN_AVIATOR_MK2, standstill=False, stopping=False), -0.17, places=2)
+    self.assertAlmostEqual(apply_creep_compensation(-0.80, 1.50, CAR.LINCOLN_AVIATOR_MK2, standstill=False, stopping=True), -0.867, places=2)
     self.assertAlmostEqual(apply_creep_compensation(-1.02, 2.06, CAR.LINCOLN_AVIATOR_MK2, standstill=False, stopping=False), -1.02, places=3)
     self.assertAlmostEqual(apply_creep_compensation(0.12, 0.0, CAR.LINCOLN_AVIATOR_MK2, standstill=True, stopping=False), 0.12, places=3)
     self.assertAlmostEqual(apply_creep_compensation(-2.0, 0.0, CAR.LINCOLN_AVIATOR_MK2, standstill=True, stopping=True), -2.6, places=3)
+    self.assertAlmostEqual(apply_creep_compensation(-2.0, 0.2, CAR.LINCOLN_AVIATOR_MK2, standstill=False, stopping=True), -2.6, places=3)
 
     # 3. City/suburban kiV stays smooth at 0.35 up to 22 m/s (49 mph), only gently lifting for highway hills
     fp = {b: {} for b in range(7)}
@@ -352,6 +355,21 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     res_rec = ctrl.update_angle_strategy(cc, make_cs(12.0, pressed=False), SimpleNamespace(curvature=0.001))
     self.assertFalse(ctrl.angle_stall_blip_active)
     self.assertEqual(res_rec.ramp_type, 3)
+
+  def test_cd6_force_stop_distance_control_enabled_for_aviator_and_explorer(self):
+    from types import SimpleNamespace
+    from openpilot.starpilot.longitudinal.force_stop import vehicle_tune
+    from openpilot.starpilot.longitudinal.force_stop_braking import eligible
+
+    for fp_name in ("LINCOLN_AVIATOR_MK2", "FORD_EXPLORER_MK6"):
+      self.assertTrue(vehicle_tune(fp_name).distance_control)
+      cp = SimpleNamespace(
+        carFingerprint=fp_name, openpilotLongitudinalControl=True,
+        passive=False, dashcamOnly=False, notCar=False, longitudinalActuatorDelay=0.15,
+      )
+      self.assertTrue(eligible(cp))
+      cp_no_long = SimpleNamespace(**{**vars(cp), "openpilotLongitudinalControl": False})
+      self.assertFalse(eligible(cp_no_long))
 
 
 if __name__ == "__main__":
