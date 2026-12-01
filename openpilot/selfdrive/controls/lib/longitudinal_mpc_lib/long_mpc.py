@@ -61,6 +61,7 @@ FCW_IDXS = T_IDXS < 5.0
 T_DIFFS = np.diff(T_IDXS, prepend=[0.])
 COMFORT_BRAKE = 2.5
 STOP_DISTANCE = 6.0
+STOP_LINE_T_FOLLOW = 0.55
 MIN_X_LEAD_FACTOR = 0.5
 LEAD_T_IDXS_MODEL = np.asarray(ModelConstants.LEAD_T_IDXS, dtype=np.float64)
 RADAR_RESIDUAL_W = np.exp(-T_IDXS / 2.0)
@@ -469,6 +470,7 @@ class LongitudinalMpc:
     self.solver.cost_set(N, "yref", self.yref[N][:COST_E_DIM])
 
     self.params = np.zeros((N+1, PARAM_DIM))
+    self._stop_line_t_follow: float | None = None
     for i in range(N+1):
       self.solver.set(i, 'x', np.zeros(X_DIM))
 
@@ -594,10 +596,14 @@ class LongitudinalMpc:
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]
+    self._stop_line_t_follow = None
     if stop_line_m is not None and math.isfinite(stop_line_m) and 0.0 <= stop_line_m <= 500.0:
       stop_obstacle = stop_line_m + STOP_DISTANCE
       if stop_obstacle < np.min(x_obstacles[0]):
         self.source = LongitudinalPlanSource.cruise
+      if bool(np.all(stop_obstacle < np.min(x_obstacles, axis=1))):
+        # Stationary stop lines do not need a 1.25-1.75 s moving-car reaction headway.
+        self._stop_line_t_follow = min(t_follow, STOP_LINE_T_FOLLOW)
       x_obstacles = np.column_stack((x_obstacles, np.full(N + 1, stop_obstacle)))
 
     self.yref[:,:] = 0.0
@@ -623,8 +629,14 @@ class LongitudinalMpc:
       self.crash_cnt = 0
 
   def run(self):
+    t_follow_override = getattr(self, '_stop_line_t_follow', None)
     for i in range(N+1):
-      self.solver.set(i, 'p', self.params[i])
+      if t_follow_override is not None:
+        p = self.params[i].copy()
+        p[4] = t_follow_override
+        self.solver.set(i, 'p', p)
+      else:
+        self.solver.set(i, 'p', self.params[i])
     self.solver.constraints_set(0, "lbx", self.x0)
     self.solver.constraints_set(0, "ubx", self.x0)
 

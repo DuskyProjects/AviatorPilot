@@ -2,7 +2,7 @@ from dataclasses import replace
 import math
 import unittest
 
-from openpilot.starpilot.longitudinal.force_stop import ForceStop, StopFrame, vehicle_tune
+from openpilot.starpilot.longitudinal.force_stop import ForceStop, MODEL_APPROACH_DECEL, StopFrame, vehicle_tune
 
 
 BASE = 100_000_000_000
@@ -90,7 +90,7 @@ class ForceStopTests(unittest.TestCase):
       distance = 80. if tick < 10 else 80. - (tick - 9) * .5
       self.assertEqual(plan.forcing, tick >= 10)
       assert plan.speed_ceiling_mps is not None
-      self.assertAlmostEqual(plan.speed_ceiling_mps, math.sqrt(1.3 * (distance - 6)))
+      self.assertAlmostEqual(plan.speed_ceiling_mps, math.sqrt(2 * MODEL_APPROACH_DECEL * (distance - 6)))
       assert plan.obstacle_m is not None
       self.assertAlmostEqual(plan.obstacle_m, distance * .93)
       self.assertEqual(plan.jerk_scale, .32)
@@ -498,7 +498,7 @@ class ForceStopTests(unittest.TestCase):
           plan = self.owner.step(frame(tick, horizon_m=12.), self.tune, offset)
         expected = max(0., plan.tracked_distance_m + offset * .3048 - 6)
         assert plan.speed_ceiling_mps is not None
-        self.assertAlmostEqual(plan.speed_ceiling_mps, math.sqrt(1.3 * expected))
+        self.assertAlmostEqual(plan.speed_ceiling_mps, math.sqrt(2 * MODEL_APPROACH_DECEL * expected))
         assert plan.speed_ceiling_mps is not None
         self.assertEqual(plan.should_stop, plan.speed_ceiling_mps <= .5)
 

@@ -21,6 +21,16 @@ class CarInterface(CarInterfaceBase):
   DRIVABLE_GEARS = (structs.CarState.GearShifter.low, structs.CarState.GearShifter.manumatic)
 
   @staticmethod
+  def get_lateral_body_dimensions(cp):
+    # Official exterior body dimensions (width excl. mirrors, length, height) in meters
+    # for road-edge clearance bounding in Lane Centering.
+    if cp.carFingerprint == CAR.LINCOLN_AVIATOR_MK2:
+      return 2.022, 5.062, 1.773
+    if cp.carFingerprint == CAR.FORD_EXPLORER_MK6:
+      return 2.004, 5.049, 1.778
+    return None
+
+  @staticmethod
   def get_pid_accel_limits(CP, current_speed, cruise_speed, *, faster_takeoffs=False):
     # PCM doesn't allow acceleration near cruise_speed,
     # so limit limits of pid to prevent windup

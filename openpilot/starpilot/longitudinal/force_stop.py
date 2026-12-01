@@ -18,8 +18,8 @@ SIGN_ESTIMATE_HOLD_NS = 2_000_000_000
 SIGN_BRAKING_PROOF_NS = 250_000_000
 # Over a long model path a sign is only believed if stopping at its estimate would be a normal stop.
 SIGN_LONG_PATH_MAX_DECEL = 2.5
-SIGN_APPROACH_DECEL = 1.0
-MODEL_APPROACH_DECEL = .65
+SIGN_APPROACH_DECEL = 1.30
+MODEL_APPROACH_DECEL = 1.15
 # Stopped behind a car at a sign: the line is assumed one car length past that car's rear.
 QUEUE_LEAD_MAX_M = 8.0
 QUEUE_LEAD_LENGTH_M = 4.5

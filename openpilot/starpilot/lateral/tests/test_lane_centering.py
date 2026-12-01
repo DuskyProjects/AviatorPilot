@@ -1272,3 +1272,75 @@ class TestCamryHighwayCentering(unittest.TestCase):
       TestCurvePositionFeedback.run_fresh(controller, source, 300, following=False)
     self.assertGreater(baseline._position_trim, 0.)
     self.assertEqual(damped._position_trim, baseline._position_trim)
+
+
+class TestUniversalCurbGuard(unittest.TestCase):
+  def test_single_line_vetoes_push_toward_close_curb_even_with_higher_edge_std(self):
+    # Reproduces 44 mph curbed suburban left curve: left line visible, right curb at 1.95 m (std=0.45 m).
+    controller = LaneCenteringController()  # body=None (universal all-car guard)
+    for tick in range(15):
+      m = single(missing_right=True, line=-1.35, edge=1.95)
+      m.roadEdgeStds = [0.60, 0.45]
+      res = controller.update(observation(
+        m.as_reader(), base_curvature=-0.0015, measured_curvature=-0.0012,
+        speed_mps=19.7, lateral_delay_s=0.38,
+        model_sample_id=1_000_000_000 + tick * 50_000_000, elapsed_seconds=0.05,
+      ))
+    self.assertEqual(res.correction, 0.0)
+    self.assertEqual(res.candidate_curvature, -0.0015)
+
+  def test_single_line_still_protects_when_encroaching_visible_line(self):
+    # If car drifts within 1.15 m of the visible left line, escape hatch allows pushing away from it.
+    controller = LaneCenteringController()
+    for tick in range(15):
+      m = single(missing_right=True, line=-1.05, edge=2.20)
+      m.roadEdgeStds = [0.60, 0.45]
+      res = controller.update(observation(
+        m.as_reader(), base_curvature=0.0, measured_curvature=0.0,
+        speed_mps=19.7, lateral_delay_s=0.38,
+        model_sample_id=1_000_000_000 + tick * 50_000_000, elapsed_seconds=0.05,
+      ))
+    self.assertGreater(res.correction, 0.0)
+
+  def test_both_lines_tapers_outward_curve_fight_near_road_edge(self):
+    # Right curve (+0.0016/m) with nearby left edge (-2.8 m, std=0.5 m): do not fight curve entry outward.
+    controller = LaneCenteringController()
+    for tick in range(25):
+      m = model(left=-1.75, right=1.35)
+      m.init('roadEdges', 2)
+      m.roadEdgeStds = [0.50, 0.50]
+      for edge, y in zip(m.roadEdges, (-2.8, 5.5), strict=True):
+        edge.x = XS
+        edge.y = [y] * len(XS)
+      res = controller.update(observation(
+        m.as_reader(), base_curvature=0.0016, measured_curvature=0.0014,
+        speed_mps=19.8, lateral_delay_s=0.38,
+        model_sample_id=1_000_000_000 + tick * 50_000_000, elapsed_seconds=0.05,
+      ))
+    self.assertEqual(res.correction, 0.0)
+
+  def test_single_line_sharp_curve_never_pushes_outward_into_curb(self):
+    # Reproduces 31 mph sharp left curve (-4.8/km) where car hugs inside left line (-0.86 m)
+    # with an unlined right curb (2.3 m, std=0.62 m): must never push outward toward curb.
+    controller = LaneCenteringController()
+    for tick in range(15):
+      m = single(missing_right=True, line=-0.86, edge=2.30)
+      m.roadEdgeStds = [0.95, 0.62]
+      res = controller.update(observation(
+        m.as_reader(), base_curvature=-0.0048, measured_curvature=-0.0032,
+        speed_mps=14.1, lateral_delay_s=0.38,
+        model_sample_id=1_000_000_000 + tick * 50_000_000, elapsed_seconds=0.05,
+      ))
+    self.assertEqual(res.correction, 0.0)
+
+  def test_cd6_body_dimensions_provided(self):
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.starpilot.lateral.lane_clearance import interface_dimensions
+    for fp, expected_w in ((CAR.LINCOLN_AVIATOR_MK2, 2.022), (CAR.FORD_EXPLORER_MK6, 2.004)):
+      cp = SimpleNamespace(carFingerprint=fp)
+      body = interface_dimensions(CarInterface, cp)
+      self.assertIsNotNone(body)
+      assert body is not None
+      self.assertAlmostEqual(body.width, expected_w)
+    self.assertIsNone(interface_dimensions(CarInterface, SimpleNamespace(carFingerprint=CAR.FORD_ESCAPE_MK4)))

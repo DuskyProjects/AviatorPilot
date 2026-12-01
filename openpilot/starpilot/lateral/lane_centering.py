@@ -45,6 +45,16 @@ POSITION_MAX_JERK = 0.1
 POSITION_TRACKING_ERROR = 0.1
 POSITION_ACQUIRE_ERROR = 0.2
 
+CURB_EDGE_MAX_STD = 1.20
+CURB_SINGLE_LINE_EDGE_M = 2.45
+CURB_SINGLE_LINE_CURVE_EDGE_M = 3.60
+CURB_SINGLE_LINE_CURVE_MIN = 0.00025
+CURB_BOTH_LINE_EDGE_M = 3.40
+CURB_BOTH_LINE_CURVE_START = 0.0007
+CURB_BOTH_LINE_CURVE_FULL = 0.0014
+CURB_VISIBLE_LINE_SAFE_M = 1.15
+CURB_ESCAPE_MAX_CURV = 0.0010
+
 
 class ControlMode(StrEnum):
   OFF = "off"
@@ -260,6 +270,75 @@ def raw_correction(model: Any, speed_mps: float, offset_m: float, e2e_authority:
     return None
 
 
+def _limit_curb_push(model: Any, base: float, correction: float, speed: float, single_side: int | None) -> float:
+  """Prevent Lane Centering from pushing toward an observed curb or outside a curbed curve.
+
+  Applies universally to all vehicles (with or without explicit BodyDimensions).
+  Never interferes with straightaways on open roads, never blocks inward curve assistance,
+  and never traps the vehicle over an encroached opposite visible lane line.
+  """
+  if correction == 0.0 or not all(math.isfinite(v) for v in (base, correction, speed)) or speed < MIN_SPEED:
+    return correction
+  push_right = correction > 0.0
+  edge_index = 1 if push_right else 0
+  sign = 1.0 if push_right else -1.0
+  try:
+    if len(model.roadEdges) <= edge_index or len(model.roadEdgeStds) <= edge_index:
+      return correction
+    edge_std = _finite_number(model.roadEdgeStds[edge_index])
+    if edge_std is None or not 0.0 <= edge_std <= CURB_EDGE_MAX_STD:
+      return correction
+    edge_path = _path(model.roadEdges[edge_index])
+    if edge_path is None:
+      return correction
+    model_path = _path(model.position)
+    lookahead = clip_scalar(speed, 8.0, 35.0)
+    gaps = []
+    for dist in (0.0, lookahead * 0.25, lookahead * 0.5):
+      ey = _at(edge_path, dist)
+      if ey is None:
+        continue
+      py = _at(model_path, dist) if model_path is not None else 0.0
+      if py is None:
+        py = 0.0
+      gaps.append(sign * (ey - py))
+    if not gaps:
+      return correction
+    min_edge_gap = min(gaps)
+    if min_edge_gap >= CURB_SINGLE_LINE_CURVE_EDGE_M:
+      return correction
+
+    # Safety escape: on straights / gentle curves (< 1.0/km), if the car is actually encroaching
+    # on the opposite visible painted line, keep the line-avoidance correction active.
+    # Never bypass curb protection during a sharp curve where outward push drives toward the curb.
+    opp_idx = 1 if push_right else 2
+    if abs(base) < CURB_ESCAPE_MAX_CURV and len(model.laneLines) > opp_idx and len(model.laneLineProbs) > opp_idx:
+      opp_prob = _finite_number(model.laneLineProbs[opp_idx])
+      if opp_prob is not None and opp_prob >= MIN_LANE_PROB:
+        opp_path = _path(model.laneLines[opp_idx])
+        if opp_path is not None:
+          opp_near = _at(opp_path, max(0.0, float(opp_path[0][0])))
+          if opp_near is not None and (-sign) * opp_near < CURB_VISIBLE_LINE_SAFE_M:
+            return correction
+
+    # Case A: single-line mode pushing toward the unlined/curbed side.
+    if single_side is not None and edge_index != single_side:
+      if min_edge_gap < CURB_SINGLE_LINE_EDGE_M:
+        return 0.0
+      if correction * base < 0.0 and abs(base) >= CURB_SINGLE_LINE_CURVE_MIN:
+        return 0.0
+
+    # Case B: both-lines mode pushing outside a curve toward a nearby road edge.
+    if single_side is None and correction * base < 0.0 and min_edge_gap < CURB_BOTH_LINE_EDGE_M:
+      if abs(base) >= CURB_BOTH_LINE_CURVE_START:
+        fade = clip_scalar((abs(base) - CURB_BOTH_LINE_CURVE_START) /
+                           (CURB_BOTH_LINE_CURVE_FULL - CURB_BOTH_LINE_CURVE_START), 0.0, 1.0)
+        return correction * (1.0 - fade)
+  except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+    return correction
+  return correction
+
+
 def _reader_geometry_key(model):
   if not isinstance(model, capnp.lib.capnp._DynamicStructReader):
     return None
@@ -306,16 +385,23 @@ class LaneCenteringController:
       self._command_history.append(sample)
 
   def _result(self, base: float, reason: str) -> LaneCenteringResult:
-    if self._body is not None and self._correction != 0.:
+    if self._correction != 0.:
       source = self._clearance_observation
-      measured = _finite_number(source.measured_curvature) if source is not None else None
-      delay = _finite_number(source.lateral_delay_s) if source is not None else None
-      guarded = (0. if source is None or measured is None or delay is None else
-                 limit_correction(source.model, base, self._correction, measured, source.speed_mps, delay, self._body))
-      if guarded != self._correction:
-        self._position_trim *= abs(guarded / self._correction)
-        self._correction = guarded
-        reason = 'clearance_limited'
+      if source is not None:
+        curb_guarded = _limit_curb_push(source.model, base, self._correction, source.speed_mps, self._tracker.side)
+        if curb_guarded != self._correction:
+          self._position_trim *= abs(curb_guarded / self._correction)
+          self._correction = curb_guarded
+          reason = 'clearance_limited'
+      if self._body is not None and self._correction != 0.:
+        measured = _finite_number(source.measured_curvature) if source is not None else None
+        delay = _finite_number(source.lateral_delay_s) if source is not None else None
+        guarded = (0. if source is None or measured is None or delay is None else
+                   limit_correction(source.model, base, self._correction, measured, source.speed_mps, delay, self._body))
+        if guarded != self._correction:
+          self._position_trim *= abs(guarded / self._correction)
+          self._correction = guarded
+          reason = 'clearance_limited'
     correction = self._correction
     self._remember_command(base + correction)
     return LaneCenteringResult(base + correction, correction, (correction > 0) - (correction < 0), reason)
@@ -478,6 +564,10 @@ class LaneCenteringController:
     else:
       self._position_trim = 0.
       self._position_age = 0.
+    curb_allowed = _limit_curb_push(observation.model, base, target, speed, self._tracker.side)
+    if curb_allowed != target and target != 0.:
+      self._position_trim *= abs(curb_allowed / target)
+      target = curb_allowed
     step = (target - self._correction) * (1.0 - math.exp(-dt / ACQUIRE_TAU))
     max_step = MAX_CORRECTION_JERK * dt / speed / speed
     self._correction += clip_scalar(step, -max_step, max_step)

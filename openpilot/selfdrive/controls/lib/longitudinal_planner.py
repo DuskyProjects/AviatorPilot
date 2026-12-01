@@ -649,6 +649,11 @@ class LongitudinalPlanner:
     self.last_curve_ceiling_applied = (curve.effective_mps is not None and self.a_cruise < output_a_target_mpc and
                                       (not sm['selfdriveState'].experimentalMode or self.a_cruise < output_a_target_e2e))
     self.output_should_stop = self.force_stop_plan.should_stop or any(should_stop for _, _, should_stop in candidates)
+    # Finish committed stop-line stops cleanly instead of creeping for 4-5 s below 2.5 mph.
+    if (self.force_stop_plan.forcing and self.output_should_stop and not reset_state and not self.fcw and
+        0.15 < v_ego < 1.2 and self.force_stop_plan.tracked_distance_m <= 4.0 and
+        not any(lead.present for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo))):
+      output_a_target = min(output_a_target, -0.55)
     if conditional_handoff is None:
       self.experimental_release.reset()
     else:
