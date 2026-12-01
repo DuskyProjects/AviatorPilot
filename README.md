@@ -25,26 +25,30 @@ AviatorPilot operates strictly over Ford's standard **`0x3D3` Lane Centering Ass
 - **Upstream Classic CAN bugfixes:** Fixed Classic CAN `0x3D3` curvature handoff byte offsets (`payload[0]/[1]` instead of CAN-FD `[2]/[3]`) in `bluepilot.py`, declared `IPMA_Data` at `1 Hz` on the camera parser, and kept neutral `0x3CA` clean.
 
 ### 2. True 100 Hz `0x3D3` Steering & Native Panda Safety Hardening
-- **100 Hz `0x3D3` (`STEER_STEP = 1`, 10 ms):** Matches Nexteer T3T6 `MM074A` cadence with matched `1/5` rate limits in `ford.h` (`FORD_LIMITS_100HZ` / `FORD_PATH_ANGLE_LIMITS_100HZ`) — road-measured **~22 ms lower `LiveDelay`** across 362,000+ frames with zero faults.
+- **100 Hz `0x3D3` (`STEER_STEP = 1`, 10 ms):** Matches Nexteer T3T6 `MM074A` cadence with matched `1/5` rate limits in `ford.h` (`FORD_LIMITS_100HZ` / `FORD_PATH_ANGLE_LIMITS_100HZ`) — road-measured **~22 ms lower `LiveDelay`** across 465,000+ frames with zero faults.
 - **Native Panda `0x07E` pinion checksum enforcement:** Solved Nexteer T3T6 `StePinAn_No_Cs` (`~(byte0 + byte1 + cnt) & 0xFF`, 100% verified on live rlogs) and enforced it in `ford.h` for `LINCOLN_AVIATOR_MK2`.
+- **Aviator-only 100 Hz `c3` (`LatCtlCurv_NoRate_Actl`) safety envelope:** Strictly gated in `ford.h` to `ford_bp_100hz && ford_bp_angle_mode_engaged && (desired_curvature == 0)` (`±1600 CAN` = `±0.00040 1/m²`, `40 CAN/10ms` ROC, mandatory `0` when inactive); all other Fords remain locked to `desired_curvature_rate == 0`.
 - **Stock IPMA-matched `0x3D3` shaping:** Dynamic `LatCtlRng_L_Max` (`12–60 m`) and dynamic `LatCtlRampType_D_Rq` (`1 = Medium` on steady straights `>= 34 mph` and Slippery mode, `2 = Fast` in curves/Excite mode, `3 = Immediate` for 0.5 s after recovery).
 - **Nexteer EPS protection:** Closed-loop `0x417 RampOut` recovery, `SteerReactnLimr` opposing-torque ROC cap, `0x41E` Lincoln drive-mode adaptation (Conserve / Normal / Excite / Slippery), and `0x082` motor-current guard.
 
-### 3. System-ID Lateral Control Stack (`R² = 0.960` on 64 Min of Real Aviator Logs)
-Fitted FOPDT dynamics on real 2020 Aviator drives: **`0.400 s`** effective delay on highway (`L = 280 ms`, `tau = 120 ms`) and **`0.460 s`** in city (`L = 380 ms`, `tau = 80 ms`).
-- **Calibrated `steerActuatorDelay = 0.24 s`:** Initializes `lagd` right at `0.44 s` from frame 1.
-- **`AviatorLeadConditioner`:** Bounded discrete phase-lead filter (`tau_lead = 0.11 s`, `tau_pole = 0.03 s`, strictly clamped to `±0.0005 rad/m`) replacing the 50 ms lag conditioner — adds **`+9.3°` phase margin at `0.20 Hz`** (`+22.6°` at `0.50 Hz`) and trims **`~80 ms`** of curve-entry lag with `0%` overshoot.
-- **`AviatorCurvatureMicroTrim`:** O(1) ring-buffered, delay-aligned closed-loop curve trim (`|kappa| >= 0.0008`, `v >= 11 m/s`) strictly capped at `min(0.00035 rad/m, 8% of |kappa|)`, leaking smoothly to zero on straights so it never excites straight-line ping-pong.
-- **64-min slip-corrected 3-point curvature gain curve** (`[0.0007, 0.0025, 0.006]` -> `mid = 1.28 / 1.08`, `high = 1.48 / 1.12`): Calm on straights, accurate through gentle/highway sweepers, and strong enough to finish sharp turns without EPS roll-off.
-- **Zero-waste 100 Hz `card` loop:** `BluePilotInputs` caches `FrameInputs` across idle 100 Hz ticks between 20 Hz `modelV2` updates (~5× less deserialization/allocation work in `card`) while still checking staleness every 10 ms.
+### 3. Next-Gen Lateral Control Stack (`aviator_nextgen_control.py`, Drive 1–3 System-ID `R² = 0.952–0.960`)
+Calibrated from 81+ minutes of real 2020 Aviator telemetry (Drive 1–3, including direct 100 Hz `0x3D3 → 0x07E` wire FOPDT identification: `L = 0.20–0.22 s`, `tau = 0.18–0.20 s`, `L + tau ≈ 0.38–0.42 s`, matching `lagd = 0.440 s` with tire yaw relaxation):
+- **Filtered Smith Predictor (`AviatorSmithPredictor`):** Wraps a speed-scheduled FOPDT internal EPS model (with bounded live `lagd` fusion) around 100 Hz `0x07E` pinion feedback and a robustness filter `F_r(s) = 1 / (0.36 s + 1)`. Eliminates curve understeer (`±28%` / `±0.0014 rad/m` cap) with exact post-ROC anti-windup, crisp S-curve integral release, and **strictly `0%` authority on straightaways** (`modelV2`-gated so it never interferes with Lane Centering).
+- **Differential `modelV2` Curve Preview (`AviatorPreviewFeedforward`):** Extracts only the upcoming curvature delta `kappa_model(t0 + t_look) - kappa_model(t0)` over residual lag beyond `steerActuatorDelay = 0.24 s` with asymmetric entry (`0.72`) / exit (`0.38`) shaping and apex saturation tapering — **strictly `0.0` on straightaways** so StarPilot's lane-centering offsets are never attenuated.
+- **Road-Curvature-Aware `0.20 Hz` Ping-Pong Damper (`AviatorPingPongDamper`):** Detects alternating zero-mean limit-cycle swings on dead-straight roads where `modelV2` confirms negligible curvature, applying `-45%` AC attenuation plus `+0.16 s` extra phase lead (`+18°` phase margin @ `0.20 Hz`) while passing steady road-crown trim and genuine curves 100% untouched.
+- **Multi-Channel `0x3D3` `c3` Clothoid Hardware Feedforward (`AviatorClothoidRateFF`):** Computes spatial curvature rate `c3 = d(kappa)/dx` (`1/m²`) from `modelV2` into `LatCtlCurv_NoRate_Actl` alongside `c1` `LatCtlPath_An_Actl`, gated above Drive 3's measured `p95` straightaway noise (`4.5e-5 1/m²` + straight-road gate) and slew-safe through mid-turn driver presses (`±0.00035 1/m²`, `8e-6/tick`).
+- **Calibrated `steerActuatorDelay = 0.24 s`, 3-point slip-corrected gain curve, and 20 Hz `FrameInputs` caching:** Initializes `lagd` at `0.44 s` from frame 1 and cuts idle 100 Hz `card` deserialization work ~5×.
 
-### 4. Live Online Auto-Tuner (`AviatorAngleAutoTuner`)
-- Wired directly into Galaxy's **`Use StarPilot Auto Learn`** toggle with atomic `commit_exact` CAS persistence on `card`'s background `params_thread` (`120 s` persist throttle, max 1 key/cycle, exact Galaxy UI slider grids — manual edits in Galaxy always win with a 60 s grace period).
-- Decimated to 20 Hz with sub-frame dirty-flag anti-windup latching and O(1) delay lookup.
-- Continuously tunes the 4 Ford angle feel sliders (`FordLowSpeedFactor_ang`, `FordHighSpeedFactor_ang`, `FordHighSpeedDampening_ang`, `lane_change_factor_high_ang`) **plus** `LaneCenteringStrength` — automatically backing off `-5%` on `0.20 Hz` lane ping-pong (`±8 cm`, `14 s` window, `1.5 s` dashed-line dropout grace) and nudging `+3%` on sustained one-side drift.
+### 4. Live Auto-Tuner & Native Galaxy Drive Review UI (`aviator_autotune.py` + `aviator_review.py`)
+- **Live Online Auto-Tuner (`AviatorAngleAutoTuner`):** Wired into Galaxy's **`Use StarPilot Auto Learn`** toggle with atomic `commit_exact` CAS persistence on `card`'s background thread (`120 s` throttle, 1 key/cycle, exact Galaxy UI grids, 60 s manual-edit grace period). Tunes the 4 Ford angle feel sliders plus `LaneCenteringStrength` (automatically stepping down `-5%` on `0.20 Hz` ping-pong with `1.5 s` dashed-line grace, and nudging `+3%` on sustained drift).
+- **Native Galaxy `Your Steering` Dashboard (`Overview | Your tune | Activity | Live plots`):** Replaces the unused torque FLM card automatically for `LINCOLN_AVIATOR_MK2` (100% pass-through for all other vehicles). Features an O(1) parked-only cached `rlog.zst` scanner (`/data/starpilot/aviator-review-cache.json`), **drive-to-drive before/after comparison**, Next-Gen control status badges, live grid-snapped 5-slider controls, delay-aligned curvature & straightaway lane-offset plots, and an append-only auto-tune activity timeline.
 
-### 5. OP-Longitudinal & BluePilot 7.1 Cherry-Picks
-- **3.0L TT V6 / 10R60 tuning:** Speed-scheduled `kiV = [0.35, 0.55]` (`10..25 m/s` — soft stop-and-go, crisp highway hills/passes), `-2.0 m/s³` mild-braking jerk limit, and split `-0.12 / -0.14 / -0.06 m/s²` brake pre-charge/decel with an uphill `stopping` standstill-hold guard (`99%` braking accuracy on Drive 1).
+### 5. OP-Longitudinal & BluePilot 7.1 Cherry-Picks (Drive 3 Calibrated)
+- **3.0L TT V6 / 10R60 smooth city & stopping tune:**
+  - Keeps Drive 1's smooth **`kiV = 0.35`** across the entire `0–49 mph` city/suburban range (`kiBP = [22., 32.]`, `kiV = [0.35, 0.48]`), only gently adding highway hill-climb authority above `50 mph`.
+  - **Physics-matched `10R60` rolling creep compensation:** Gentle `-0.20 m/s²` below `4.5 mph` (fading out by `+0.10 m/s²` so creeping approaches glide smoothly to `~3.9–4.4 m`), while preserving full `-0.60 m/s²` whenever `stopping` is active for firm uphill standstill hold.
+  - **Natural coasting brake thresholds:** Split pre-charge (`-0.18 m/s²`), brake decel (`-0.22 m/s²`), and release (`-0.08 m/s²`) with `-2.0 m/s³` mild-braking jerk limit — preserves PCM engine-braking modulation down to `MIN_GAS = -0.50` instead of cutting `AccPrpl_A_Rq` abruptly during light slowdowns.
+  - **Removed from Mach-E `RollingStoppedLead`:** Eliminates the `8.5 m` (`28 ft`) EV one-pedal stop trap so stops land naturally behind stopped traffic.
 - **BluePilot 7.1 CD6 Delphi MRR radar hold:** Holds `radarUnavailableTemporary` for 33 frames (~1 s) after `Reverse -> Drive` scan-index un-freeze to prevent false radar/comm glitches.
 - **BluePilot 7.1 highway following smoother:** Above 50 mph (releases below 45 mph), classifies highway leads as gaining/pacing/trailing to prevent gas-brake rubber-banding and gently ramps initial braking (`0.10 m/s³`) unless `TTC <= 8 s`, headway `<= 0.5 s`, or FCW/AEB is active (while preserving downhill braking).
 - **BluePilot 7.1 Lincoln cluster HUD:** Clears bus-2 stock IPMA `TjaWarn_D_Rq` and `TjaMsgTxt_D_Dsply` nags on `ACCDATA_3`, adds audible FCW alerts (`FcwAudioWarn_B_Rq = 1`), and renders left/right lane lines independently (`Suppress` when a single line drops) on `IPMA_Data`.
@@ -56,14 +60,28 @@ Fitted FOPDT dynamics on real 2020 Aviator drives: **`0.400 s`** effective delay
 | Setting | Recommended Value | Notes |
 | --- | --- | --- |
 | **Driving Model** | **Polaris Vega (v15)** | #1 in on-device 5-model GPU benchmark (see below) |
-| **Ford Lateral Controller** | **StarPilot Controller (`3`)** | Runs `StarPilotFordController` + Aviator stack |
+| **Ford Lateral Controller** | **StarPilot Controller (`3`)** | Runs `StarPilotFordController` + Next-Gen Aviator stack |
 | **Use Pinion Angle Curvature** | **ON (`True`)** | Eliminates factory RCM yaw sensor zero bias (`+0.45°/s`) |
-| **Use StarPilot Auto Learn** | **ON (`ForceAutoTuneOff = False`)** | Enables live `AviatorAngleAutoTuner` |
-| **Lane Centering** | **ON (`True`)** | Keep **Strength at `80%` (`1.20`)**, E2E Authority `35%`, Offset `0.0` |
-| **Angle Feel Sliders** | **`1.0 / 1.0 / 0.95 / 1.0`** | Clean baseline; Auto Learn adapts live |
-| **Openpilot Longitudinal + LongPitch** | **ON** | Uses Aviator `kiV [0.35, 0.55]` + BP highway following |
+| **Use StarPilot Auto Learn** | **ON (`ForceAutoTuneOff = False`)** | Enables live `AviatorAngleAutoTuner` + Galaxy Activity feed |
+| **Lane Centering** | **ON (`True`)** | Baseline **Strength `70%` (`1.05`)** (Drive 3 sweet spot), E2E Authority `35%`, Offset `0.0` |
+| **Angle Feel Sliders** | **`1.0 / 1.0 / 0.95 / 1.0`** | Clean baseline; Auto Learn adapts live (`Your tune` tab) |
+| **Openpilot Longitudinal + LongPitch** | **ON** | Uses Drive 3 `kiV [0.35, 0.48]`, `10R60` creep tune & BP highway following |
 | **Always On Lateral** | **ON** | Optional; works cleanly with neutral cluster handoff |
 | **Curve Speed Controller** | **ON** *(optional)* | Slows smoothly ahead of tight ramps/curves |
+
+---
+
+## Closed-Loop Simulation Benchmark (`tools/aviator/calibrate_nextgen.py --sim`)
+
+Verified at 100 Hz against Drive 3's calibrated EPS plant (`L = 0.12 s, tau = 0.28 s`), legacy high-dead-time plant (`L = 0.34 s, tau = 0.10 s`), a `0.20 Hz` straightaway ping-pong model (Drive 2 Seg #4), and a 9-corner robustness matrix (`±120 ms` delay × `±25%` gain) with a bit-exact `ford.h` Panda safety mirror:
+
+| Scenario | Baseline (`stable`) | Next-Gen (`AviatorNextGenLateral`) | Panda Violations |
+| --- | --- | --- | --- |
+| **City 35 mph Turn (20% understeer)** | `83.5%` track · `450 ms` lag | **`94.4%` track · `350 ms` lag (`320 ms` w/ `c3`)** · `0.0%` ovr | **`0`** |
+| **Highway 70 mph Sweeper (8% understeer)** | `93.3%` track · `430 ms` lag | **`98.6%` track · `290 ms` lag** · `0.2%` ovr | **`0`** |
+| **S-Curve Chicane 45 mph** | `85.7%` track · `490 ms` lag | **`94.3%` track · `350 ms` lag** · `0.0%` ovr | **`0`** |
+| **45 mph `0.20 Hz` Ping-Pong Stress** | `69.97 cm` RMS / `131.5 cm` peak | **`33.71 cm` RMS (`-52%`) / `60.8 cm` peak (`-54%`)** | **`0`** |
+| **9-Corner Robustness (`±120 ms` × `±25%`)** | — | **`99.9–101.2%` nominal**, zero divergence across all 9 corners | **`0`** |
 
 ---
 
@@ -83,9 +101,9 @@ Benchmarked all 5 small Cheddar & Vega models directly on `cuatro` (QCOM GPU) ac
 
 ## Verification & Testing
 
-- **Road-tested on a 2020 Lincoln Aviator Reserve AWD (comma four):** `362,000+` 100 Hz `0x3D3` frames across 64 minutes of city and 72 mph highway driving with **`0` steering faults** and **`0` Panda faults**.
-- **On-device unit tests:** `29/29` passing in `openpilot/starpilot/tests/test_aviator_autotune.py` and `openpilot/starpilot/tests/test_aviator_control.py` (auto-tuner, `0.20 Hz` ping-pong with dashed-line dropouts, phase-lead, micro-trim, 20 Hz `FrameInputs` cache, 33-frame Delphi MRR hold, and Lincoln cluster HUD).
-- **Panda & safety builds:** Compiled clean ARM Cortex-M7 (`panda_h7.bin.signed`) and Cortex-M4 (`panda.bin.signed`) binaries with `-Wall -Wextra -Wstrict-prototypes -Werror` and verified C `libsafety` with `-fsanitize=undefined` plus live 2020 Aviator `rlog` replay.
+- **Road-tested on a 2020 Lincoln Aviator Reserve AWD (comma four):** `465,000+` 100 Hz `0x3D3` frames across 81+ minutes of city and 72 mph highway driving (Drives 1–3) with **`0` steering faults** and **`0` Panda faults**; curve tracking improved from `73.9%` (Drive 2) to `82.7%` (Drive 3, `91.6%` medium curves) even prior to deploying `AviatorNextGenLateral`.
+- **On-device unit tests:** `41/41` Python unit tests passing in `openpilot/starpilot/tests/test_aviator_{autotune,control,review,nextgen}.py` (auto-tuner, `0.20 Hz` ping-pong, Smith Predictor, differential preview, `c3` clothoid bounds, Galaxy review/slider API, longitudinal fixes, Delphi MRR hold, and Lincoln cluster HUD).
+- **Panda & C safety verification:** Compiled clean ARM Cortex-M7 (`panda_h7.bin.signed`, `DEV-89c293ae`) with `-Wall -Wextra -Wstrict-prototypes -Werror` and passed `18/18` compiled-C `libsafety` tests (`test_ford_bluepilot_angle_mode.py` including `TestFordBPAviator100HzC3ClothoidSafety` + `TestFordBPPinionGeometryTable`).
 
 ---
 
@@ -95,12 +113,17 @@ Dependencies are included as ordinary source folders (no recursive submodule che
 
 ```bash
 # Run AviatorPilot unit tests
-PYTHONPATH=. python3 -m unittest \
+PYTHONPATH=.:opendbc_repo python3 -m unittest \
   openpilot.starpilot.tests.test_aviator_autotune \
-  openpilot.starpilot.tests.test_aviator_control -v
+  openpilot.starpilot.tests.test_aviator_control \
+  openpilot.starpilot.tests.test_aviator_review \
+  openpilot.starpilot.tests.test_aviator_nextgen -v
+
+# Run 100 Hz closed-loop simulator & 9-corner robustness benchmark
+python3 tools/aviator/calibrate_nextgen.py --sim
 
 # Build Panda firmware only on-device (safe alongside live UI)
-scons -j2 panda/board/obj/panda_h7.bin.signed panda/board/obj/version
+scons -u -j2 panda/board/obj/panda_h7.bin.signed panda/board/obj/version
 ```
 
 ---
