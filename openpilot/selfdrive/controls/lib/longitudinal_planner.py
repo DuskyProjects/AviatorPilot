@@ -632,7 +632,7 @@ class LongitudinalPlanner:
         self.mpc.solution_status == 0 and
         self.mpc.source == LongitudinalPlanSource.lead0 and
         not self.fcw and
-        not self.force_stop_plan.forcing and
+        not self.force_stop_plan.manual_hold and
         0.0 <= v_ego < 5.0 and
         lead_one.present and lead_one.radar and
         math.isfinite(float(lead_one.dRel)) and math.isfinite(float(lead_one.vLead)) and math.isfinite(float(lead_one.yRel)) and

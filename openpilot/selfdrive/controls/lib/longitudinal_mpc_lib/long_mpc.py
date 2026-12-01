@@ -61,7 +61,7 @@ FCW_IDXS = T_IDXS < 5.0
 T_DIFFS = np.diff(T_IDXS, prepend=[0.])
 COMFORT_BRAKE = 2.5
 STOP_DISTANCE = 6.0
-STOP_LINE_T_FOLLOW = 0.55
+STOP_LINE_T_FOLLOW = 0.30
 MIN_X_LEAD_FACTOR = 0.5
 LEAD_T_IDXS_MODEL = np.asarray(ModelConstants.LEAD_T_IDXS, dtype=np.float64)
 RADAR_RESIDUAL_W = np.exp(-T_IDXS / 2.0)
