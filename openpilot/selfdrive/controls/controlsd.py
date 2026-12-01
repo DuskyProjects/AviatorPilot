@@ -184,6 +184,7 @@ class Controls:
       body=interface_dimensions(self.CI, self.CP) if predict_lane_clearance else None,
       body_required=predict_lane_clearance,
       damp_centered_highway=camry_highway_damping,
+      highway_center_damping=0.75 if camry_highway_damping else 0.45,
     )
     self.highway_correction_gain = HighwayCorrectionGain()
     self.highway_smoothing_supported = lateral_supported(self.CP)

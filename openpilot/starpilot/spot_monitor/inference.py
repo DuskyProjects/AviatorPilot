@@ -62,7 +62,7 @@ class VASMInference:
     self.loaded_sha256: str | None = None
     self.last_error = ""
 
-  def load(self) -> bool:
+  def load(self, *, num_threads: int = 1) -> bool:
     self.net = None
     self.loaded_sha256 = None
     try:
@@ -70,7 +70,7 @@ class VASMInference:
       if self.cv2 is None:
         import cv2  # optional runtime dependency; no model load on import
         self.cv2 = cv2
-      self.cv2.setNumThreads(1)
+      self.cv2.setNumThreads(max(1, min(2, int(num_threads))))
       # Select OpenCV's in-memory buffer overload explicitly; passing Python
       # bytes directly can crash in the native binding.
       net = self.cv2.dnn.readNetFromONNX(np.frombuffer(raw, dtype=np.uint8))

@@ -49,7 +49,6 @@ def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *
 def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: float, car_fingerprint: str,
                           *, stopping: bool, standstill: bool, fcw: bool) -> tuple[float, float]:
   mild_braking = (
-    (car_fingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 or car_fingerprint in FORD_CD6_CARS) and
     -1.0 < gas < 0.0 and v_ego >= 5.0 and not (stopping or standstill or fcw)
   )
   if mild_braking:

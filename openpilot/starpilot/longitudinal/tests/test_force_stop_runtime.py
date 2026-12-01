@@ -240,8 +240,9 @@ class ForceStopRuntimeTests(ForceStopRuntimeFixture):
     pe_stock = pe_params()
     pe_admitted = pe_candidate(pe_stock, enabled=True, is_release=False)
     pe_stock.openpilotLongitudinalControl = True
-    stock.openpilotLongitudinalControl = True  # An incomplete profile must still refuse the new tune.
-    for cp, expected in [(self.cp, False), (stock, False), (admitted, True), (pe_stock, False), (pe_admitted, True)]:
+    stock.openpilotLongitudinalControl = True  # Sealed Hyundai profiles must still refuse incomplete configs.
+    # Standard openpilot-longitudinal vehicles (like Civic) use smooth universal distance braking.
+    for cp, expected in [(self.cp, True), (stock, False), (admitted, True), (pe_stock, False), (pe_admitted, True)]:
       self.cp = cp
       self.owner = ForceStopRuntime(self.params)
       with patch.object(self.owner.policy, 'step', wraps=self.owner.policy.step) as step:

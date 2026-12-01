@@ -353,7 +353,7 @@ def _reader_geometry_key(model):
 
 class LaneCenteringController:
   def __init__(self, *, body: BodyDimensions | None = None, body_required: bool = False,
-               damp_centered_highway: bool = False) -> None:
+               damp_centered_highway: bool = False, highway_center_damping: float | None = None) -> None:
     self._correction = 0.0
     self._position_trim = 0.0
     self._position_age = 0.0
@@ -364,6 +364,10 @@ class LaneCenteringController:
     self._body = body
     self._body_required = body_required
     self._damp_centered_highway = damp_centered_highway
+    if highway_center_damping is None:
+      self._highway_center_damping = 0.75 if damp_centered_highway else 0.0
+    else:
+      self._highway_center_damping = clip_scalar(float(highway_center_damping), 0.0, 0.75)
     self._clearance_observation = None
 
   def reset(self) -> None:
@@ -546,10 +550,10 @@ class LaneCenteringController:
             limit = MAX_CORRECTION * speed * speed
             rate = clip_scalar(error * POSITION_GAIN * weight * strength / STRENGTH_BASELINE, -POSITION_MAX_JERK, POSITION_MAX_JERK)
             self._position_trim = clip_scalar(self._position_trim + rate * dt, -limit, limit)
-          if self._damp_centered_highway and self._tracker.side is None:
+          if self._highway_center_damping > 0.0 and self._tracker.side is None:
             highway = clip_scalar((speed - 18.0) / 3.0, 0.0, 1.0)
             centered = clip_scalar((0.32 - abs(position_error)) / 0.14, 0.0, 1.0)
-            target *= 1.0 - 0.75 * highway * centered
+            target *= 1.0 - self._highway_center_damping * highway * centered
           target = clip_scalar(target + self._position_trim / speed / speed, -MAX_CORRECTION, MAX_CORRECTION)
         else:
           self._position_trim = 0.

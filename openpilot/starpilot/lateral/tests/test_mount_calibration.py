@@ -208,6 +208,52 @@ class TestMountCalibration(unittest.TestCase):
     self.assertEqual(learner.geometry.radar_to_camera_samples, 0)
     self.assertFalse(learner.maybe_save(force=True))
 
+  def test_warmup_buffers_persist_across_restarts_and_aol_override_learns(self):
+    from openpilot.starpilot.lateral.mount_calibration import (
+      reset_saved_geometry, snapshot_geometry,
+    )
+    learner1 = MountGeometryLearner(fingerprint='HONDA_CIVIC', vin='VIN_CIVIC',
+                                    path=self.path, async_save=False)
+    # Accumulate 20 samples via sustained manual override (AOL active)
+    t = 10.0
+    for _ in range(6):  # 2.5 s warm-up streak so override_min_s (2.0 s) is satisfied
+      t += 0.5
+      learner1.observe_straight_lanes(
+        now_s=t, lat_active=True, steering_pressed=True, v_ego=22.0, steering_angle_deg=0.1, yaw_rate=0.001,
+        left_blinker=False, right_blinker=False, lane_change_active=False,
+        left_y=-1.86, right_y=1.74, left_prob=0.95, right_prob=0.95, left_std=0.08, right_std=0.08,
+      )
+    for _ in range(18):
+      t += 0.6
+      learner1.observe_straight_lanes(
+        now_s=t, lat_active=True, steering_pressed=True, v_ego=22.0, steering_angle_deg=0.1, yaw_rate=0.001,
+        left_blinker=False, right_blinker=False, lane_change_active=False,
+        left_y=-1.86, right_y=1.74, left_prob=0.95, right_prob=0.95, left_std=0.08, right_std=0.08,
+      )
+    self.assertGreaterEqual(learner1.geometry.camera_y_samples, 18)
+    self.assertTrue(learner1.maybe_save(force=True))
+
+    # Restart on next drive: warmup buffer restores cleanly and finishes warmup instead of resetting to 1
+    learner2 = MountGeometryLearner(fingerprint='HONDA_CIVIC', vin='VIN_CIVIC',
+                                    path=self.path, async_save=False)
+    t = 100.0
+    for _ in range(CAMERA_Y_FULL_SAMPLES):
+      t += 0.6
+      learner2.observe_straight_lanes(
+        now_s=t, lat_active=False, v_ego=22.0, steering_angle_deg=0.1, yaw_rate=0.001,
+        left_blinker=False, right_blinker=False, lane_change_active=False,
+        left_y=-1.86, right_y=1.74, left_prob=0.95, right_prob=0.95, left_std=0.08, right_std=0.08,
+      )
+    self.assertAlmostEqual(learner2.geometry.effective_camera_y_offset_m, 0.06, delta=0.01)
+    self.assertTrue(learner2.maybe_save(force=True))
+
+    snap = snapshot_geometry(self.path)
+    self.assertTrue(snap['hasData'])
+    self.assertAlmostEqual(snap['cameraMount']['effectiveYOffsetCm'], 6.0, delta=1.0)
+    cleared = reset_saved_geometry(self.path)
+    self.assertFalse(cleared['hasData'])
+    self.assertEqual(cleared['cameraMount']['samples'], 0)
+
 
 if __name__ == '__main__':
   unittest.main()

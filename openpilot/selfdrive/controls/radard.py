@@ -426,6 +426,7 @@ class RadarD:
           learner.observe_straight_lanes(
             now_s=time.monotonic(),
             lat_active=bool(sm['carControl'].latActive),
+            steering_pressed=bool(cs.steeringPressed),
             v_ego=float(cs.vEgo),
             steering_angle_deg=float(cs.steeringAngleDeg),
             yaw_rate=float(cs.yawRate),

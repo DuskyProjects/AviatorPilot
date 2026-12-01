@@ -205,16 +205,17 @@ class VASMRuntime:
     cloudlog.event("vasm.status", status=status, reason=reason,
                    settings_fingerprint=self.saved.fingerprint, cores=list(self.inference_cores), **details)
 
-  def _reset(self, status: str, now_ns: int, *, reason: str = "", **details) -> None:
+  def _reset(self, status: str, now_ns: int, *, reason: str = "", keep_client: bool = False, **details) -> None:
     if reason:
       self._diagnostic(now_ns, status, reason, **details)
     changed = status != self.status or self.last_frame_id >= 0
-    if changed and (self.last_frame_id >= 0 or self.client is not None):
+    if changed and (self.last_frame_id >= 0 or (self.client is not None and not keep_client)):
       pair = self.pair_clock()
       if pair is not None:
         self.camera_after_boot_ns = max(self.camera_after_boot_ns, pair[1])
     self.policy.reset()
-    self.client = None
+    if not keep_client:
+      self.client = None
     self.session = uuid.uuid4().hex if changed else self.session
     if changed:
       self.sequence = 0
@@ -271,6 +272,11 @@ class VASMRuntime:
       set_core_affinity(list(self.inference_cores))
     except OSError:
       pass
+    if self.model is not None and self.model.cv2 is not None:
+      try:
+        self.model.cv2.setNumThreads(min(2, len(self.inference_cores)))
+      except Exception:
+        pass
     saved = read_preferences(self.params)
     if saved != self.saved:
       self.saved = saved
@@ -307,6 +313,11 @@ class VASMRuntime:
           self.model = None
           self._reset("unavailable", now_ns)
           return None
+        if getattr(self.model, "cv2", None) is not None:
+          try:
+            self.model.cv2.setNumThreads(min(2, len(self.inference_cores)))
+          except Exception:
+            pass
         self.messages.update(0)
         if not self._fresh_authority(self.mono_clock()) or not self._settings_current():
           self._reset("unavailable", self.mono_clock(), reason="state_or_settings_after_model_load")
@@ -363,7 +374,9 @@ class VASMRuntime:
       after = self.pair_clock()
       if (after is None or abs((after[1] - after[0]) - offset_ns) > RESUME_SKEW_NS or
           not 0 <= after[1] - eof_boot_ns <= SOURCE_TTL_NS):
+        clock_jumped = after is None or abs((after[1] - after[0]) - offset_ns) > RESUME_SKEW_NS
         self._reset("stale", now_ns, reason="camera_expired_after_inference",
+                    keep_client=not clock_jumped,
                     frame_age_ms=(after[1] - eof_boot_ns) / 1e6 if after is not None else None,
                     inference_ms=(self.mono_clock() - pair[0]) / 1e6)
         return None

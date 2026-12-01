@@ -247,3 +247,18 @@
   .gx-aviator__slider-head { flex-direction: column; }
   .gx-aviator__slider-val { justify-items: start; }
 }
+/* Universal Auto Mount & Radar Calibration card */
+.gx-mount-cal { display: grid;gap: 16px;padding: var(--panel-padding); }
+.gx-mount-cal__grid { display: grid;grid-template-columns: repeat(3, minmax(0, 1fr));gap: 12px; }
+.gx-mount-cal__tile { display: grid;gap: 8px;padding: 16px 18px;border-radius: 14px;background: var(--tuner-raised, var(--surface-container));border: 1px solid var(--tuner-border, var(--glass-border));border-top: 3px solid var(--tuner-border, var(--glass-border)); }
+.gx-mount-cal__tile[data-tone="good"] { border-top-color: var(--tuner-saved, var(--success)); }
+.gx-mount-cal__tile[data-tone="warn"] { border-top-color: var(--tuner-review, var(--warning)); }
+.gx-mount-cal__head { display: flex;flex-wrap: wrap;align-items: center;justify-content: space-between;gap: 8px;font-size: 13px;color: var(--on-surface-variant); }
+.gx-mount-cal__tile strong { font-size: clamp(18px, 2.4vw, 22px);line-height: 1.25;font-variant-numeric: tabular-nums;letter-spacing: -.02em; }
+.gx-mount-cal__tile small { font-size: 12.5px;line-height: 1.45;color: var(--on-surface-variant); }
+.gx-mount-cal__bar { height: 6px;border-radius: 999px;background: rgba(255, 255, 255, 0.08);overflow: hidden; }
+[data-theme="light"] .gx-mount-cal__bar { background: rgba(15, 23, 42, 0.1); }
+.gx-mount-cal__bar span { display: block;height: 100%;border-radius: inherit;background: linear-gradient(90deg, var(--secondary), var(--primary));transition: width 320ms ease; }
+@media (max-width: 900px) {
+  .gx-mount-cal__grid { grid-template-columns: minmax(0, 1fr); }
+}

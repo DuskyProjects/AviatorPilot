@@ -140,11 +140,11 @@ def test_vasm_uses_its_own_core_with_vision_and_restores_solo_cores(tmp_path):
   with patch('openpilot.starpilot.spot_monitor.runtime.feature_requested', side_effect=[True, False, False]), \
        patch('openpilot.starpilot.spot_monitor.runtime.set_core_affinity') as affinity:
     runtime._refresh_settings(clock[0])
-    assert runtime.inference_cores == (2,)
+    assert runtime.inference_cores == (2, 3)
     clock[0] += 2_000_000_000
     runtime._refresh_settings(clock[0])
     assert runtime.inference_cores == (0, 1, 2)
-  assert [call.args[0] for call in affinity.call_args_list] == [[2], [0, 1, 2]]
+  assert [call.args[0] for call in affinity.call_args_list] == [[2, 3], [0, 1, 2]]
 
 
 
@@ -159,7 +159,7 @@ def test_vasm_reserves_own_core_for_speed_or_stop_vision_requests(tmp_path):
                side_effect=lambda _params, feature, requests=requests: requests[feature]), \
          patch('openpilot.starpilot.spot_monitor.runtime.set_core_affinity') as affinity:
       runtime._refresh_settings(clock[0])
-      expected = (2,) if vision or vision_stop else (0, 1, 2)
+      expected = (2, 3) if vision or vision_stop else (0, 1, 2)
       assert runtime.inference_cores == expected
       affinity.assert_called_once_with(list(expected))
 

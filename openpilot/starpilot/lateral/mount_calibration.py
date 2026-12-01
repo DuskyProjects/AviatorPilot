@@ -40,8 +40,8 @@ MAX_RADAR_TO_CAMERA_M = 2.50
 RAW_DX_MIN_M = 0.80
 RAW_DX_MAX_M = 3.20
 RADAR_OBS_MIN_INTERVAL_S = 0.50  # 2 Hz max so warmup spans multiple cars/distances, not one 2 s clip
-DX_WARMUP_SAMPLES = 40
-DX_FULL_SAMPLES = 80
+DX_WARMUP_SAMPLES = 30
+DX_FULL_SAMPLES = 60
 DX_EMA_ALPHA = 0.008
 DX_HUBER_DELTA_M = 0.30
 
@@ -66,6 +66,8 @@ CAMERA_Y_FULL_SAMPLES = 80
 CAMERA_Y_MAX_IQR_M = 0.22
 CAMERA_Y_EMA_ALPHA = 0.008
 CAMERA_Y_HUBER_DELTA_M = 0.10
+CAMERA_Y_OVERRIDE_MIN_S = 2.0
+CAMERA_Y_DISENGAGE_SETTLE_S = 1.5
 
 CALIB_SHIFT_RESET_RAD = 0.020  # ~1.15 deg physical remount detection
 SAVE_MIN_INTERVAL_S = 30.0
@@ -253,6 +255,9 @@ class MountGeometryLearner:
     self._last_save_s = 0.0
     self._last_radar_obs_s = -1e9
     self._last_camera_y_s = -1e9
+    self._last_lat_active_s = -1e9
+    self._override_start_s: float | None = None
+    self._last_override_seen_s = -1e9
 
     self._dx_buf: deque[float] = deque(maxlen=DX_WARMUP_SAMPLES)
     self._cam_y_buf: deque[float] = deque(maxlen=CAMERA_Y_WARMUP_SAMPLES)
@@ -286,6 +291,17 @@ class MountGeometryLearner:
         self._rls_dd = float(rls['dd'])
         self._rls_y = float(rls['y'])
         self._rls_dy = float(rls['dy'])
+    # Restore partial warmup buffers across drives so short commutes never lose progress.
+    dx_buf = raw.get('dx_buf')
+    if isinstance(dx_buf, list):
+      for v in dx_buf[-DX_WARMUP_SAMPLES:]:
+        if _finite(v) and RAW_DX_MIN_M <= float(v) <= RAW_DX_MAX_M:
+          self._dx_buf.append(float(v))
+    cam_y_buf = raw.get('cam_y_buf')
+    if isinstance(cam_y_buf, list):
+      for v in cam_y_buf[-CAMERA_Y_WARMUP_SAMPLES:]:
+        if _finite(v) and abs(float(v)) <= RAW_LANE_MID_MAX_M:
+          self._cam_y_buf.append(float(v))
 
   @property
   def geometry(self) -> MountGeometry:
@@ -424,15 +440,38 @@ class MountGeometryLearner:
     self, *, now_s: float, lat_active: bool, v_ego: float, steering_angle_deg: float, yaw_rate: float,
     left_blinker: bool, right_blinker: bool, lane_change_active: bool,
     left_y: float, right_y: float, left_prob: float, right_prob: float,
-    left_std: float, right_std: float,
+    left_std: float, right_std: float, steering_pressed: bool = False,
   ) -> None:
-    """Learn lateral camera mount offset strictly during disengaged straight human driving."""
-    if not self.enabled or lat_active or left_blinker or right_blinker or lane_change_active:
+    """Learn lateral camera mount offset during open-loop straight human driving.
+
+    Accepts disengaged straight driving (after a short settle window following any
+    disengagement so sudden takeover maneuvers do not bias the estimate) as well as
+    sustained manual steering override while AOL is enabled (LaneCentering is reset
+    during driver_override, preserving zero closed-loop feedback).
+    """
+    if not self.enabled or not _finite(now_s):
+      return
+    now_f = float(now_s)
+    if lat_active:
+      self._last_lat_active_s = now_f
+      if not steering_pressed:
+        self._override_start_s = None
+        return
+      if self._override_start_s is None or (now_f - self._last_override_seen_s) > 0.75:
+        self._override_start_s = now_f
+      self._last_override_seen_s = now_f
+      if (now_f - self._override_start_s) < CAMERA_Y_OVERRIDE_MIN_S:
+        return
+    else:
+      self._override_start_s = None
+      if (now_f - self._last_lat_active_s) < CAMERA_Y_DISENGAGE_SETTLE_S:
+        return
+    if left_blinker or right_blinker or lane_change_active:
       return
     vals = (now_s, v_ego, steering_angle_deg, yaw_rate, left_y, right_y, left_prob, right_prob, left_std, right_std)
     if not all(_finite(v) for v in vals):
       return
-    if now_s - self._last_camera_y_s < CAMERA_Y_MIN_INTERVAL_S:
+    if now_f - self._last_camera_y_s < CAMERA_Y_MIN_INTERVAL_S:
       return
     if v_ego < 12.0 or abs(steering_angle_deg) > 3.0 or abs(yaw_rate) > 0.005:
       return
@@ -447,7 +486,7 @@ class MountGeometryLearner:
 
     # Camera mounted +c right of car center sees centered lane midpoint at -c in modelV2 (+right) frame.
     sample = -lane_mid
-    self._last_camera_y_s = now_s
+    self._last_camera_y_s = now_f
 
     g = self._geometry
     cam_y = g.camera_y_offset_m
@@ -497,6 +536,8 @@ class MountGeometryLearner:
       'radar_align_samples': g.radar_align_samples,
       'camera_y_offset_m': round(g.camera_y_offset_m, 4),
       'camera_y_samples': g.camera_y_samples,
+      'dx_buf': [round(v, 4) for v in self._dx_buf] if g.radar_to_camera_samples < DX_WARMUP_SAMPLES else [],
+      'cam_y_buf': [round(v, 4) for v in self._cam_y_buf] if g.camera_y_samples < CAMERA_Y_WARMUP_SAMPLES else [],
       'rls': {
         'w': round(self._rls_w, 4),
         'd': round(self._rls_d, 4),
@@ -532,3 +573,51 @@ class MountGeometryLearner:
 
     threading.Thread(target=_worker, name='mount-geometry-save', daemon=True).start()
     return True
+
+
+def snapshot_geometry(path: Path | str | None = None, *, fingerprint: str | None = None,
+                      vin: str | None = None) -> dict[str, Any]:
+  """Return a plain-English JSON snapshot of learned mount & radar geometry for Stratosphere UI."""
+  target = geometry_path(path)
+  exists = target.is_file()
+  g = load_geometry(target, fingerprint=fingerprint, vin=vin)
+  return {
+    'version': SCHEMA_VERSION,
+    'hasData': exists and (g.radar_align_samples > 0 or g.radar_to_camera_samples > 0 or g.camera_y_samples > 0),
+    'fingerprint': g.fingerprint,
+    'radarToCamera': {
+      'learnedM': round(g.radar_to_camera_m, 3),
+      'effectiveM': round(g.effective_radar_to_camera_m, 3),
+      'defaultM': DEFAULT_RADAR_TO_CAMERA_M,
+      'samples': g.radar_to_camera_samples,
+      'warmupSamples': DX_WARMUP_SAMPLES,
+      'fullSamples': DX_FULL_SAMPLES,
+      'blendPercent': round(g.dx_blend * 100.0, 1),
+    },
+    'radarAlignment': {
+      'yOffsetCm': round(g.radar_y_offset_m * 100.0, 2),
+      'yawDeg': round(math.degrees(g.radar_yaw_rad), 3),
+      'samples': g.radar_align_samples,
+      'warmupSamples': RADAR_ALIGN_WARMUP_SAMPLES,
+      'fullSamples': RADAR_ALIGN_FULL_SAMPLES,
+      'blendPercent': round(g.radar_align_blend * 100.0, 1),
+    },
+    'cameraMount': {
+      'yOffsetCm': round(g.camera_y_offset_m * 100.0, 2),
+      'effectiveYOffsetCm': round(g.effective_camera_y_offset_m * 100.0, 2),
+      'samples': g.camera_y_samples,
+      'warmupSamples': CAMERA_Y_WARMUP_SAMPLES,
+      'fullSamples': CAMERA_Y_FULL_SAMPLES,
+      'blendPercent': round(g.camera_y_blend * 100.0, 1),
+    },
+  }
+
+
+def reset_saved_geometry(path: Path | str | None = None) -> dict[str, Any]:
+  """Atomically clear saved mount & radar calibration so the next drive learns fresh."""
+  target = geometry_path(path)
+  try:
+    target.unlink(missing_ok=True)
+  except OSError:
+    _atomic_write_json(target, {'version': SCHEMA_VERSION})
+  return snapshot_geometry(target)

@@ -616,17 +616,19 @@ class LongitudinalPlanner:
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
     if (self.force_stop_distance_braking and self.force_stop_plan.forcing and self.force_stop_plan.obstacle_m is not None and
         (not self.kona_distance_handoff or self.force_stop_plan.should_stop)):
+      use_existing_brake = not self.ioniq6_throttle_gate_enabled and str(self.CP.carFingerprint) != 'HYUNDAI_IONIQ_5_PE'
       stop_target = distance_target(v_ego, sm['carState'].aEgo, self.force_stop_plan.obstacle_m, action_t,
-                                    existing_brake=self.kona_distance_handoff or self.cd6_distance_braking)
+                                    existing_brake=use_existing_brake)
       candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
-      # CD6 (Lincoln Aviator MK2 / Ford Explorer MK6): when slowly closing right behind a radar-confirmed
-      # in-lane stopped car (3.8-12 m), vision-only E2E frequently hits shouldStop at 5-9 m back while
+      # Universal radar queue pull-up: when slowly closing right behind a radar-confirmed
+      # in-lane stopped car (3.8-12 m), vision-only E2E frequently hits shouldStop at 6-10 m back while
       # radar MPC brings the car cleanly to ~3.4 m. Let radar lead0 own the final gentle pull-up while
       # preserving hard E2E emergency braking (<= -1.8 m/s^2) and full E2E authority once <= 3.8 m.
       lead_one = sm['radarState'].leadOne
-      cd6_radar_queue_pullup = (
-        str(self.CP.carFingerprint) in ('LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6') and
+      radar_queue_pullup = (
+        self.CP.openpilotLongitudinalControl and
+        not getattr(self.CP, 'radarUnavailable', False) and
         self.mpc.solution_status == 0 and
         self.mpc.source == LongitudinalPlanSource.lead0 and
         not self.fcw and
@@ -639,7 +641,7 @@ class LongitudinalPlanner:
         abs(float(lead_one.yRel)) < 1.3 and
         output_a_target_e2e > -1.8
       )
-      if not cd6_radar_queue_pullup:
+      if not radar_queue_pullup:
         candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     mpc_source = self.mpc.source

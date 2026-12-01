@@ -1502,6 +1502,17 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         result = aviator_review_owner().snapshot()
         if self.require_session():
           self.json(200, result)
+      elif path == '/api/mount-calibration':
+        if not self.require_session():
+          return
+        if urlsplit(self.path).query:
+          self.json(400, {'error': 'Unexpected mount calibration query'})
+          return
+        from openpilot.starpilot.lateral.mount_calibration import snapshot_geometry
+        result = snapshot_geometry()
+        result['parked'] = bool(configuration_allowed())
+        if self.require_session():
+          self.json(200, result)
       elif path.startswith('/api/flm/'):
         if self.require_session():
           self.json(404, {'error': 'Not found'})
@@ -1835,11 +1846,12 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                       '/api/crash-reports/delete',
                       '/api/navigation/search', '/api/navigation/action', '/api/navigation/offline', '/api/drive-state/action',
                       '/api/toyota-tools/action', '/api/vehicle-selection/preview', '/api/vehicle-selection/confirm',
-                      '/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh'):
+                      '/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh',
+                      '/api/mount-calibration/reset'):
         self.json(405, {'error': 'Method unavailable'})
         return
       if (path.startswith(('/api/companion/', '/api/replay/', '/api/recordings/', '/api/connect/', '/api/cameras/', '/api/settings/', '/api/maps/',
-                           '/api/bluetooth/', '/api/logs/', '/api/aviator/',
+                           '/api/bluetooth/', '/api/logs/', '/api/aviator/', '/api/mount-calibration/',
                            '/api/starport/', '/api/spotify/', '/api/controllers/', '/api/vehicle-selection/', '/api/toyota-tools/',
                            '/api/models/', '/api/ui/', '/api/favorites/', '/api/sounds/', '/api/software/',
                            '/api/drives/', '/api/navigation/', '/api/drive-state/', '/api/sentry/', '/api/crash-reports/')) and
@@ -1870,6 +1882,27 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         payload = json.loads(self.rfile.read(size), object_pairs_hook=unique_object)
       except (ValueError, UnicodeError, RecursionError):
         self.json(400, {'error': 'Invalid request'})
+        return
+      if path == '/api/mount-calibration/reset':
+        identity = self.settings_session()
+        if identity is None:
+          self.json(401, {'error': 'Sign in to Stratosphere'})
+          return
+        if not configuration_allowed():
+          self.json(409, {'error': 'Park the vehicle before resetting mount calibration.'})
+          return
+        if type(payload) is not dict or payload.get('confirmed') is not True:
+          self.json(400, {'error': 'Confirm mount calibration reset first.'})
+          return
+        from openpilot.starpilot.lateral.mount_calibration import reset_saved_geometry
+        with effect_lock:
+          result = reset_saved_geometry()
+        result['parked'] = True
+        result['reset'] = True
+        if self.settings_session() == identity:
+          self.json(200, result)
+        else:
+          self.json(401, {'error': 'Sign in to Stratosphere'})
         return
       if path in ('/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh'):
         identity = self.settings_session()

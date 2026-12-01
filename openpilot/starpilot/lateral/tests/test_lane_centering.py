@@ -1344,3 +1344,11 @@ class TestUniversalCurbGuard(unittest.TestCase):
       assert body is not None
       self.assertAlmostEqual(body.width, expected_w)
     self.assertIsNone(interface_dimensions(CarInterface, SimpleNamespace(carFingerprint=CAR.FORD_ESCAPE_MK4)))
+
+  def test_universal_highway_center_damping_scales_proportionally_and_preserves_trim(self):
+    source = observation(model(left=-1.67, right=1.93), base_curvature=0., measured_curvature=0.,
+                         speed_mps=26., lateral_delay_s=.32)
+    baseline = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), source, 300, following=False)
+    universal = TestCurvePositionFeedback.run_fresh(LaneCenteringController(highway_center_damping=0.45), source, 300, following=False)
+    self.assertGreater(baseline.correction, 0.)
+    self.assertAlmostEqual(universal.correction / baseline.correction, 0.55, places=4)

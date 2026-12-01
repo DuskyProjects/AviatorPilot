@@ -22,10 +22,17 @@ def eligible(cp):
   try:
     if cp.passive or cp.dashcamOnly or cp.notCar:
       return False
-    if (str(cp.carFingerprint) in FORD_CD6_CARS and cp.openpilotLongitudinalControl and
-        math.isfinite(float(cp.longitudinalActuatorDelay)) and 0.0 <= float(cp.longitudinalActuatorDelay) <= 2.0):
-      return True
-    return ioniq6_eligible(cp) or ioniq5pe_qualified(cp) or kona_eligible(cp)
+    fp = str(cp.carFingerprint)
+    # Preserve upstream sealed-profile gating for Hyundai CAN-FD models whose stock
+    # profiles require explicit safety/AOL qualification before distance braking.
+    if fp == 'HYUNDAI_IONIQ_6':
+      return ioniq6_eligible(cp)
+    if fp == 'HYUNDAI_IONIQ_5_PE':
+      return ioniq5pe_qualified(cp)
+    if kona_idle_handoff_profile(cp):
+      return kona_eligible(cp)
+    delay = float(cp.longitudinalActuatorDelay)
+    return bool(cp.openpilotLongitudinalControl and math.isfinite(delay) and 0.0 <= delay <= 2.0)
   except (AttributeError, IndexError, TypeError, ValueError, RuntimeError):
     return False
 
