@@ -373,7 +373,7 @@ class FordBluePilotController(BluePilotLateral):
       self.starpilot_controller = self.angle if selected else None
     if self.inputs_source is not None:
       tuner = getattr(self.starpilot_controller, "autotuner", None) if selected else None
-      if tuner is not None and self.inputs_source.aviator_autotuner is not tuner:
+      if tuner is not None and getattr(self.inputs_source, "aviator_autotuner", None) is not tuner:
         tuner.load_initial(getattr(self.inputs_source, "_latest_saved_factors", {}))
       if self.starpilot_controller is not None:
         self.starpilot_controller._external_saved_sync = True
