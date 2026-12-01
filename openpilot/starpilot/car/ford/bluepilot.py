@@ -8,7 +8,10 @@ import numpy as np
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.swaglog import cloudlog
+from openpilot.starpilot.saved_document import commit_exact
 from openpilot.starpilot.saved_source import read_saved
+from openpilot.starpilot.car.ford.aviator_autotune import AUTOTUNE_KEYS, format_param
+from openpilot.starpilot.lateral.learning_preferences import read_preference as read_learning_preference
 
 from opendbc.bluepilot_lateral.core.values_ext import BP_LATERAL_PARAMS
 from opendbc.bluepilot_lateral.hosts.starpilot.lateral import BluePilotLateral, FrameInputs
@@ -16,7 +19,7 @@ from opendbc.bluepilot_lateral.core.lateral_curv_ext import PrimaryLateralContro
 from opendbc.bluepilot_lateral.core.values_ext import BP_ANGLE_LIMITS
 from opendbc.bluepilot_lateral.core.lateral_angle_ext import LateralAngleExt
 from opendbc.bluepilot_lateral.core.lateral_inputs import lateral_inputs_complete
-from opendbc.bluepilot_lateral.can.fordcan_ext import lat_ctl2_checksum, create_lat_ctl2_msg
+from opendbc.bluepilot_lateral.can.fordcan_ext import lat_ctl2_checksum, create_lat_ctl_msg, create_lat_ctl2_msg
 from opendbc.car.ford.values import CarControllerParams, FordFlags
 from opendbc.car.ford.aol import qualified as qualified_aol
 from opendbc.car import structs
@@ -85,6 +88,9 @@ class BluePilotInputs:
     self.cp = cp
     self.controller_choice = FordController.BLUEPILOT_CURVATURE
     self.current_inputs_valid = False
+    self.auto_learn_enabled = False
+    self.aviator_autotuner = None
+    self._last_raw_factors: dict[str, bytes | None] = {}
     self.sm = messaging.SubMaster(["modelV2", "vehicleParameters", "lateralDelay"])
     self.frames = 0
     self.settings = []
@@ -92,16 +98,58 @@ class BluePilotInputs:
     self.settings = self.read_settings()
     self.pending_settings = (self.controller_choice, self.settings)
 
+  def _is_aviator(self) -> bool:
+    return self.cp is not None and str(getattr(self.cp, "carFingerprint", "")) == "LINCOLN_AVIATOR_MK2"
+
+  def _read_auto_learn_enabled(self) -> bool:
+    if not self._is_aviator():
+      return False
+    safe, safe_readable = read_saved(self.params, "SafeMode", 8)
+    if not safe_readable or safe not in (None, b"0"):
+      return False
+    pref = read_learning_preference(self.params, self.cp)
+    return bool(pref.valid and pref.enabled)
+
+  def _persist_aviator_autotune(self) -> None:
+    tuner = self.aviator_autotuner
+    if tuner is None or not self._is_aviator():
+      return
+    if not self._read_auto_learn_enabled():
+      tuner.set_enabled(False)
+      return
+    ready = tuner.consume_pending_writes()
+    if not ready:
+      return
+    for key, (_, new_val) in ready.items():
+      expected = self._last_raw_factors.get(key)
+      result = commit_exact(
+        self.params,
+        key=key,
+        max_bytes=16,
+        raw=format_param(new_val),
+        expected=expected,
+        authorized=self._read_auto_learn_enabled,
+        temp_prefix=".aviator-autotune-",
+      )
+      if result.committed and result.verified:
+        tuner.mark_persisted(key, new_val)
+        self._last_raw_factors[key] = format_param(new_val)
+
   def read_settings(self):
     self.controller_choice, entries = self._read_settings()
     return entries
 
   def refresh_settings(self):
+    self._persist_aviator_autotune()
     self.pending_settings = self._read_settings()
 
   def _read_settings(self):
     entries = []
     choice = read_controller(self.cp, self.params)[0]
+    is_aviator = self._is_aviator()
+    auto_learn = self._read_auto_learn_enabled() if is_aviator else False
+    self.auto_learn_enabled = auto_learn
+    parsed_factors: dict[str, float] = {}
     for key in BP_LATERAL_PARAMS:
       try:
         if key == "FordPrefLateralControl":
@@ -115,8 +163,21 @@ class BluePilotInputs:
           cloudlog.warning(f"BluePilot lateral param {key} not registered in params_keys.h; skipping")
           self.unknown_keys.add(key)
         continue
+      if is_aviator and key in AUTOTUNE_KEYS:
+        raw, readable = read_saved(self.params, key, 16)
+        if readable:
+          self._last_raw_factors[key] = raw
+        if value is not None:
+          try:
+            parsed_factors[key] = float(value)
+          except (TypeError, ValueError):
+            pass
       if value is not None:
         entries.append(FrameInputs.Param(key, encode(value)))
+    if is_aviator and self.aviator_autotuner is not None:
+      self.aviator_autotuner.set_enabled(auto_learn)
+      if parsed_factors:
+        self.aviator_autotuner.sync_saved(parsed_factors)
     return choice, entries
 
   def update(self) -> FrameInputs:
@@ -171,8 +232,6 @@ class FordBluePilotController(BluePilotLateral):
 
   def observe_can(self, can_list):
     # Match Panda's receive order: yaw can precede the new speed in the same batch.
-    if not self.CP.flags & FordFlags.CANFD and not self.starpilot_selected and self.native_pinion_model is None:
-      return
     for _, batch in can_list:
       for address, data, bus in batch:
         if bus != self.CAN.main or len(data) != 8:
@@ -217,6 +276,11 @@ class FordBluePilotController(BluePilotLateral):
       self.angle.bp_kappa_cmd = self.last_measured_curvature
       self.shared.human_turn_detector.reset()
       self.starpilot_controller = self.angle if selected else None
+    if self.inputs_source is not None:
+      tuner = getattr(self.starpilot_controller, "autotuner", None) if selected else None
+      self.inputs_source.aviator_autotuner = tuner
+      if tuner is not None:
+        tuner.set_enabled(bool(getattr(self.inputs_source, "auto_learn_enabled", False)))
     self.starpilot_selected = selected
     self.starpilot_frame_valid = bool(frame_inputs.lateralInputs.valid and lateral_inputs_complete(frame_inputs.lateralInputs) and
                                       getattr(self.inputs_source, "current_inputs_valid", False))
@@ -278,7 +342,8 @@ class FordBluePilotController(BluePilotLateral):
 
   def _constrain_curvature(self, CC, CS, actuators, apply_curvature_last, packets, applied):
     state = CS.out
-    if (not CC.latActive or (not self.CP.flags & FordFlags.CANFD and not self.starpilot_selected) or
+    canfd = bool(self.CP.flags & FordFlags.CANFD)
+    if (not CC.latActive or
         self.curv.primary_lateral_control == PrimaryLateralControl.angle or applied == 0. or
         not state.canValid or state.canTimeout or state.steerFaultTemporary or state.steerFaultPermanent or
         not math.isfinite(state.vEgoRaw) or state.vEgoRaw <= 10.):
@@ -293,15 +358,19 @@ class FordBluePilotController(BluePilotLateral):
       high = min(high, -min(self.measured_history) * .00002 + error)
     if low > high:
       return packets, applied
-    accel_cap = MAX_LATERAL_ACCEL if self.CP.flags & FordFlags.CANFD else ISO_LATERAL_ACCEL
+    accel_cap = MAX_LATERAL_ACCEL if canfd else ISO_LATERAL_ACCEL
     limit = min(self.curv.curvature_max, accel_cap / state.vEgoRaw ** 2)
+    steering_addr = 0x3D6 if canfd else 0x3D3
     if state.steeringPressed and (low > limit or high < -limit):
       # Use the curvature controller's neutral reset while the driver exceeds its acceleration cap.
       inactive = structs.CarControl.new_message(latActive=False)
       super().step_lateral(inactive, CS, actuators, apply_curvature_last)
       for index, (address, data, bus) in enumerate(packets):
-        if address == 0x3D6 and bus == self.CAN.main:
-          packets[index] = create_lat_ctl2_msg(self.packer, self.CAN, 1, 3, 1, 0., 0., 0., 0., (data[7] >> 1) & 0xF)
+        if address == steering_addr and bus == self.CAN.main:
+          if canfd:
+            packets[index] = create_lat_ctl2_msg(self.packer, self.CAN, 1, 3, 1, 0., 0., 0., 0., (data[7] >> 1) & 0xF)
+          else:
+            packets[index] = create_lat_ctl_msg(self.packer, self.CAN, True, 3, 1, 0., 0., 0., 0.)
           return packets, 0.
       return packets, applied
     delta = float(np.interp(state.vEgoRaw, *BP_ANGLE_LIMITS.ANGLE_RATE_LIMIT_DOWN))
@@ -312,13 +381,22 @@ class FordBluePilotController(BluePilotLateral):
     if corrected == applied:
       return packets, applied
     for index, (address, data, bus) in enumerate(packets):
-      if address != 0x3D6 or bus != self.CAN.main or (data[0] >> 4) & 7 != 1:
+      if address != steering_addr or bus != self.CAN.main:
         continue
       raw = round(-corrected / 0.00002) + 1000
       payload = bytearray(data)
-      payload[2] = raw >> 3
-      payload[3] = (payload[3] & 0x1F) | ((raw & 7) << 5)
-      payload[1] = lat_ctl2_checksum(1, (payload[7] >> 1) & 0xF, bytes(payload))
+      if canfd:
+        if (data[0] >> 4) & 7 != 1:
+          continue
+        payload[2] = raw >> 3
+        payload[3] = (payload[3] & 0x1F) | ((raw & 7) << 5)
+        payload[1] = lat_ctl2_checksum(1, (payload[7] >> 1) & 0xF, bytes(payload))
+      else:
+        if (data[4] >> 2) & 7 != 1:
+          continue
+        # Classic CAN 0x3D3 LatCtlCurv_No_Actl: 11-bit Motorola (ford.h: (data[0] << 3) | (data[1] >> 5))
+        payload[0] = (raw >> 3) & 0xFF
+        payload[1] = (payload[1] & 0x1F) | ((raw & 7) << 5)
       packets[index] = (address, bytes(payload), bus)
       return packets, float((1000 - raw) * 0.00002)
     return packets, applied

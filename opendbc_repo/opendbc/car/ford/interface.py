@@ -39,7 +39,13 @@ class CarInterface(CarInterfaceBase):
     ret.steerAtStandstill = True
 
     ret.longitudinalTuning.kiBP = [0.]
-    ret.longitudinalTuning.kiV = [0.3] if candidate == CAR.FORD_MUSTANG_MACH_E_MK1 else [0.5]
+    if candidate == CAR.FORD_MUSTANG_MACH_E_MK1:
+      ret.longitudinalTuning.kiV = [0.3]
+    elif candidate == CAR.LINCOLN_AVIATOR_MK2:
+      # 3.0L TT V6 + 10R60 10-speed Reserve AWD: softer integral gain prevents low-speed surge
+      ret.longitudinalTuning.kiV = [0.35]
+    else:
+      ret.longitudinalTuning.kiV = [0.5]
 
     if not ret.radarUnavailable and DBC[candidate][Bus.radar] == RADAR.DELPHI_MRR:
       # average of 33.3 Hz radar timestep / 4 scan modes = 60 ms
@@ -109,6 +115,7 @@ class CarInterface(CarInterfaceBase):
     ret.minSteerSpeed = 0.
 
     ret.autoResumeSng = ret.minEnableSpeed == -1.
-    ret.centerToFront = ret.wheelbase * 0.44
+    if candidate != CAR.LINCOLN_AVIATOR_MK2:
+      ret.centerToFront = ret.wheelbase * 0.44
 
     return ret

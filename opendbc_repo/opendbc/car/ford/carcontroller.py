@@ -41,11 +41,11 @@ def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *
 
 def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: float, car_fingerprint: str,
                           *, stopping: bool, standstill: bool, fcw: bool) -> tuple[float, float]:
-  mild_mach_e_braking = (
-    car_fingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 and
+  mild_braking = (
+    car_fingerprint in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.LINCOLN_AVIATOR_MK2) and
     -1.0 < gas < 0.0 and v_ego >= 5.0 and not (stopping or standstill or fcw)
   )
-  if mild_mach_e_braking:
+  if mild_braking:
     accel = max(accel, min(accel_last, 0.0) - 2.0 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL)
     gas = accel
   else:
@@ -71,6 +71,7 @@ class CarController(CarControllerBase):
     self.accel = 0.0
     self.gas = 0.0
     self.brake_request = False
+    self.precharge_request = False
     self.main_on_last = False
     self.lkas_enabled_last = False
     self.steer_alert_last = False
@@ -224,13 +225,31 @@ class CarController(CarControllerBase):
         accel_due_to_pitch = math.sin(CC.orientationNED[1]) * ACCELERATION_DUE_TO_GRAVITY
 
       accel_pitch_compensated = accel + accel_due_to_pitch
-      if accel_pitch_compensated > 0.3 or not CC.longActive:
-        self.brake_request = False
-      elif accel_pitch_compensated < 0.0:
-        self.brake_request = True
+      if self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2:
+        # Split brake pre-charge (-0.12) vs brake decel (-0.14) and release (-0.06) from BluePilot longitudinal_ext:
+        # eliminates initial brake tap and brake drag during coasting/re-acceleration.
+        if accel_pitch_compensated > -0.06 or not CC.longActive:
+          self.precharge_request = False
+          self.brake_request = False
+        else:
+          if accel_pitch_compensated < -0.12:
+            self.precharge_request = True
+          if accel_pitch_compensated < -0.14:
+            self.brake_request = True
+        if self.brake_request:
+          gas = CarControllerParams.INACTIVE_GAS
+      else:
+        if accel_pitch_compensated > 0.3 or not CC.longActive:
+          self.brake_request = False
+        elif accel_pitch_compensated < 0.0:
+          self.brake_request = True
+        self.precharge_request = self.brake_request
 
       # TODO: look into using the actuators packet to send the desired speed
-      can_sends.append(fordcan.create_acc_msg(self.packer, self.CAN, CC.longActive, gas, accel, stopping, self.brake_request, v_ego_kph=V_CRUISE_MAX))
+      can_sends.append(fordcan.create_acc_msg(
+        self.packer, self.CAN, CC.longActive, gas, accel, stopping, self.brake_request,
+        v_ego_kph=V_CRUISE_MAX, precharge_request=self.precharge_request,
+      ))
 
       self.accel = accel
       self.gas = gas

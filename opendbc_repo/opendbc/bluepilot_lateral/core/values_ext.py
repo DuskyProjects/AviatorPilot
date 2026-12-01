@@ -35,6 +35,7 @@ FORD_HOST_ONLY_PLATFORMS: frozenset[str] = frozenset({
   "FORD_EDGE_MK2",     # StarPilot
   "FORD_MONDEO_MK5",   # BP7, StarPilot
   "FORD_TRANSIT_MK5",  # StarPilot
+  "LINCOLN_AVIATOR_MK2",  # AviatorPilot
 })
 # No pinion geometry row, so no STEER_ANGLE_CURVATURE (the setting no-ops and the yaw source is kept):
 FORD_NO_PINION_PLATFORMS: frozenset[str] = frozenset({
@@ -59,6 +60,7 @@ FORD_PINION_GEOMETRY_INDEX = {
   "FORD_MONDEO_MK5": 10,
   "FORD_MUSTANG_MACH_E_MK1": 11,
   "FORD_RANGER_MK2": 12,
+  "LINCOLN_AVIATOR_MK2": 13,
 }
 
 
@@ -143,6 +145,8 @@ ANGLE_GAIN_CAN = (1.00, 1.15)
 ANGLE_GAIN_CANFD_BOF = (0.95, 0.95)
 # CAN-FD unibody SUVs (Mustang Mach-E, Escape MK4.5)
 ANGLE_GAIN_CANFD_SUV = (1.00, 1.05)
+# Lincoln Aviator (CD6 / U611 Reserve AWD, Classic CAN)
+ANGLE_GAIN_LINCOLN_AVIATOR = (1.00, 1.15)
 
 ANGLE_GAIN_CANFD_BOF_CARS = frozenset({
   "FORD_F_150_MK14",
@@ -153,4 +157,7 @@ ANGLE_GAIN_CANFD_BOF_CARS = frozenset({
 ANGLE_GAIN_CANFD_SUV_CARS = frozenset({
   "FORD_MUSTANG_MACH_E_MK1",
   "FORD_ESCAPE_MK4_5",
+})
+ANGLE_GAIN_LINCOLN_AVIATOR_CARS = frozenset({
+  "LINCOLN_AVIATOR_MK2",
 })

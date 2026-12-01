@@ -1,0 +1,131 @@
+"""Unit tests for Lincoln Aviator continuous online angle auto-tuner and Galaxy compatibility."""
+import math
+import unittest
+
+from openpilot.starpilot.car.ford.aviator_autotune import (
+  AUTOTUNE_KEYS,
+  KEY_HIGH_DAMPENING,
+  KEY_HIGH_SPEED,
+  KEY_LANE_CHANGE,
+  KEY_LOW_SPEED,
+  SPECS,
+  STEER_DT,
+  AviatorAngleAutoTuner,
+  snap_to_step,
+)
+
+
+def _feed(tuner: AviatorAngleAutoTuner, *, seconds: float, v_ego: float, cmd_fn, meas_fn,
+          delay_s: float = 0.25, lane_change: bool = False, **overrides):
+  steps = int(round(seconds / STEER_DT))
+  for i in range(steps):
+    t = i * STEER_DT
+    cmd = cmd_fn(t)
+    meas = meas_fn(t)
+    kwargs = dict(
+      dt=STEER_DT,
+      lat_active=True,
+      v_ego=v_ego,
+      kappa_cmd=cmd,
+      measured_curvature=meas,
+      lateral_delay_s=delay_s,
+      steering_pressed=False,
+      steering_torque=0.1,
+      human_turn=False,
+      stall_blip=False,
+      pscm_lim=0,
+      hard_sat=False,
+      angle_rate_limited=False,
+      deviation_limited=False,
+      lane_change=lane_change,
+    )
+    kwargs.update(overrides)
+    tuner.observe(**kwargs)
+
+
+class AviatorAutoTuneTest(unittest.TestCase):
+  def test_snap_to_step_matches_galaxy_grid(self):
+    for key, spec in SPECS.items():
+      for probe in (spec.auto_min - 0.5, spec.auto_min, 1.0, 1.037, 1.124, spec.auto_max, spec.auto_max + 0.5):
+        snapped = snap_to_step(probe, spec, clamp_auto=True)
+        self.assertGreaterEqual(snapped, spec.auto_min - 1e-9, key)
+        self.assertLessEqual(snapped, spec.auto_max + 1e-9, key)
+        steps = (snapped - spec.ui_min) / spec.step
+        self.assertTrue(math.isclose(steps, round(steps), rel_tol=0, abs_tol=1e-7), (key, snapped))
+
+  def test_low_speed_understeer_adapts_upward_and_persists(self):
+    tuner = AviatorAngleAutoTuner()
+    # Car achieves only 80% of requested curvature in a 14 m/s curve -> should nudge UP.
+    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032)
+    self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+    self.assertEqual(tuner.get_targets()[KEY_HIGH_SPEED], 1.0)
+    pending = tuner.consume_pending_writes()
+    self.assertIn(KEY_LOW_SPEED, pending)
+    old_val, new_val = pending[KEY_LOW_SPEED]
+    self.assertEqual(old_val, 1.0)
+    self.assertEqual(new_val, tuner.get_targets()[KEY_LOW_SPEED])
+
+  def test_high_speed_oversteer_adapts_downward(self):
+    tuner = AviatorAngleAutoTuner()
+    # Car overshoots requested highway curve by 20% -> should nudge DOWN.
+    _feed(tuner, seconds=4.5, v_ego=28.0, cmd_fn=lambda _: 0.002, meas_fn=lambda _: 0.0024)
+    self.assertLess(tuner.get_targets()[KEY_HIGH_SPEED], 1.0)
+    self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+
+  def test_highway_ping_pong_oscillation_reduces_dampening(self):
+    tuner = AviatorAngleAutoTuner()
+    # 0.75 Hz oscillating tracking error on straight highway -> should step dampening DOWN.
+    _feed(
+      tuner,
+      seconds=6.0,
+      v_ego=30.0,
+      cmd_fn=lambda _: 0.0003,
+      meas_fn=lambda t: 0.0003 + 0.00025 * math.sin(2.0 * math.pi * 0.75 * t),
+    )
+    self.assertLess(tuner.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+
+  def test_lane_change_understeer_adapts_on_0_05_grid(self):
+    tuner = AviatorAngleAutoTuner()
+    _feed(tuner, seconds=4.0, v_ego=24.0, cmd_fn=lambda _: 0.0012, meas_fn=lambda _: 0.0009, lane_change=True)
+    target = tuner.get_targets()[KEY_LANE_CHANGE]
+    self.assertEqual(target, 1.05)
+
+  def test_anti_windup_blocks_learning_under_saturation_and_override(self):
+    for flag in (
+      {"pscm_lim": 1},
+      {"hard_sat": True},
+      {"angle_rate_limited": True},
+      {"deviation_limited": True},
+      {"steering_pressed": True},
+      {"steering_torque": 1.5},
+      {"lat_active": False},
+    ):
+      tuner = AviatorAngleAutoTuner()
+      _feed(tuner, seconds=5.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.002, **flag)
+      for key in AUTOTUNE_KEYS:
+        self.assertEqual(tuner.get_targets()[key], 1.0, flag)
+      self.assertEqual(tuner.consume_pending_writes(), {}, flag)
+
+  def test_manual_galaxy_override_wins_and_starts_grace_period(self):
+    tuner = AviatorAngleAutoTuner()
+    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.003)
+    self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+    # User sets slider to 0.92 in Galaxy -> tuner adopts 0.92 immediately and clears pending writes.
+    tuner.sync_saved({KEY_LOW_SPEED: 0.92})
+    self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 0.92)
+    self.assertEqual(tuner.get_factor(KEY_LOW_SPEED), 0.92)
+    self.assertEqual(tuner.consume_pending_writes(), {})
+    # During 60 s grace period, further understeer does not overwrite user's slider.
+    _feed(tuner, seconds=10.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.003)
+    self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 0.92)
+
+  def test_auto_learn_off_locks_all_sliders(self):
+    tuner = AviatorAngleAutoTuner()
+    tuner.set_enabled(False)
+    _feed(tuner, seconds=5.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025)
+    self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+    self.assertEqual(tuner.consume_pending_writes(), {})
+
+
+if __name__ == "__main__":
+  unittest.main()

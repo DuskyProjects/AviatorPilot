@@ -41,6 +41,7 @@ from .lateral_curv_ext import LateralResult
 from .lane_center_trim import LaneCenterTrim
 from .values_ext import (
   ANGLE_GAIN_CAN, ANGLE_GAIN_CANFD_BOF, ANGLE_GAIN_CANFD_BOF_CARS, ANGLE_GAIN_CANFD_SUV, ANGLE_GAIN_CANFD_SUV_CARS,
+  ANGLE_GAIN_LINCOLN_AVIATOR, ANGLE_GAIN_LINCOLN_AVIATOR_CARS,
   BP_ANGLE_LIMITS, LANE_CHANGE_FACTOR_BP, LANE_CHANGE_FACTOR_LOW,
 )
 from .values_ext import MODEL_T_IDXS
@@ -49,6 +50,9 @@ from ..params.manifest import default, value
 # DBC ``LatCtlPath_An_Actl`` (rad) — panda safety uses the same in ``ford.h``; PSCM enforces in firmware.
 FORD_DBC_PATH_ANGLE_MIN = -0.5
 FORD_DBC_PATH_ANGLE_MAX = 0.5235
+# BluePilot v0.2.4 (169f3ed): step_lateral negates path_angle before packing unsigned 11-bit [-0.5, +0.5235];
+# clamp symmetrically to +-0.5 so +0.5005 can never wrap to full-scale opposite lock on the wire.
+PATH_ANGLE_LIMIT = -FORD_DBC_PATH_ANGLE_MIN
 
 
 # PSCM d_ref (m) vs speed (m/s) — 6 points; above ~55.6 m/s use plateau + optional cap to 5 m.
@@ -189,6 +193,8 @@ class LateralAngleExt:
       low, high = ANGLE_GAIN_CANFD_BOF
     elif fp in ANGLE_GAIN_CANFD_SUV_CARS:
       low, high = ANGLE_GAIN_CANFD_SUV
+    elif fp in ANGLE_GAIN_LINCOLN_AVIATOR_CARS:
+      low, high = ANGLE_GAIN_LINCOLN_AVIATOR
     else:
       low, high = ANGLE_GAIN_CAN
     self.path_angle_gain_lowC_highV = low
@@ -485,7 +491,7 @@ class LateralAngleExt:
     elif _pscm_lim >= 1:  # LimitClose (F150/non-angle-mode only): block increases only
       path_angle = float(clip(path_angle, -abs(self.shared.path_angle_last), abs(self.shared.path_angle_last)))
 
-    path_angle = min(FORD_DBC_PATH_ANGLE_MAX, max(FORD_DBC_PATH_ANGLE_MIN, path_angle))
+    path_angle = min(PATH_ANGLE_LIMIT, max(-PATH_ANGLE_LIMIT, path_angle))
 
     # Soft ROC limit — unconditional, slightly tighter than ford.h, applied before the
     # hardware bypass in ford.h is re-enabled.  Lets us observe whether the limit would

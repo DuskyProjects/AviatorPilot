@@ -24,9 +24,11 @@ from opendbc.car.ford.values import CarControllerParams
 from opendbc.bluepilot_lateral.core.lateral_curv_ext import LateralResult
 from opendbc.bluepilot_lateral.core.values_ext import (
   ANGLE_GAIN_CAN, ANGLE_GAIN_CANFD_BOF, ANGLE_GAIN_CANFD_BOF_CARS, ANGLE_GAIN_CANFD_SUV, ANGLE_GAIN_CANFD_SUV_CARS,
+  ANGLE_GAIN_LINCOLN_AVIATOR, ANGLE_GAIN_LINCOLN_AVIATOR_CARS,
   BP_ANGLE_LIMITS, LANE_CHANGE_FACTOR_BP, LANE_CHANGE_FACTOR_LOW,
 )
-from opendbc.bluepilot_lateral.params.manifest import default
+from opendbc.bluepilot_lateral.params.manifest import default, value
+from openpilot.starpilot.car.ford.aviator_autotune import AviatorAngleAutoTuner
 
 # The host negates path angle before packing the DBC range [-0.5, 0.5235] rad.
 # Keep saturation and clamping in the internal convention to prevent unsigned wrap.
@@ -60,6 +62,33 @@ _STALL_MAX_BLIPS = 3         # give up on a stuck episode; devLim telemetry keep
 _STALL_PROGRESS_EPS = 0.00002  # one native CAN curvature unit
 # The pulse releases steering for 300 ms; never fire it in a curve.
 _BLIP_MAX_PATH_ANGLE = 0.10  # rad
+_AVIATOR_RECOVERY_RAMP_FRAMES = 10  # 0.5 s @ 20 Hz using ramp_type=3 (Immediate) after override/blip recovery
+
+# Nexteer T3T6/CD6 EPS SteerReactnLimr 2D envelope (Rte.c:1974-1985):
+# (VehSpd kph x opposing driver HwTq Nm) -> max handwheel velocity (deg/s) before overrun ramp-down.
+_EPS_SPEED_KPH_BP = (0.0, 40.0, 70.0, 100.0, 150.0, 200.0)
+_EPS_HW_VEL_0NM = (80.0, 80.0, 80.0, 60.0, 30.0, 20.0)
+_EPS_HW_VEL_2NM = (30.0, 20.0, 20.0, 15.0, 10.0, 10.0)
+_EPS_HW_VEL_4NM = (20.0, 20.0, 20.0, 10.0, 5.0, 5.0)
+_AVIATOR_FEEL_KEYS = frozenset((
+  "FordLowSpeedFactor_ang",
+  "FordHighSpeedFactor_ang",
+  "FordHighSpeedDampening_ang",
+  "lane_change_factor_high_ang",
+))
+
+
+def _eps_steer_reactn_roc_limit(v_ego: float, opposing_tq: float, curvature_factor: float,
+                                steer_ratio: float, wheelbase: float) -> float:
+  """Max path_angle step (rad/call @ 20 Hz) that stays beneath Ford's SteerReactnLimr overrun wall."""
+  v_kph = v_ego * 3.6
+  vel_0 = float(interp(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_0NM))
+  vel_2 = float(interp(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_2NM))
+  vel_4 = float(interp(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_4NM))
+  max_hw_vel_deg_s = max(5.0, float(interp(opposing_tq, (0.0, 2.0, 4.0), (vel_0, vel_2, vel_4))))
+  denom = max(steer_ratio * wheelbase, 10.0)
+  max_kappa_rate = math.radians(max_hw_vel_deg_s) / denom
+  return max(0.002, max_kappa_rate * max(v_ego, 1.0) * max(curvature_factor, 1.0) * _STEER_DT)
 
 
 # the settings angle mode reads (params/manifest.py): (attribute, key)
@@ -141,20 +170,39 @@ class StarPilotFordController:
     self.stall_blip_count = 0         # pulses fired this stall episode
     self.stall_measured_last: float | None = None
     self.angle_stall_blip_active = False
+    self.recovery_ramp_frames_left = 0
+    self.autotuner = (AviatorAngleAutoTuner()
+                      if getattr(CP, 'carFingerprint', '') in ANGLE_GAIN_LINCOLN_AVIATOR_CARS else None)
 
   def update_angle_params(self, params):
-    """Keep platform gains; the separate BluePilot options do not retune StarPilot."""
+    """Keep platform gains; unlock angle feel factors on Lincoln Aviator while keeping StarPilot centering."""
     fp = getattr(self.CP, 'carFingerprint', '')
     if fp in ANGLE_GAIN_CANFD_BOF_CARS:
       low, high = ANGLE_GAIN_CANFD_BOF
     elif fp in ANGLE_GAIN_CANFD_SUV_CARS:
       low, high = ANGLE_GAIN_CANFD_SUV
+    elif fp in ANGLE_GAIN_LINCOLN_AVIATOR_CARS:
+      low, high = ANGLE_GAIN_LINCOLN_AVIATOR
     else:
       low, high = ANGLE_GAIN_CAN
     self.path_angle_gain_lowC_highV = low
     self.path_angle_gain_highC_highV = high
+    is_aviator = fp in ANGLE_GAIN_LINCOLN_AVIATOR_CARS
+    saved_feel: dict[str, float] = {}
     for attr, key in ANGLE_SETTINGS:
-      setattr(self, attr, default(key))
+      if is_aviator and params is not None and key in _AVIATOR_FEEL_KEYS:
+        val = float(value(params, key))
+        saved_feel[key] = val
+        setattr(self, attr, val)
+      else:
+        setattr(self, attr, default(key))
+    if is_aviator and self.autotuner is not None:
+      if saved_feel:
+        self.autotuner.sync_saved(saved_feel)
+      if self.autotuner.enabled:
+        for attr, key in ANGLE_SETTINGS:
+          if key in _AVIATOR_FEEL_KEYS:
+            setattr(self, attr, self.autotuner.get_factor(key))
     self.enable_lane_positioning_ang = False
 
   def inputs_valid(self, CS, actuators):
@@ -207,6 +255,9 @@ class StarPilotFordController:
       self.stall_blip_count = 0
       self.stall_measured_last = None
       self.angle_stall_blip_active = False
+      self.recovery_ramp_frames_left = 0
+      if self.autotuner is not None:
+        self.autotuner.reset_episode()
       self.shared.precision_type = 1
       return LateralResult(
         apply_curvature=0.0,
@@ -246,6 +297,9 @@ class StarPilotFordController:
       self.stall_blip_count = 0
       self.stall_measured_last = None
       self.angle_stall_blip_active = False
+      self.recovery_ramp_frames_left = 0
+      if self.autotuner is not None:
+        self.autotuner.reset_episode()
       self.shared.precision_type = 1
       return LateralResult(
         apply_curvature=0.0,
@@ -285,9 +339,12 @@ class StarPilotFordController:
       self.sim_curvature_last = 0.0
       # Truthful shadow during the blip (see the inactive-path comment).
       self.bp_kappa_cmd = self.inputs.get_current_curvature(CS)
+      if self.autotuner is not None:
+        self.autotuner.reset_episode()
       self.shared.precision_type = 1
       if self.stall_blip_frames_left <= 0:
         self.stall_blip_cooldown_s = _STALL_COOLDOWN_S
+        self.recovery_ramp_frames_left = _AVIATOR_RECOVERY_RAMP_FRAMES
       return LateralResult(
         apply_curvature=0.0,
         curvature_rate=0.0,
@@ -409,6 +466,16 @@ class StarPilotFordController:
     # (63/63/49/10 deg/s at v=9-10/15/25) on this branch's actual 20Hz cadence. See ford.h's
     # FORD_PATH_ANGLE_LIMITS, which must mirror this scaling (x1.02 looser) to stay a true backstop.
     _soft_roc = float(interp(v_ego, [9., 10., 15., 25.], [0.055, 0.055, 0.0425, 0.009]))
+    is_aviator = getattr(self.CP, 'carFingerprint', '') in ANGLE_GAIN_LINCOLN_AVIATOR_CARS
+    if is_aviator:
+      delta_req = path_angle - self.shared.path_angle_last
+      opposing_tq = (max(0.0, -math.copysign(1.0, delta_req) * float(CS.out.steeringTorque))
+                     if abs(delta_req) > 1e-6 else 0.0)
+      if opposing_tq > 0.5 or _pscm_lim == 3:
+        sr = float(getattr(self.CP, 'steerRatio', 16.8))
+        wb = float(getattr(self.CP, 'wheelbase', 3.025))
+        _soft_roc = min(_soft_roc, _eps_steer_reactn_roc_limit(
+          v_ego, max(opposing_tq, 2.0 if _pscm_lim == 3 else 0.0), self.curvature_factor, sr, wb))
     _path_angle_pre_roc = path_angle
     path_angle = float(clip(path_angle,
                             self.shared.path_angle_last - _soft_roc,
@@ -449,14 +516,17 @@ class StarPilotFordController:
     # Intermittent clip binding holds the accumulator; a closed gap or driver press
     # ends the recovery episode.
     self.stall_blip_cooldown_s = max(0.0, self.stall_blip_cooldown_s - _STEER_DT)
+    _lat_ste_stat = getattr(CS, 'lat_ctl_ste_stat', 0) if getattr(CS, 'lat_ctl_telemetry_seen', False) else 0
+    _eps_ramp_out = is_aviator and _lat_ste_stat == 3  # 0x417 LatCtlSte_D_Stat == RampOut
     _stall_gap = desired_curvature - current_curvature
     _stalled = (not CS.out.steeringPressed and not self.lane_change and v_ego > 9.0
-                and abs(_stall_gap) > _STALL_GAP_MIN
-                and abs(desired_curvature) > abs(current_curvature))
+                and ((abs(_stall_gap) > _STALL_GAP_MIN and abs(desired_curvature) > abs(current_curvature))
+                     or _eps_ramp_out))
     if _stalled:
-      if (self.shared.bp_curvature_deviation_limited and self.stall_blip_cooldown_s <= 0.0 and
+      if ((self.shared.bp_curvature_deviation_limited or _eps_ramp_out) and self.stall_blip_cooldown_s <= 0.0 and
           not steering_responding):
-        self.stall_blip_hold_s += _STEER_DT
+        # Closed-loop 0x417 RampOut telemetry triggers recovery in half the heuristic blind wait
+        self.stall_blip_hold_s += _STEER_DT * (2.0 if _eps_ramp_out else 1.0)
       if (self.stall_blip_hold_s >= _STALL_HOLD_S and self.stall_blip_count < _STALL_MAX_BLIPS
           and abs(self.shared.path_angle_last) < _BLIP_MAX_PATH_ANGLE):
         self.stall_blip_frames_left = _STALL_BLIP_FRAMES
@@ -467,7 +537,30 @@ class StarPilotFordController:
       if CS.out.steeringPressed or abs(_stall_gap) < 0.5 * _STALL_GAP_MIN:
         self.stall_blip_count = 0  # episode over: the car is tracking again or the driver took it
 
-    ramp_type = 2
+    if is_aviator and self.recovery_ramp_frames_left > 0:
+      self.recovery_ramp_frames_left -= 1
+      ramp_type = 3  # Immediate re-entry after recovery blip (FIH_LA_function)
+    else:
+      ramp_type = 2
+
+    if self.autotuner is not None:
+      self.autotuner.observe(
+        dt=_STEER_DT,
+        lat_active=True,
+        v_ego=v_ego,
+        kappa_cmd=kappa_cmd,
+        measured_curvature=current_curvature,
+        lateral_delay_s=float(getattr(self.inputs, 'lateral_delay', 0.0)),
+        steering_pressed=bool(CS.out.steeringPressed),
+        steering_torque=float(CS.out.steeringTorque),
+        human_turn=False,
+        stall_blip=False,
+        pscm_lim=int(_pscm_lim),
+        hard_sat=bool(_in_hard_sat),
+        angle_rate_limited=bool(self.bp_angle_rate_limited),
+        deviation_limited=bool(self.shared.bp_curvature_deviation_limited),
+        lane_change=bool(self.lane_change),
+      )
 
     return LateralResult(
       apply_curvature=0.0,

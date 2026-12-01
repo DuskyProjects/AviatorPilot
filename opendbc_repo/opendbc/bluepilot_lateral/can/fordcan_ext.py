@@ -34,7 +34,11 @@ def create_lka_msg(packer, CAN: CanBus, lat_active: bool, hud_control,
 
   Frequency is 33Hz.
   """
-  addr, dat, bus = packer.make_can_msg("Lane_Assist_Data1", CAN.main, {})
+  # Pack neutral physical 0.0 (raw 2048) instead of raw 0 (-0.01024, -102.4 mrad) to match EPS COM init values.
+  addr, dat, bus = packer.make_can_msg("Lane_Assist_Data1", CAN.main, {
+    "LaCurvature_No_Calc": 0.0,
+    "LaRefAng_No_Req": 0.0,
+  })
   dat = bytearray(dat)
 
   shadow_curvature_raw = int(round(shadow_curvature / BP_LKA_SHADOW_CURVATURE_SCALE))

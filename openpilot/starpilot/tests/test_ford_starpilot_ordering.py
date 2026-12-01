@@ -111,7 +111,7 @@ def test_classic_pause_preserves_dashboard_warnings(message, signal, value):
   assert controller.order_can_sends([packet]) == [packet]
 
 
-@pytest.mark.parametrize('identity', [CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_EXPLORER_MK6, CAR.FORD_F_150_MK14])
+@pytest.mark.parametrize('identity', [CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_EXPLORER_MK6, CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_F_150_MK14])
 @pytest.mark.parametrize('direction', [-1., 1.])
 def test_current_shadow_prevents_coincident_native_refusal_without_extra_packets(identity, direction):
   previous, old_traffic, _, address = native_run(identity, direction, ordered=False)
@@ -173,7 +173,7 @@ def test_steering_ordering_is_required_in_both_native_ci_builds():
 
 
 @pytest.mark.parametrize('identity', [CAR.FORD_BRONCO_SPORT_MK1, CAR.FORD_ESCAPE_MK4, CAR.FORD_EXPLORER_MK6,
-                                      CAR.FORD_FOCUS_MK4, CAR.FORD_MAVERICK_MK1,
+                                      CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_FOCUS_MK4, CAR.FORD_MAVERICK_MK1,
                                       CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_MK14])
 @pytest.mark.parametrize('alpha', [False, True])
 @pytest.mark.parametrize('choice', list(FordController))

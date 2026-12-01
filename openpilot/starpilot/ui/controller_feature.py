@@ -81,7 +81,15 @@ class ControllerFeature:
   def learning_capability(self, CP=None) -> tuple | None:
     CP = self.vehicle_params() if CP is None else CP
     try:
-      if steering_controller(CP) != 'torque':
+      kind = steering_controller(CP)
+      if kind == 'angle' and str(CP.brand) == 'ford' and str(CP.carFingerprint) == 'LINCOLN_AVIATOR_MK2':
+        basis = (float(CP.steerRatio), float(CP.steerActuatorDelay), float(CP.steerLimitTimer))
+        if not all(math.isfinite(value) for value in basis) or basis[0] <= 0 or any(value < 0 for value in basis[1:]):
+          return None
+        firmware = tuple((str(fw.ecu), bytes(fw.fwVersion)) for fw in CP.carFw)
+        return (str(CP.brand), str(CP.carFingerprint), str(CP.steerControlType),
+                int(CP.flags), int(CP.alternativeExperience), *basis, str(CP.carVin), firmware)
+      if kind != 'torque':
         return None
       tune = CP.lateralTuning.torque
       basis = (float(tune.latAccelFactor), float(tune.latAccelOffset), float(tune.friction),
@@ -211,7 +219,10 @@ class ControllerFeature:
     preference = read_preference(self.params, CP, legacy_snapshot=(legacy, legacy_readable))
     valid = preference.valid and legacy_readable and controller_readable and selection.source != 'invalid'
     value = ('On' if preference.enabled else 'Off') if valid else 'Invalid saved preference'
-    reason = 'StarPilot’s FLM tuning will attempt to automatically correct torque profiles as you drive.'
+    if steering_controller(CP) == 'angle' and str(CP.carFingerprint) == 'LINCOLN_AVIATOR_MK2':
+      reason = 'Continuously adapts Lincoln Aviator steering feel factors as you drive. Turn off to lock your manual sliders.'
+    else:
+      reason = 'StarPilot’s FLM tuning will attempt to automatically correct torque profiles as you drive.'
     return FeatureRow(LEARNING_OFF_KEY, 'Use StarPilot Auto Learn', value, preference.raw, ('Off', 'On') if valid else (),
                       available=valid and self.authority('preferences'),
                       reason=reason if valid else 'Saved controller or learning preference is unreadable or invalid.',

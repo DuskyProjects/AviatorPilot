@@ -120,7 +120,10 @@ class FordBluePilotFeature:
                         reason="Safe Mode must be off" if not safe_off else "" if parked else "Change while parked", level=SettingLevel.ADVANCED)
 
     tuning = TUNING_BY_KEY[key]
-    if tuning.mode != self.mode():
+    current_mode = self.mode()
+    # Lincoln Aviator unlocks angle feel factors under StarPilot Controller (mode 2) as well as BluePilot Angle (mode 1).
+    aviator_sp_tuning = (capability[0] == "LINCOLN_AVIATOR_MK2" and current_mode == 2 and tuning.mode == ANGLE)
+    if tuning.mode != current_mode and not aviator_sp_tuning:
       return None
     needs = next((TUNING_BY_KEY[need].label for need in tuning.needs if self.read(need)[0] != 1.0), None)
     reason = ("Safe Mode must be off" if not safe_off else f"Turn on {needs} first" if needs else "")

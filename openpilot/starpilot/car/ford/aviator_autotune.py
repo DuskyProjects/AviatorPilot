@@ -1,0 +1,498 @@
+"""Continuous online angle-steering auto-tuner for Lincoln Aviator (CD6).
+
+Observes delay-aligned commanded vs. measured curvature during clean,
+unsaturated, hands-free steering episodes and gently adapts the four canonical
+Ford angle feel parameters (`FordLowSpeedFactor_ang`, `FordHighSpeedFactor_ang`,
+`FordHighSpeedDampening_ang`, `lane_change_factor_high_ang`) while keeping full
+compatibility with StarPilot Galaxy's live sliders and Auto Learn toggle.
+
+Design invariants:
+- Pure in-memory math on the 20 Hz lateral tick (zero Params/disk I/O).
+- Persistence happens strictly through BluePilotInputs.refresh_settings() on
+  card's background params_thread using exact-bytes CAS (`commit_exact`), so a
+  concurrent manual edit in Galaxy always wins.
+- Every persisted value is snapped to the exact manifest/UI step (0.01 or 0.05)
+  inside conservative auto-tune bounds tighter than the manual slider limits.
+- Strict anti-windup: never learns during engagement transients, driver press,
+  opposing handwheel torque, PSCM limit/saturation, rate limiting, or deviation
+  clipping.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import math
+import threading
+
+KEY_LOW_SPEED = "FordLowSpeedFactor_ang"
+KEY_HIGH_SPEED = "FordHighSpeedFactor_ang"
+KEY_HIGH_DAMPENING = "FordHighSpeedDampening_ang"
+KEY_LANE_CHANGE = "lane_change_factor_high_ang"
+
+AUTOTUNE_KEYS = (
+  KEY_LOW_SPEED,
+  KEY_HIGH_SPEED,
+  KEY_HIGH_DAMPENING,
+  KEY_LANE_CHANGE,
+)
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+  key: str
+  default: float
+  ui_min: float
+  ui_max: float
+  auto_min: float
+  auto_max: float
+  step: float
+  max_update: float
+  min_samples: int
+  cooldown_s: float
+  deadband_low: float
+  deadband_high: float
+  min_energy: float
+
+
+SPECS: dict[str, ParamSpec] = {
+  KEY_LOW_SPEED: ParamSpec(
+    key=KEY_LOW_SPEED,
+    default=1.0,
+    ui_min=0.5,
+    ui_max=1.5,
+    auto_min=0.75,
+    auto_max=1.35,
+    step=0.01,
+    max_update=0.02,
+    min_samples=40,       # 2.0 s @ 20 Hz of clean low/mid-speed cornering
+    cooldown_s=15.0,
+    deadband_low=0.96,
+    deadband_high=1.04,
+    min_energy=40 * (0.0012 ** 2),
+  ),
+  KEY_HIGH_SPEED: ParamSpec(
+    key=KEY_HIGH_SPEED,
+    default=1.0,
+    ui_min=0.5,
+    ui_max=1.5,
+    auto_min=0.75,
+    auto_max=1.35,
+    step=0.01,
+    max_update=0.02,
+    min_samples=40,       # 2.0 s @ 20 Hz of clean highway curves
+    cooldown_s=15.0,
+    deadband_low=0.96,
+    deadband_high=1.04,
+    min_energy=40 * (0.0010 ** 2),
+  ),
+  KEY_HIGH_DAMPENING: ParamSpec(
+    key=KEY_HIGH_DAMPENING,
+    default=1.0,
+    ui_min=0.25,
+    ui_max=1.25,
+    auto_min=0.50,
+    auto_max=1.15,
+    step=0.01,
+    max_update=0.01,
+    min_samples=60,       # 3.0 s @ 20 Hz of clean highway straightaways
+    cooldown_s=15.0,
+    deadband_low=0.93,
+    deadband_high=1.06,
+    min_energy=60 * (0.00018 ** 2),
+  ),
+  KEY_LANE_CHANGE: ParamSpec(
+    key=KEY_LANE_CHANGE,
+    default=1.0,
+    ui_min=0.85,
+    ui_max=1.5,
+    auto_min=0.85,
+    auto_max=1.35,
+    step=0.05,
+    max_update=0.05,
+    min_samples=30,       # 1.5 s @ 20 Hz of clean lane-change steering
+    cooldown_s=20.0,
+    deadband_low=0.94,
+    deadband_high=1.06,
+    min_energy=30 * (0.0005 ** 2),
+  ),
+}
+
+# Cleanliness & timing constants
+STEER_DT = 0.05                    # 20 Hz Ford lateral tick
+ENGAGED_SETTLE_S = 1.5             # wait after engage/override before observing
+MIN_VEGO_MPS = 9.5                 # ~21 mph minimum for clean yaw/pinion curvature
+LOW_SPEED_MAX_MPS = 19.0           # ~42.5 mph upper edge of low-speed curve regime
+HIGH_SPEED_MIN_MPS = 22.0          # ~49 mph lower edge of highway regime
+LANE_CHANGE_MIN_MPS = 15.0         # ~33.5 mph lower edge for lane-change tuning
+MAX_ACCEL_MPS2 = 2.0               # ignore hard braking / hard launches
+MAX_DRIVER_TORQUE_NM = 1.0         # ignore when hands exert >1 Nm on wheel
+DEFAULT_DELAY_S = 0.25             # fallback lateral delay before lagd converges
+MIN_DELAY_S = 0.15
+MAX_DELAY_S = 0.45
+LEARNING_RATE = 0.12               # damped exponential gain step per update
+LIVE_RAMP_RATE_PER_S = 0.02        # smooth in-memory factor transition (imperceptible)
+MANUAL_OVERRIDE_GRACE_S = 60.0     # pause adapting a key after manual Galaxy change
+PERSIST_INTERVAL_S = 30.0          # minimum seconds between disk writes per key
+
+# Highway straightaway oscillation (ping-pong) detector
+OSC_WINDOW_S = 4.0
+OSC_ERROR_AMP = 0.00012            # rad/m tracking residual threshold
+OSC_MIN_REVERSALS = 4              # >= 4 half-cycles in 4 s (~0.5 Hz hunting)
+OSC_MIN_SPACING_S = 0.25
+
+
+def snap_to_step(value: float, spec: ParamSpec, *, clamp_auto: bool = True) -> float:
+  low = spec.auto_min if clamp_auto else spec.ui_min
+  high = spec.auto_max if clamp_auto else spec.ui_max
+  clamped = min(high, max(low, float(value)))
+  steps = round((clamped - spec.ui_min) / spec.step)
+  snapped = spec.ui_min + steps * spec.step
+  snapped = min(high, max(low, round(snapped, 4)))
+  # Re-verify grid alignment after auto clamp
+  steps = round((snapped - spec.ui_min) / spec.step)
+  snapped = round(spec.ui_min + steps * spec.step, 4)
+  if snapped < low - 1e-9:
+    snapped = round(snapped + spec.step, 4)
+  elif snapped > high + 1e-9:
+    snapped = round(snapped - spec.step, 4)
+  return round(snapped, 4)
+
+
+def format_param(value: float) -> bytes:
+  return str(round(float(value), 4)).encode()
+
+
+class _BucketStats:
+  __slots__ = ("count", "sum_cmd_meas", "sum_cmd_sq", "last_update_t", "manual_grace_until")
+
+  def __init__(self) -> None:
+    self.count: int = 0
+    self.sum_cmd_meas: float = 0.0
+    self.sum_cmd_sq: float = 0.0
+    self.last_update_t: float = -1e9
+    self.manual_grace_until: float = -1e9
+
+  def reset(self) -> None:
+    self.count = 0
+    self.sum_cmd_meas = 0.0
+    self.sum_cmd_sq = 0.0
+
+  def add(self, cmd: float, meas: float) -> None:
+    self.count += 1
+    self.sum_cmd_meas += cmd * meas
+    self.sum_cmd_sq += cmd * cmd
+
+
+class AviatorAngleAutoTuner:
+  """Continuous closed-loop online auto-tuner for Lincoln Aviator angle control."""
+
+  def __init__(self, initial_values: dict[str, float] | None = None) -> None:
+    self._lock = threading.Lock()
+    self._t: float = 0.0
+    self._engaged_s: float = 0.0
+    self._prev_v_ego: float | None = None
+    self._enabled: bool = True
+
+    # Delay-alignment command ring buffer: (t, kappa_cmd, v_ego, lane_change)
+    self._history: deque[tuple[float, float, float, bool]] = deque(maxlen=30)
+
+    # Straightaway oscillation tracker
+    self._osc_side: int = 0
+    self._osc_last_flip_t: float = -1e9
+    self._osc_reversals: deque[float] = deque(maxlen=16)
+
+    self._targets: dict[str, float] = {}
+    self._live: dict[str, float] = {}
+    self._known_disk: dict[str, float] = {}
+    self._last_persist_t: dict[str, float] = {}
+    self._pending_writes: dict[str, float] = {}
+    self._buckets: dict[str, _BucketStats] = {}
+
+    for key, spec in SPECS.items():
+      val = spec.default
+      if initial_values is not None and key in initial_values:
+        candidate = initial_values[key]
+        if math.isfinite(candidate) and spec.ui_min <= candidate <= spec.ui_max:
+          val = round(float(candidate), 4)
+      self._targets[key] = val
+      self._live[key] = val
+      self._known_disk[key] = val
+      self._last_persist_t[key] = -1e9
+      self._buckets[key] = _BucketStats()
+
+  @property
+  def enabled(self) -> bool:
+    with self._lock:
+      return self._enabled
+
+  def set_enabled(self, enabled: bool) -> None:
+    with self._lock:
+      enabled = bool(enabled)
+      if not enabled and self._enabled:
+        self._pending_writes.clear()
+        for bucket in self._buckets.values():
+          bucket.reset()
+        self._osc_reversals.clear()
+        self._osc_side = 0
+      self._enabled = enabled
+
+  def sync_saved(self, saved_values: dict[str, float]) -> None:
+    """Sync from Params snapshot; detect external Galaxy edits immediately."""
+    with self._lock:
+      now = self._t
+      for key, spec in SPECS.items():
+        if key not in saved_values:
+          continue
+        val = saved_values[key]
+        if not math.isfinite(val) or not spec.ui_min <= val <= spec.ui_max:
+          continue
+        val = round(float(val), 4)
+        # If disk value differs from both our known disk value and any pending
+        # write, the user edited the slider (or hit Default) in Galaxy/UI.
+        prev_disk = self._known_disk[key]
+        pending = self._pending_writes.get(key)
+        if abs(val - prev_disk) > 1e-6 and (pending is None or abs(val - pending) > 1e-6):
+          self._targets[key] = val
+          self._live[key] = val
+          self._known_disk[key] = val
+          self._pending_writes.pop(key, None)
+          bucket = self._buckets[key]
+          bucket.reset()
+          bucket.manual_grace_until = now + MANUAL_OVERRIDE_GRACE_S
+        elif not self._enabled:
+          self._targets[key] = val
+          self._live[key] = val
+          self._known_disk[key] = val
+
+  def get_factor(self, key: str) -> float:
+    with self._lock:
+      return self._live[key]
+
+  def get_targets(self) -> dict[str, float]:
+    with self._lock:
+      return dict(self._targets)
+
+  def consume_pending_writes(self) -> dict[str, tuple[float, float]]:
+    """Return {key: (expected_old_value, new_value)} ready to persist on params_thread."""
+    with self._lock:
+      if not self._enabled or not self._pending_writes:
+        return {}
+      ready: dict[str, tuple[float, float]] = {}
+      for key, new_val in list(self._pending_writes.items()):
+        if self._t - self._last_persist_t[key] >= PERSIST_INTERVAL_S or self._last_persist_t[key] < 0:
+          if abs(new_val - self._known_disk[key]) > 1e-6:
+            ready[key] = (self._known_disk[key], new_val)
+          else:
+            del self._pending_writes[key]
+      return ready
+
+  def mark_persisted(self, key: str, persisted_val: float) -> None:
+    with self._lock:
+      val = round(float(persisted_val), 4)
+      self._known_disk[key] = val
+      self._last_persist_t[key] = self._t
+      if key in self._pending_writes and abs(self._pending_writes[key] - val) <= 1e-6:
+        del self._pending_writes[key]
+
+  def reset_episode(self) -> None:
+    with self._lock:
+      self._engaged_s = 0.0
+      self._history.clear()
+      self._osc_side = 0
+      self._osc_reversals.clear()
+      self._prev_v_ego = None
+
+  def _lookup_delayed(self, delay_s: float) -> tuple[float, float, bool] | None:
+    if not self._history:
+      return None
+    target_t = self._t - delay_s
+    if target_t < self._history[0][0] - STEER_DT:
+      return None
+    best = None
+    best_dt = 1e9
+    for t, kappa, v, lc in self._history:
+      dt = abs(t - target_t)
+      if dt < best_dt:
+        best_dt = dt
+        best = (kappa, v, lc)
+    if best is None or best_dt > STEER_DT * 1.5:
+      return None
+    return best
+
+  def _step_factor(self, key: str, delta: float) -> bool:
+    spec = SPECS[key]
+    current = self._targets[key]
+    if current < spec.auto_min - 1e-6 or current > spec.auto_max + 1e-6:
+      # User manually pushed slider outside the conservative auto-tune envelope; respect it.
+      return False
+    bounded_delta = max(-spec.max_update, min(spec.max_update, delta))
+    candidate = snap_to_step(current + bounded_delta, spec, clamp_auto=True)
+    if abs(candidate - current) < spec.step * 0.5:
+      return False
+    self._targets[key] = candidate
+    self._buckets[key].last_update_t = self._t
+    if abs(candidate - self._known_disk[key]) > 1e-6:
+      self._pending_writes[key] = candidate
+    return True
+
+  def _ramp_live_factors(self, dt: float) -> None:
+    max_step = LIVE_RAMP_RATE_PER_S * dt
+    for key in AUTOTUNE_KEYS:
+      target = self._targets[key]
+      current = self._live[key]
+      diff = target - current
+      if abs(diff) <= max_step:
+        self._live[key] = target
+      else:
+        self._live[key] = current + math.copysign(max_step, diff)
+
+  def observe(
+    self,
+    *,
+    dt: float = STEER_DT,
+    lat_active: bool,
+    v_ego: float,
+    kappa_cmd: float,
+    measured_curvature: float,
+    lateral_delay_s: float,
+    steering_pressed: bool,
+    steering_torque: float,
+    human_turn: bool,
+    stall_blip: bool,
+    pscm_lim: int,
+    hard_sat: bool,
+    angle_rate_limited: bool,
+    deviation_limited: bool,
+    lane_change: bool,
+  ) -> None:
+    """Ingest one 20 Hz lateral frame and adapt Aviator angle factors if clean."""
+    if not (math.isfinite(dt) and dt > 0.0):
+      return
+    with self._lock:
+      self._t += dt
+      self._ramp_live_factors(dt)
+
+      if not self._enabled:
+        self._engaged_s = 0.0
+        self._history.clear()
+        self._prev_v_ego = v_ego if math.isfinite(v_ego) else None
+        return
+
+      if not all(math.isfinite(x) for x in (v_ego, kappa_cmd, measured_curvature, steering_torque)):
+        self._engaged_s = 0.0
+        self._history.clear()
+        self._prev_v_ego = None
+        return
+
+      accel_est = 0.0 if self._prev_v_ego is None else abs(v_ego - self._prev_v_ego) / dt
+      self._prev_v_ego = v_ego
+
+      # Any disengagement, driver intervention, saturation, or limit clip resets the
+      # clean-observation window so we never wind up against a physical wall.
+      clean_frame = (
+        lat_active
+        and not steering_pressed
+        and not human_turn
+        and not stall_blip
+        and abs(steering_torque) < MAX_DRIVER_TORQUE_NM
+        and pscm_lim == 0
+        and not hard_sat
+        and not angle_rate_limited
+        and not deviation_limited
+        and v_ego >= MIN_VEGO_MPS
+        and accel_est < MAX_ACCEL_MPS2
+      )
+      if not clean_frame:
+        self._engaged_s = 0.0
+        self._history.clear()
+        self._osc_side = 0
+        self._osc_reversals.clear()
+        return
+
+      self._engaged_s += dt
+      self._history.append((self._t, kappa_cmd, v_ego, bool(lane_change)))
+      if self._engaged_s < ENGAGED_SETTLE_S:
+        return
+
+      delay = lateral_delay_s if (math.isfinite(lateral_delay_s) and MIN_DELAY_S <= lateral_delay_s <= MAX_DELAY_S) else DEFAULT_DELAY_S
+      delayed = self._lookup_delayed(delay)
+      if delayed is None:
+        return
+      cmd_d, v_d, lc_d = delayed
+      abs_cmd = abs(cmd_d)
+      same_sign = (cmd_d * measured_curvature) > 0.0
+
+      # 1. Active lane-change regime
+      if lc_d and lane_change:
+        if v_d >= LANE_CHANGE_MIN_MPS and abs_cmd >= 0.0005 and same_sign:
+          self._observe_gain_bucket(KEY_LANE_CHANGE, cmd_d, measured_curvature)
+        return
+
+      # 2. Low/mid-speed curve regime (FordLowSpeedFactor_ang)
+      if MIN_VEGO_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= 0.0012 and same_sign:
+        self._observe_gain_bucket(KEY_LOW_SPEED, cmd_d, measured_curvature)
+        return
+
+      # 3. High-speed curve regime (FordHighSpeedFactor_ang)
+      if v_d >= HIGH_SPEED_MIN_MPS and abs_cmd >= 0.0010 and same_sign:
+        self._observe_gain_bucket(KEY_HIGH_SPEED, cmd_d, measured_curvature)
+        return
+
+      # 4. High-speed straightaway / gentle curve regime (FordHighSpeedDampening_ang)
+      if v_d >= HIGH_SPEED_MIN_MPS and 0.00015 <= abs_cmd <= 0.00065:
+        self._observe_straight_oscillation(cmd_d, measured_curvature)
+        if same_sign:
+          self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_d, measured_curvature)
+
+  def _observe_straight_oscillation(self, cmd_d: float, meas: float) -> None:
+    err = meas - cmd_d
+    if abs(err) >= OSC_ERROR_AMP:
+      side = 1 if err > 0.0 else -1
+      if self._osc_side != 0 and side != self._osc_side and (self._t - self._osc_last_flip_t) >= OSC_MIN_SPACING_S:
+        self._osc_reversals.append(self._t)
+        self._osc_last_flip_t = self._t
+        self._osc_side = side
+      elif self._osc_side == 0:
+        self._osc_side = side
+        self._osc_last_flip_t = self._t
+
+    while self._osc_reversals and (self._t - self._osc_reversals[0]) > OSC_WINDOW_S:
+      self._osc_reversals.popleft()
+
+    spec = SPECS[KEY_HIGH_DAMPENING]
+    bucket = self._buckets[KEY_HIGH_DAMPENING]
+    if (
+      len(self._osc_reversals) >= OSC_MIN_REVERSALS
+      and self._t >= bucket.manual_grace_until
+      and (self._t - bucket.last_update_t) >= spec.cooldown_s
+    ):
+      self._step_factor(KEY_HIGH_DAMPENING, -spec.step)
+      self._osc_reversals.clear()
+      bucket.reset()
+
+  def _observe_gain_bucket(self, key: str, cmd_d: float, meas: float) -> None:
+    spec = SPECS[key]
+    bucket = self._buckets[key]
+    if self._t < bucket.manual_grace_until:
+      return
+    bucket.add(cmd_d, meas)
+    if bucket.count < spec.min_samples or bucket.sum_cmd_sq < spec.min_energy:
+      return
+    if (self._t - bucket.last_update_t) < spec.cooldown_s:
+      return
+
+    gain_ratio = bucket.sum_cmd_meas / bucket.sum_cmd_sq
+    bucket.reset()
+    if not math.isfinite(gain_ratio) or gain_ratio <= 0.25 or gain_ratio >= 4.0:
+      return
+    if spec.deadband_low <= gain_ratio <= spec.deadband_high:
+      return
+
+    # If gain_ratio < 1 (understeer), desired_scale = 1/gain_ratio > 1 -> nudge factor UP.
+    # If gain_ratio > 1 (oversteer), desired_scale = 1/gain_ratio < 1 -> nudge factor DOWN.
+    current = self._targets[key]
+    desired = current / gain_ratio
+    delta = LEARNING_RATE * (desired - current)
+    if abs(delta) < spec.step:
+      delta = math.copysign(spec.step, delta)
+    self._step_factor(key, delta)

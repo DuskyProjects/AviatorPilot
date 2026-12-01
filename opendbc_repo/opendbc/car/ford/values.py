@@ -6,6 +6,7 @@ from enum import Enum, IntFlag
 from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, uds
 from opendbc.car.lateral import CurvatureSteeringLimits
 from opendbc.car.structs import CarParams
+from opendbc.car.vin import is_valid_vin
 from opendbc.car.docs_definitions import CarFootnote, CarHarness, CarDocs, CarParts, Column
 from opendbc.car.fw_query_definitions import FwQueryConfig, LiveFwVersions, OfflineFwVersions, Request, StdQueries, p16
 
@@ -163,9 +164,15 @@ class CAR(Platforms):
   FORD_EXPLORER_MK6 = FordPlatformConfig(
     [
       FordCarDocs("Ford Explorer 2020-24", hybrid=True),  # Hybrid: Limited and Platinum only
-      FordCarDocs("Lincoln Aviator 2020-24", "Co-Pilot360 Plus", plug_in_hybrid=True),  # Hybrid: Grand Touring only
     ],
     CarSpecs(mass=2050, wheelbase=3.025, steerRatio=16.8),
+  )
+  LINCOLN_AVIATOR_MK2 = FordPlatformConfig(
+    [
+      FordCarDocs("Lincoln Aviator 2020-24", "Co-Pilot360 Plus", plug_in_hybrid=True),  # Hybrid: Grand Touring only
+    ],
+    # 2020 Lincoln Aviator Reserve AWD (3.0L TT V6, CD6 / U611): ~2220 kg curb weight, ~52/48 weight balance
+    CarSpecs(mass=2220, wheelbase=3.025, steerRatio=16.8, centerToFrontRatio=0.48),
   )
   FORD_EXPEDITION_MK4 = FordCANFDPlatformConfig(
     [FordCarDocs("Ford Expedition 2022-24", "Co-Pilot360 Assist 2.0", hybrid=False)],
@@ -278,6 +285,11 @@ def match_fw_to_car_fuzzy(live_fw_versions: LiveFwVersions, vin: str, offline_fw
 
     # If all live ECUs pass all checks for candidate, add it as a match
     if valid_expected_ecus.issubset(valid_found_ecus):
+      if is_valid_vin(vin):
+        if candidate == CAR.LINCOLN_AVIATOR_MK2 and not vin.startswith("5LM"):
+          continue
+        if candidate == CAR.FORD_EXPLORER_MK6 and vin.startswith("5LM"):
+          continue
       candidates.add(candidate)
 
   return candidates
@@ -353,6 +365,6 @@ DBC = CAR.create_dbc_map()
 # StarPilot's Ford families: openpilot longitudinal is an explicit choice on these, and AOL, the stock
 # cruise switch and the cluster/radar handling key off the family rather than a safety-param profile
 FORD_CLASSIC_CARS = frozenset({CAR.FORD_BRONCO_SPORT_MK1, CAR.FORD_ESCAPE_MK4, CAR.FORD_FOCUS_MK4,
-                               CAR.FORD_MAVERICK_MK1, CAR.FORD_EXPLORER_MK6})
+                               CAR.FORD_MAVERICK_MK1, CAR.FORD_EXPLORER_MK6, CAR.LINCOLN_AVIATOR_MK2})
 FORD_CANFD_CARS = frozenset({CAR.FORD_ESCAPE_MK4_5, CAR.FORD_EXPEDITION_MK4, CAR.FORD_F_150_MK14,
                              CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_RANGER_MK2, CAR.FORD_MUSTANG_MACH_E_MK1})

@@ -6,7 +6,7 @@ from openpilot.starpilot.saved_source import read_saved
 
 KEY = "FordPrefLateralControl"
 CHOICES = ("BluePilot Curvature", "BluePilot Angle", "StarPilot Controller")
-TUNED_CARS = frozenset((CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_EXPLORER_MK6))
+TUNED_CARS = frozenset((CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_EXPLORER_MK6, CAR.LINCOLN_AVIATOR_MK2))
 
 
 class FordController(IntEnum):

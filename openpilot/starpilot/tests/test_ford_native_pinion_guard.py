@@ -32,7 +32,7 @@ class LearnedGeometryInputs(StraightRoadInputs):
     return frame
 
 
-@pytest.mark.parametrize('car', [CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_EXPLORER_MK6, CAR.FORD_F_150_MK14])
+@pytest.mark.parametrize('car', [CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_EXPLORER_MK6, CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_F_150_MK14])
 @pytest.mark.parametrize('speed', [15., 30.])
 @pytest.mark.parametrize('sign', [-1., 1.])
 @pytest.mark.parametrize('ratio, refused', [(.85, False), (.5, True)])
@@ -109,7 +109,7 @@ def test_pinion_guard_preserves_host_and_native_bounds(car, speed, sign, ratio, 
     safety.set_safety_hooks(structs.CarParams.SafetyModel.noOutput, 0)
 
 
-@pytest.mark.parametrize('car', [CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_EXPLORER_MK6, CAR.FORD_F_150_MK14])
+@pytest.mark.parametrize('car', [CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_EXPLORER_MK6, CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_F_150_MK14])
 @pytest.mark.parametrize('speed', [15., 30.])
 @pytest.mark.parametrize('sign', [-1., 1.])
 @pytest.mark.parametrize('drifting,native_ahead', [(False, False), (True, False), (True, True)])
