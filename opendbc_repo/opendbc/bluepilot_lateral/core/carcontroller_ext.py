@@ -69,6 +69,8 @@ class InputTracker:
     self.model = None
     self.lp = None
     self.lateral_delay = 0.0
+    self._last_li = None
+    self._last_vm_params = None
 
     # BluePilot: steering-angle curvature measurement (bad-yaw-sensor workaround).
     # Mirrors the STEER_ANGLE_CURVATURE flag the safety firmware reads from
@@ -111,6 +113,9 @@ class InputTracker:
     both inner lane lines, 3+ probs/stds); anything else is ignored and the previous inputs are
     kept, exactly as a stale SubMaster message was. That also makes fuzzed or partial inputs
     safe: the producer's valid flag is necessary but not trusted on its own."""
+    if li is self._last_li:
+      return
+    self._last_li = li
     if li.valid and lateral_inputs_complete(li):
       self.model = ModelView(li)
       self.lp = VehicleParamsView(li)
@@ -119,7 +124,10 @@ class InputTracker:
     if self.lp is not None:
       x = max(self.lp.stiffnessFactor, 0.1)
       sr = max(self.lp.steerRatio, 0.1)
-      self.VM.update_params(x, sr)
+      vm_params = (x, sr)
+      if vm_params != self._last_vm_params:
+        self._last_vm_params = vm_params
+        self.VM.update_params(x, sr)
 
 
 class SharedLateralState:
@@ -150,17 +158,26 @@ class BluePilotLateral:
     self.lateral_uncertainty = 0.0  # from whichever strategy ran last, for status()
     # the panda only accepts 4-signal messages when this bit was set at init
     self.bp_lateral_allowed = bool(safety_param & FordSafetyFlagsSP.BP_LATERAL)
+    self._last_params_obj = None
+    self._last_angle_obj = None
 
   def update(self, inputs: LateralInputs, params: ParamStore, frame):
     """Every frame: take this frame's model / vehicle-parameter inputs and settings, both from the host
     (HOSTS.md). Returns whether BluePilot lateral is active."""
     self.frame = frame
     self.inputs.update(inputs)
-    self.curv.update_lateral_params(params)
-    self.angle.update_angle_params(params)
-    # One flag for every BP consumer (LatCtl dispatch, LKA angle-mode bits, mode reporting): the UI
-    # toggle, and the panda bit that was set at init. No 4-signal traffic to a stock-configured panda.
-    self.disable_BP_lat_UI = value(params, "disable_BP_lat_UI") or not self.bp_lateral_allowed
+    params_changed = (params is not self._last_params_obj) or (self.angle is not self._last_angle_obj)
+    if params_changed:
+      self._last_params_obj = params
+      self._last_angle_obj = self.angle
+      self.curv.update_lateral_params(params)
+      self.angle.update_angle_params(params)
+      # One flag for every BP consumer (LatCtl dispatch, LKA angle-mode bits, mode reporting): the UI
+      # toggle, and the panda bit that was set at init. No 4-signal traffic to a stock-configured panda.
+      self.disable_BP_lat_UI = value(params, "disable_BP_lat_UI") or not self.bp_lateral_allowed
+    elif getattr(self.angle, "autotuner", None) is not None and self.angle.autotuner.enabled:
+      # Keep live auto-tuned feel multipliers in sync without reparsing 26 static UTF-8 params at 100 Hz.
+      self.angle.sync_autotuned_factors()
     return not self.disable_BP_lat_UI
 
   def step_lateral(self, CC, CS, actuators, apply_curvature_last):

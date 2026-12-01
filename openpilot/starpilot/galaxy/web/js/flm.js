@@ -136,7 +136,7 @@ export const FlmPage = {
       if (this.isAviator) return (this.aviator ? this.aviator.autoLearnEnabled : this.preference?.enabled) ? 'ready' : 'muted'
       return this.preference?.enabled ? 'ready' : 'muted'
     },
-    isAviator() { return this.preference?.vehicle === 'LINCOLN_AVIATOR_MK2' || this.aviator?.isAviator === true },
+    isAviator() { return ['LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6'].includes(this.preference?.vehicle) || this.aviator?.isAviator === true },
     connectionState() {
       if (!this.choiceLive) return 'Waiting for vehicle status'
       if (this.preference.parked) return 'Parked'
@@ -394,7 +394,7 @@ export const FlmPage = {
         if (!validTrainingResults(value)) throw new Error("The device returned an unsupported training report.")
         if (this.report?.current?.details?.['Offroad assessment hash'] !== value.current?.details?.['Offroad assessment hash']) this.acceptedFindingNames = []
         this.report = value; this.error = ""; this.receivedAt = this.now = Date.now()
-        if (value?.preference?.vehicle === 'LINCOLN_AVIATOR_MK2') this.loadAviatorReview()
+        if (['LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6'].includes(value?.preference?.vehicle)) this.loadAviatorReview()
         clearTimeout(this.freshnessTimer)
         const age = value.current?.fresh ? value.current.ageSeconds * 1000 : 0
         this.freshnessTimer = setTimeout(() => { this.now = Date.now() }, Math.max(0, 2000 - age) + 1)

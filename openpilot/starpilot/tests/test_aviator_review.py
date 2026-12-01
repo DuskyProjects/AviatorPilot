@@ -127,6 +127,27 @@ class TestAviatorReview(unittest.TestCase):
       self.assertEqual(snap["vehicle"], "HYUNDAI_IONIQ_6")
       self.assertNotIn("sliders", snap)
 
+  def test_ford_explorer_mk6_cd6_is_recognized_with_explorer_label(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      params = _FakeParams({
+        "IsOffroad": True,
+        "FordPrefLateralControl": 3,
+        "FordPrefSteerAngleCurvature": True,
+      })
+      mgr = AviatorReviewManager(
+        params=params,
+        log_root=Path(tmp),
+        cache_path=Path(tmp) / "cache.json",
+        history_path=Path(tmp) / "history.jsonl",
+        vehicle_detector=lambda _p: (True, "FORD_EXPLORER_MK6", True, None),
+      )
+      snap = mgr.snapshot(allow_auto_scan=False)
+      self.assertTrue(snap["isAviator"])
+      self.assertEqual(snap["vehicle"], "FORD_EXPLORER_MK6")
+      self.assertEqual(snap["vehicleLabel"], "Ford Explorer MK6")
+      self.assertEqual(snap["platform"], "CD6")
+      self.assertEqual([s["key"] for s in snap["sliders"]], list(AUTOTUNE_KEYS))
+
   def test_slider_grid_snapping_and_reset_baseline(self):
     with tempfile.TemporaryDirectory() as tmp:
       params = _FakeParams({

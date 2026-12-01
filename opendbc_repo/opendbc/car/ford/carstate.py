@@ -7,7 +7,7 @@ from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.stock_cruise import FordStockCruiseButton
-from opendbc.car.ford.values import CAR, DBC, CarControllerParams, FordFlags
+from opendbc.car.ford.values import CAR, DBC, CarControllerParams, FordFlags, FORD_CD6_CARS
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.dashboard_speed_limit import Tracker as LimitTracker, ford_sign, parser_expiry
 
@@ -130,7 +130,7 @@ class CarState(CarStateBase):
         self.lat_ctl_lim_stat = int(trailer["LatCtlLim_D_Stat"])
         self.lat_ctl_ste_stat = int(trailer["LatCtlSte_D_Stat"])
         self.steer_drive_mode = int(trailer["SelDrvMdeSte_D_Stat"])
-        if self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2:
+        if self.CP.carFingerprint in FORD_CD6_CARS:
           # Classic CAN 0x417 LatCtlSte_D_Stat: 0=Inactive, 1=Available, 2=Active, 3=RampOut; >=4 is fault/denied
           ret.steerFaultTemporary |= self.lat_ctl_ste_stat not in (0, 1, 2, 3)
       if cp.ts_nanos["Lane_Assist_Data3_FD1"]["LaActAvail_D_Actl"] > 0:

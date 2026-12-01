@@ -8,7 +8,7 @@ from opendbc.car.ford import fordcan
 from opendbc.car.ford.aol import qualified as qualified_aol
 from opendbc.car.ford.stock_cruise import FordStockCruiseButton, qualified as stock_switch_qualified
 from opendbc.car.ford.aol import profile_word
-from opendbc.car.ford.values import CarControllerParams, FordFlags, CAR
+from opendbc.car.ford.values import CarControllerParams, FordFlags, CAR, FORD_CD6_CARS
 from opendbc.car.interfaces import CarControllerBase, V_CRUISE_MAX
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -33,8 +33,8 @@ def anti_overshoot(apply_curvature, apply_curvature_last, v_ego):
 def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *, standstill: bool, stopping: bool) -> float:
   if car_fingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 and not (standstill and stopping):
     return accel
-  if car_fingerprint == CAR.LINCOLN_AVIATOR_MK2 and not stopping:
-    # Drive 3 telemetry: Aviator 10R60 rolling creep is ~0.20 m/s^2 below 4.5 mph (not 0.60 below 6.7 mph).
+  if car_fingerprint in FORD_CD6_CARS and not stopping:
+    # Drive 3-4 telemetry: CD6 10R60 rolling creep is ~0.20 m/s^2 below 4.5 mph (not 0.60 below 6.7 mph).
     # Keeping rolling compensation gentle prevents early stops at 7-8 m and harsh 1-5 mph brake stabs,
     # while keeping full -0.60 m/s^2 when stopping==True for firm uphill standstill hold.
     creep_accel = np.interp(v_ego, [0.5, 2.0], [0.20, 0.])
@@ -49,7 +49,7 @@ def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *
 def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: float, car_fingerprint: str,
                           *, stopping: bool, standstill: bool, fcw: bool) -> tuple[float, float]:
   mild_braking = (
-    car_fingerprint in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.LINCOLN_AVIATOR_MK2) and
+    (car_fingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 or car_fingerprint in FORD_CD6_CARS) and
     -1.0 < gas < 0.0 and v_ego >= 5.0 and not (stopping or standstill or fcw)
   )
   if mild_braking:
@@ -131,8 +131,8 @@ class CarController(CarControllerBase):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
 
     ### lateral control ###
-    # send steer msg at 20Hz (100Hz for Lincoln Aviator MK2 with BluePilot lateral, matching MM074A)
-    bp_steer_step = 1 if (bp_active and self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2) else CarControllerParams.STEER_STEP
+    # send steer msg at 20Hz (100Hz for CD6 Lincoln Aviator MK2 & Ford Explorer MK6 with BluePilot lateral, matching MM074A)
+    bp_steer_step = 1 if (bp_active and self.CP.carFingerprint in FORD_CD6_CARS) else CarControllerParams.STEER_STEP
     if (self.frame % CarControllerParams.STEER_STEP) == 0 and self.CP.flags & FordFlags.LKA_STEERING:
       # Preserve the stock LMC heartbeat without requesting lateral action.
       can_sends.append(fordcan.create_lat_ctl_msg(self.packer, self.CAN, False, 0., 0., 0., 0.,
@@ -235,7 +235,7 @@ class CarController(CarControllerBase):
         accel_due_to_pitch = math.sin(CC.orientationNED[1]) * ACCELERATION_DUE_TO_GRAVITY
 
       accel_pitch_compensated = accel + accel_due_to_pitch
-      if self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2:
+      if self.CP.carFingerprint in FORD_CD6_CARS:
         # BluePilot 7.1 highway following smoother (50 mph engage / 45 mph release):
         # Eliminates gas-brake rubber-banding behind highway traffic while preserving downhill braking.
         v_mph = CS.out.vEgo * 2.23694
@@ -322,7 +322,7 @@ class CarController(CarControllerBase):
       if (self.frame % CarControllerParams.LKAS_UI_STEP) == 0 or send_ui:
         can_sends.append(fordcan.create_lkas_ui_msg(
           self.packer, self.CAN, main_on, ui_enabled, steer_alert, hud_control, CS.lkas_status_stock_values,
-          bp_per_line=(self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2),
+          bp_per_line=(self.CP.carFingerprint in FORD_CD6_CARS),
         ))
 
       # send acc ui msg at 5Hz or if ui state changes

@@ -121,8 +121,8 @@ class FordBluePilotFeature:
 
     tuning = TUNING_BY_KEY[key]
     current_mode = self.mode()
-    # Lincoln Aviator unlocks angle feel factors under StarPilot Controller (mode 2) as well as BluePilot Angle (mode 1).
-    aviator_sp_tuning = (capability[0] == "LINCOLN_AVIATOR_MK2" and current_mode == 2 and tuning.mode == ANGLE)
+    # CD6 (Lincoln Aviator MK2 & Ford Explorer MK6) unlocks angle feel factors under StarPilot Controller (mode 2) as well as BluePilot Angle (mode 1).
+    aviator_sp_tuning = (capability[0] in ("LINCOLN_AVIATOR_MK2", "FORD_EXPLORER_MK6") and current_mode == 2 and tuning.mode == ANGLE)
     if tuning.mode != current_mode and not aviator_sp_tuning:
       return None
     needs = next((TUNING_BY_KEY[need].label for need in tuning.needs if self.read(need)[0] != 1.0), None)

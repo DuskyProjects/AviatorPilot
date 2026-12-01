@@ -121,7 +121,7 @@ def test_current_shadow_prevents_coincident_native_refusal_without_extra_packets
   assert previous == [(30, address)]
   assert not current, current
   assert Counter(traffic) == Counter(old_traffic)
-  coincident = 3 if identity == CAR.LINCOLN_AVIATOR_MK2 else 15
+  coincident = 3 if identity in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_EXPLORER_MK6) else 15
   assert changes and all(frame % coincident == 0 for frame in changes)
 
 

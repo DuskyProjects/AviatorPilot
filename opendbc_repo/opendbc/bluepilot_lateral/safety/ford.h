@@ -14,7 +14,7 @@
 
 bool ford_bp_lateral = false;  // SP safety-param bit 5: BP 4-signal lateral checks instead of stock
 bool ford_bp_pinion_curvature = false;
-bool ford_bp_100hz = false;    // LINCOLN_AVIATOR_MK2 (index 13): 100 Hz 0x3D3 cadence & 0x07E checksum
+bool ford_bp_100hz = false;    // CD6 (Explorer idx 5 & Aviator idx 13): 100 Hz 0x3D3 cadence & 0x07E checksum
 const AngleSteeringParams *ford_bp_pinion_params = &ford_pinion_geometry[0];
 
 // BluePilot: per-platform geometry for pinion-angle -> curvature conversion (the optional
@@ -447,7 +447,8 @@ static inline bool ford_bp_init(uint16_t param_sp) {
   }
   ford_bp_pinion_curvature = pinion_enabled;
   ford_bp_pinion_params = pinion_enabled ? &ford_pinion_geometry[pinion_geometry_index] : &ford_pinion_geometry[0];
-  ford_bp_100hz = ford_bp_lateral && (pinion_geometry_index == FORD_PINION_GEOMETRY_AVIATOR_IDX);
+  ford_bp_100hz = ford_bp_lateral && ((pinion_geometry_index == FORD_PINION_GEOMETRY_AVIATOR_IDX) ||
+                                      (pinion_geometry_index == FORD_PINION_GEOMETRY_EXPLORER_IDX));
 
   // start from a clean BP lateral state, as set_safety_hooks does for upstream's (desired_angle_last
   // etc.), so a re-init never checks against a previous session's commands. The angle-mode flag is

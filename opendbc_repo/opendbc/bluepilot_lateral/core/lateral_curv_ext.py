@@ -25,7 +25,10 @@ from ...car.common.pid import PIDController
 from ...car import ACCELERATION_DUE_TO_GRAVITY
 from ...car.lateral import ISO_LATERAL_ACCEL, apply_std_steer_angle_limits
 from ...car.ford.values import CarControllerParams, FordFlags
-from .values_ext import BP_ANGLE_LIMITS, BP_ANGLE_LIMITS_100HZ, CURVATURE_MAX, LANE_CHANGE_FACTOR_BP, LANE_CHANGE_FACTOR_LOW
+from .values_ext import (
+  ANGLE_GAIN_LINCOLN_AVIATOR_CARS, BP_ANGLE_LIMITS, BP_ANGLE_LIMITS_100HZ, CURVATURE_MAX,
+  LANE_CHANGE_FACTOR_BP, LANE_CHANGE_FACTOR_LOW,
+)
 from .values_ext import MODEL_T_IDXS
 from ..params.manifest import default, value
 
@@ -84,7 +87,7 @@ def apply_ford_curvature_limits_ext(apply_curvature, apply_curvature_last, curre
     max_curvature = abs(current_curvature) + CarControllerParams.CURVATURE_ERROR
 
   # Curvature rate limit after driver torque limit (same inputs/order as apply_ford_curvature_limits)
-  angle_limits = BP_ANGLE_LIMITS_100HZ if getattr(CP, 'carFingerprint', '') == 'LINCOLN_AVIATOR_MK2' else BP_ANGLE_LIMITS
+  angle_limits = BP_ANGLE_LIMITS_100HZ if getattr(CP, 'carFingerprint', '') in ANGLE_GAIN_LINCOLN_AVIATOR_CARS else BP_ANGLE_LIMITS
   apply_curvature_before_std = apply_curvature
   apply_curvature = apply_std_steer_angle_limits(apply_curvature_before_std, apply_curvature_last, v_ego_raw,
                                                   steering_angle, lat_active, angle_limits)
@@ -213,7 +216,7 @@ class LateralCurvExt:
     ramp_type = 2
     lateralUncertainty = 0.0
     curvature_deviation_limited = False
-    is_aviator = getattr(CP, 'carFingerprint', '') == 'LINCOLN_AVIATOR_MK2'
+    is_aviator = getattr(CP, 'carFingerprint', '') in ANGLE_GAIN_LINCOLN_AVIATOR_CARS
     steer_dt = 0.01 if is_aviator else 0.05
     cadence_scale = 0.2 if is_aviator else 1.0
     angle_limits = BP_ANGLE_LIMITS_100HZ if is_aviator else BP_ANGLE_LIMITS

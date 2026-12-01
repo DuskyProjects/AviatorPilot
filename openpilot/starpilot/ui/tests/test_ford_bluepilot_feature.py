@@ -256,7 +256,7 @@ def test_vehicle_defaults_and_explicit_controller_choices(tmp_path, car, default
     settings = reader.read_settings()
     assert reader.controller_choice == choice
     assert next(p.value for p in settings if p.key == MODE) == vendor_mode
-  if car == CAR.LINCOLN_AVIATOR_MK2:
+  if car in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_EXPLORER_MK6):
     assert {k for k in rows(o) if k.endswith('_ang')} == {
       'FordLowSpeedFactor_ang', 'FordHighSpeedFactor_ang',
       'FordHighSpeedDampening_ang', 'lane_change_factor_high_ang',

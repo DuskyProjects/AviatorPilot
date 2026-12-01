@@ -137,5 +137,11 @@ class TestFordBPAviator100HzC3ClothoidSafety(BPFordTestCase):
     self.assertFalse(self.tx(self._c3_msg(True, 20, path_angle=0.0, curvature=0.001)))
 
 
+class TestFordBPExplorer100HzC3ClothoidSafety(TestFordBPAviator100HzC3ClothoidSafety):
+  """AviatorPilot CD6 parity: compiled-C libsafety tests for 100 Hz Ford Explorer MK6 (index 5) c3."""
+  # BP_LATERAL (32) | STEER_ANGLE_CURVATURE (1) | (5 << 1) = 43
+  PARAM_SP = 32 | 1 | (5 << 1)
+
+
 if __name__ == "__main__":
   unittest.main()

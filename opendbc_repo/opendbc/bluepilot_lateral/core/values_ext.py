@@ -89,9 +89,9 @@ def ford_safety_param(CP: structs.CarParams, params_dict: dict[str, str]) -> int
     steer_angle_curvature = bp_lateral and startup_value(params_dict, "FordPrefSteerAngleCurvature")
     if steer_angle_curvature and geometry_index is not None:
       bits |= FordSafetyFlagsSP.STEER_ANGLE_CURVATURE | (geometry_index << FORD_PINION_GEOMETRY_SHIFT)
-    elif bp_lateral and CP.carFingerprint == "LINCOLN_AVIATOR_MK2" and geometry_index is not None:
-      # Encode Aviator's geometry index without STEER_ANGLE_CURVATURE so Panda activates 100 Hz 0x3D3 limits
-      # while keeping stock yaw curvature unless FordPrefSteerAngleCurvature is enabled.
+    elif bp_lateral and CP.carFingerprint in FORD_CD6_CARS and geometry_index is not None:
+      # Encode CD6 geometry index (Explorer=5, Aviator=13) without STEER_ANGLE_CURVATURE so Panda
+      # activates 100 Hz 0x3D3 limits while keeping stock yaw curvature unless pinion mode is enabled.
       bits |= geometry_index << FORD_PINION_GEOMETRY_SHIFT
   return bits
 
@@ -153,8 +153,12 @@ ANGLE_GAIN_CAN = (1.00, 1.15)
 ANGLE_GAIN_CANFD_BOF = (0.95, 0.95)
 # CAN-FD unibody SUVs (Mustang Mach-E, Escape MK4.5)
 ANGLE_GAIN_CANFD_SUV = (1.00, 1.05)
-# Lincoln Aviator (CD6 / U611 Reserve AWD, Classic CAN)
+# CD6 RWD/AWD platform (Lincoln Aviator MK2 / U611 & Ford Explorer MK6 / U625, Classic CAN)
 ANGLE_GAIN_LINCOLN_AVIATOR = (1.00, 1.15)
+FORD_CD6_CARS = frozenset({
+  "LINCOLN_AVIATOR_MK2",
+  "FORD_EXPLORER_MK6",
+})
 
 ANGLE_GAIN_CANFD_BOF_CARS = frozenset({
   "FORD_F_150_MK14",
@@ -166,6 +170,4 @@ ANGLE_GAIN_CANFD_SUV_CARS = frozenset({
   "FORD_MUSTANG_MACH_E_MK1",
   "FORD_ESCAPE_MK4_5",
 })
-ANGLE_GAIN_LINCOLN_AVIATOR_CARS = frozenset({
-  "LINCOLN_AVIATOR_MK2",
-})
+ANGLE_GAIN_LINCOLN_AVIATOR_CARS = FORD_CD6_CARS

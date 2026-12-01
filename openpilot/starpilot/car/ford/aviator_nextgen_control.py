@@ -96,10 +96,10 @@ class AviatorPlantConfig:
   F_r(s) tau_r=0.36 s guarantees zero overshoot on BOTH Drive 3's fast 100 Hz ramp and slower
   high-dead-time regimes across +-120 ms delay x +-25% gain uncertainty.
   """
-  # Speed-scheduled FOPDT plant model breakpoints (m/s): 22, 34, 49, 67 mph
-  speed_bp_mps: tuple[float, ...] = (10.0, 15.0, 22.0, 30.0)
-  dead_time_s: tuple[float, ...] = (0.22, 0.22, 0.20, 0.18)
-  tau_s: tuple[float, ...] = (0.18, 0.18, 0.20, 0.20)
+  # Speed-scheduled FOPDT plant model breakpoints (m/s): 13, 22, 34, 49, 67 mph
+  speed_bp_mps: tuple[float, ...] = (6.0, 10.0, 15.0, 22.0, 30.0)
+  dead_time_s: tuple[float, ...] = (0.24, 0.22, 0.22, 0.20, 0.18)
+  tau_s: tuple[float, ...] = (0.20, 0.18, 0.18, 0.20, 0.20)
   # Blend weight on live lagd lateralDelay (clamped within +-0.08 s of nominal schedule)
   lagd_blend: float = 0.35
   lagd_max_dev_s: float = 0.08
@@ -115,7 +115,7 @@ class AviatorPlantConfig:
   smith_max_rel_corr: float = 0.28    # max +-28% of |kappa_cmd| in clean curves
   smith_straight_floor: float = 0.0   # strictly 0 on dead straights (zero interference with LaneCentering)
   smith_max_dist_est: float = 0.0022
-  smith_min_speed_mps: float = 9.5
+  smith_min_speed_mps: float = 5.5    # Active down to ~12.3 mph to eliminate low-speed city corner understeer
   smith_straight_kappa_lo: float = 0.00050
   smith_straight_kappa_hi: float = 0.00110
   smith_straight_authority: float = 0.0
@@ -130,7 +130,7 @@ class AviatorPlantConfig:
   preview_deadzone: float = 0.00015   # rad/m straightaway noise floor
   preview_max_abs: float = 0.00070    # rad/m hard clamp
   preview_lpf_tau_s: float = 0.05     # smooths 20 Hz model updates at 100 Hz
-  preview_min_speed_mps: float = 8.0
+  preview_min_speed_mps: float = 6.0  # Active down to ~13.4 mph for crisp low-speed city turn-in
   preview_apex_taper_lo: float = 0.008
   preview_apex_taper_hi: float = 0.014
   # Preserve 100% derivative phase lead on straights (when preview_delta==0) to protect 0.20 Hz
@@ -163,7 +163,7 @@ class AviatorPlantConfig:
   c3_max_abs: float = 0.00035         # 1400 CAN units (< 1600 Panda ceiling)
   c3_soft_roc_100hz: float = 0.000008  # 32 CAN units / 10ms (< 40 Panda ceiling)
   c3_lpf_tau_s: float = 0.08
-  c3_min_speed_mps: float = 8.0
+  c3_min_speed_mps: float = 6.0       # Active down to ~13.4 mph for low-speed clothoid turn-in
 
 
 DEFAULT_AVIATOR_PLANT_CONFIG = AviatorPlantConfig()

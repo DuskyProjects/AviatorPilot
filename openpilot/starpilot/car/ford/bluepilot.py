@@ -15,7 +15,7 @@ from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.car.ford.aviator_autotune import AUTOTUNE_KEYS, KEY_LANE_STRENGTH, format_param
 from openpilot.starpilot.lateral.learning_preferences import read_preference as read_learning_preference
 
-from opendbc.bluepilot_lateral.core.values_ext import BP_LATERAL_PARAMS
+from opendbc.bluepilot_lateral.core.values_ext import BP_LATERAL_PARAMS, FORD_CD6_CARS
 from opendbc.bluepilot_lateral.hosts.starpilot.lateral import BluePilotLateral, FrameInputs
 from opendbc.bluepilot_lateral.core.lateral_curv_ext import PrimaryLateralControl, MAX_LATERAL_ACCEL
 from opendbc.bluepilot_lateral.core.values_ext import BP_ANGLE_LIMITS, BP_ANGLE_LIMITS_100HZ
@@ -29,6 +29,13 @@ from opendbc.car.vehicle_model import calc_slip_factor
 from opendbc.bluepilot_lateral.core.carcontroller_ext import pinion_vehicle_model
 from opendbc.car.lateral import ISO_LATERAL_ACCEL
 from openpilot.starpilot.car.ford.controller_selection import FordController, read_controller
+
+_F32_0_1 = np.float32(0.1)
+_F32_1600 = np.float32(1600.0)
+_F32_DEG2RAD = np.float32(math.pi / 180.0)
+_F32_50000 = np.float32(50000.0)
+_F32_1000 = np.float32(1000.0)
+_F32_0_01_KPH_TO_MS = np.float32(0.01 / 3.6)
 
 if TYPE_CHECKING:
   from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
@@ -138,7 +145,7 @@ class BluePilotInputs:
     self.pending_settings = (self.controller_choice, self.settings)
 
   def _is_aviator(self) -> bool:
-    return self.cp is not None and str(getattr(self.cp, "carFingerprint", "")) == "LINCOLN_AVIATOR_MK2"
+    return self.cp is not None and str(getattr(self.cp, "carFingerprint", "")) in FORD_CD6_CARS
 
   def _read_auto_learn_enabled(self) -> bool:
     if not self._is_aviator():
@@ -310,34 +317,41 @@ class FordBluePilotController(BluePilotLateral):
     self.native_pinion_model = pinion_vehicle_model(CP) if self.inputs.bp_pinion_curvature_enabled else None
     self.native_pinion_slip = (np.float32(calc_slip_factor(self.native_pinion_model))
                                if self.native_pinion_model is not None else np.float32(0.))
+    self._native_pinion_l = np.float32(self.native_pinion_model.l) if self.native_pinion_model is not None else np.float32(1.0)
+    self._native_pinion_sr = np.float32(self.native_pinion_model.sR) if self.native_pinion_model is not None else np.float32(1.0)
 
   def observe_can(self, can_list):
     # Match Panda's receive order: yaw can precede the new speed in the same batch.
+    main_bus = self.CAN.main
+    has_pinion = self.native_pinion_model is not None
+    pinion_slip = self.native_pinion_slip
+    pinion_l = float(self._native_pinion_l)
+    pinion_sr = self._native_pinion_sr
     for _, batch in can_list:
       for address, data, bus in batch:
-        if bus != self.CAN.main or len(data) != 8:
+        if bus != main_bus or len(data) != 8:
           continue
         if address == 0x415 and data[2] >> 6 == 3:
           speed = np.float32(((data[0] << 8) | data[1]) * .01 * (1. / 3.6))
-          self.measured_speed = math.floor(float(np.float32(speed * 1000.)) + .5)
+          self.measured_speed = math.floor(float(np.float32(speed * _F32_1000)) + .5)
           self.speed_history.append(self.measured_speed)
-        elif address == 0x7E and self.native_pinion_model is not None:
+        elif address == 0x7E and has_pinion:
           # Mirror the fixed native pinion geometry, before live ratio/roll corrections.
           raw_angle = ((data[2] & 0x7F) << 8) | data[3]
-          angle = np.float32(np.float32(raw_angle) * np.float32(.1) - np.float32(1600.))
-          radians = np.float32(angle * np.float32(math.pi / 180.))
-          speed = np.float32(max(self.measured_speed / 1000., .1))
-          slip_speed = np.float32(self.native_pinion_slip * np.float32(speed * speed))
-          factor = np.float32(1. / (1. - float(slip_speed)) / float(np.float32(self.native_pinion_model.l)))
-          curvature = np.float32(np.float32(radians * factor) / np.float32(self.native_pinion_model.sR))
-          raw = float(np.float32(curvature * np.float32(50000.)))
+          angle = np.float32(np.float32(raw_angle) * _F32_0_1 - _F32_1600)
+          radians = np.float32(angle * _F32_DEG2RAD)
+          speed = np.float32(max(self.measured_speed * 0.001, .1))
+          slip_speed = np.float32(pinion_slip * np.float32(speed * speed))
+          factor = np.float32(1. / (1. - float(slip_speed)) / pinion_l)
+          curvature = np.float32(np.float32(radians * factor) / pinion_sr)
+          raw = float(np.float32(curvature * _F32_50000))
           self.measured_history.append(math.floor(raw + .5) if raw >= 0 else math.ceil(raw - .5))
           self.measured_seen = True
         elif address == 0x91 and (data[6] >> 4) & 3 == 3 and not self.inputs.bp_pinion_curvature_enabled:
           yaw = np.float32(((data[2] << 8) | data[3]) * .0002 - 6.5)
-          speed = np.float32(self.measured_speed / 1000.)
+          speed = np.float32(self.measured_speed * 0.001)
           curvature = np.float32(yaw / max(speed, np.float32(.1)))
-          raw = float(np.float32(curvature * 50000.))
+          raw = float(np.float32(curvature * _F32_50000))
           self.measured_history.append(math.floor(raw + .5) if raw >= 0 else math.ceil(raw - .5))
           self.measured_seen = True
 
@@ -412,7 +426,7 @@ class FordBluePilotController(BluePilotLateral):
     if not self.CP.flags & (FordFlags.CANFD | FordFlags.NEW_PORT) and qualified_aol(self.CP, marked_only=True) and not self.lateral_active:
       # Inactive classic steering returns display ownership to the camera.
       frames = [(a, d, b) for a, d, b in frames if b != self.CAN.main or not quiet_cluster_display(a, d)]
-    steer_step = 1 if self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2 else CarControllerParams.STEER_STEP
+    steer_step = 1 if self.CP.carFingerprint in FORD_CD6_CARS else CarControllerParams.STEER_STEP
     if (not self.starpilot_selected or self.curv.primary_lateral_control != PrimaryLateralControl.angle or
         self.frame % steer_step or self.frame % CarControllerParams.LKA_STEP):
       return frames
@@ -464,7 +478,7 @@ class FordBluePilotController(BluePilotLateral):
             packets[index] = create_lat_ctl_msg(self.packer, self.CAN, True, 3, 1, 0., 0., 0., 0.)
           return packets, 0.
       return packets, applied
-    angle_limits = BP_ANGLE_LIMITS_100HZ if self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2 else BP_ANGLE_LIMITS
+    angle_limits = BP_ANGLE_LIMITS_100HZ if self.CP.carFingerprint in FORD_CD6_CARS else BP_ANGLE_LIMITS
     delta = float(np.interp(state.vEgoRaw, *angle_limits.ANGLE_RATE_LIMIT_DOWN))
     # Rejoin the measured band with the library's existing unwind rate.
     target = float(np.clip(applied, low, high))

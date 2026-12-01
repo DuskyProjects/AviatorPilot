@@ -248,6 +248,111 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     self.assertEqual(list(cp.longitudinalTuning.kiBP), [22.0, 32.0])
     self.assertEqual([round(v, 3) for v in cp.longitudinalTuning.kiV], [0.35, 0.48])
 
+  def test_ford_explorer_mk6_has_full_cd6_parity_while_preserving_vehicle_specs(self):
+    from opendbc.bluepilot_lateral.core.values_ext import (
+      ANGLE_GAIN_LINCOLN_AVIATOR_CARS, FORD_CD6_CARS, FORD_PINION_GEOMETRY_INDEX,
+      FordSafetyFlagsSP, ford_safety_param,
+    )
+    from opendbc.car.ford.carcontroller import apply_creep_compensation
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR
+
+    self.assertIn(CAR.FORD_EXPLORER_MK6, FORD_CD6_CARS)
+    self.assertIn(CAR.LINCOLN_AVIATOR_MK2, FORD_CD6_CARS)
+    self.assertIn("FORD_EXPLORER_MK6", ANGLE_GAIN_LINCOLN_AVIATOR_CARS)
+
+    fp = {b: {} for b in range(7)}
+    fp[0][0x5A] = 8
+    cp_exp = CarInterface.get_params(CAR.FORD_EXPLORER_MK6, fp, [], True, False, False)
+    cp_avi = CarInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp, [], True, False, False)
+
+    # Shared CD6 control parameters (identical Nexteer T3T6 PSCM + 10R60 transmission)
+    self.assertAlmostEqual(cp_exp.steerActuatorDelay, 0.24, places=3)
+    self.assertEqual(list(cp_exp.longitudinalTuning.kiBP), [22.0, 32.0])
+    self.assertEqual([round(v, 3) for v in cp_exp.longitudinalTuning.kiV], [0.35, 0.48])
+    self.assertAlmostEqual(
+      apply_creep_compensation(-0.01, 0.80, CAR.FORD_EXPLORER_MK6, standstill=False, stopping=False),
+      apply_creep_compensation(-0.01, 0.80, CAR.LINCOLN_AVIATOR_MK2, standstill=False, stopping=False),
+      places=4,
+    )
+
+    # Genuine vehicle-specific physical differences preserved (mass, CoG, Panda pinion index)
+    self.assertLess(cp_exp.mass, cp_avi.mass)
+    self.assertAlmostEqual(cp_exp.centerToFront / cp_exp.wheelbase, 0.44, places=3)
+    self.assertAlmostEqual(cp_avi.centerToFront / cp_avi.wheelbase, 0.48, places=3)
+
+    # Both encode their geometry index into Panda SP safety param even when pinion mode is off (100 Hz active)
+    sp_exp = ford_safety_param(cp_exp, {"disable_BP_lat_UI": "0", "FordPrefSteerAngleCurvature": "0"})
+    self.assertEqual(sp_exp, FordSafetyFlagsSP.BP_LATERAL | (FORD_PINION_GEOMETRY_INDEX["FORD_EXPLORER_MK6"] << 1))
+    sp_avi = ford_safety_param(cp_avi, {"disable_BP_lat_UI": "0", "FordPrefSteerAngleCurvature": "0"})
+    self.assertEqual(sp_avi, FordSafetyFlagsSP.BP_LATERAL | (FORD_PINION_GEOMETRY_INDEX["LINCOLN_AVIATOR_MK2"] << 1))
+
+  def test_cd6_low_speed_pscm_veff_floor_and_proactive_handoff_blip(self):
+    from types import SimpleNamespace
+    from opendbc.bluepilot_lateral.core.carcontroller_ext import SharedLateralState
+    from opendbc.bluepilot_lateral.host_types import MODEL_T_IDXS
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+
+    def make_ctrl(fp_name: str):
+      cp = SimpleNamespace(carFingerprint=fp_name, steerRatio=16.8, wheelbase=3.025)
+      model = SimpleNamespace(
+        orientationRate=SimpleNamespace(z=[0.0] * len(MODEL_T_IDXS)),
+        position=SimpleNamespace(x=[float(i) for i in range(len(MODEL_T_IDXS))]),
+        laneLines=[SimpleNamespace(y=[0.0]), SimpleNamespace(y=[1.8]), SimpleNamespace(y=[-1.8])],
+        laneLineProbs=[0.0, 0.9, 0.9],
+        meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
+      )
+      inputs = SimpleNamespace(
+        model=model, lp=SimpleNamespace(steerRatio=16.8), lateral_delay=0.40,
+        get_current_curvature=lambda _cs: 0.0,
+      )
+      ctrl = StarPilotFordController(cp, inputs, SharedLateralState())
+      ctrl.use_nextgen_control = False
+      ctrl.micro_trim = None
+      return ctrl
+
+    def make_cs(v_ego: float, pressed: bool = False):
+      return SimpleNamespace(
+        out=SimpleNamespace(
+          vEgoRaw=v_ego, aEgo=0.0, steeringAngleDeg=0.0, steeringTorque=0.0,
+          steeringPressed=pressed, canValid=True, canTimeout=False,
+          steerFaultTemporary=False, steerFaultPermanent=False, vehicleSensorsInvalid=False,
+        ),
+        lat_ctl_lim_stat=0, lat_ctl_ste_stat=2, lat_ctl_telemetry_seen=True,
+        eps_current_amps=1.0, chassis_drive_mode=0,
+      )
+
+    cc = SimpleNamespace(latActive=True)
+    # 1. Low-speed PSCM floor lifts 15 mph (6.7 m/s) curve path_angle vs naive v_ego while keeping 18 m/s unchanged
+    for fp_name in ("LINCOLN_AVIATOR_MK2", "FORD_EXPLORER_MK6"):
+      ctrl = make_ctrl(fp_name)
+      cs_low = make_cs(6.7)
+      act = SimpleNamespace(curvature=0.005)
+      # Ramp through soft ROC for 20 ticks (0.20 s) so path_angle settles to steady output
+      res = None
+      for _ in range(20):
+        res = ctrl.update_angle_strategy(cc, cs_low, act)
+      # Naive v_ego=6.7 * 0.005 * 1.41 = 0.047 rad; with CD6 v_eff=12.43, path_angle >= 0.080 rad
+      self.assertGreater(res.path_angle, 0.080, f"{fp_name} low-speed path_angle too weak")
+      self.assertLess(res.path_angle, 0.120)
+
+    # 2. Proactive post-press handoff blip fires on falling edge of >=0.5 s press while straight
+    ctrl = make_ctrl("FORD_EXPLORER_MK6")
+    act_zero = SimpleNamespace(curvature=0.0)
+    for _ in range(55):  # 0.55 s sustained press @ 100 Hz
+      ctrl.update_angle_strategy(cc, make_cs(12.0, pressed=True), act_zero)
+    self.assertFalse(ctrl.angle_stall_blip_active)
+    # Release press: proactive 300 ms mode-0 PSCM reset pulse activates immediately
+    res_rel = ctrl.update_angle_strategy(cc, make_cs(12.0, pressed=False), act_zero)
+    self.assertTrue(ctrl.angle_stall_blip_active)
+    self.assertEqual(res_rel.path_angle, 0.0)
+    # Run through remaining 29 blip frames -> next frame uses ramp_type=3 (Immediate)
+    for _ in range(29):
+      ctrl.update_angle_strategy(cc, make_cs(12.0, pressed=False), act_zero)
+    res_rec = ctrl.update_angle_strategy(cc, make_cs(12.0, pressed=False), SimpleNamespace(curvature=0.001))
+    self.assertFalse(ctrl.angle_stall_blip_active)
+    self.assertEqual(res_rec.ramp_type, 3)
+
 
 if __name__ == "__main__":
   unittest.main()

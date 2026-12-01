@@ -33,8 +33,14 @@ def params_from_frame(frame_inputs: FrameInputs) -> ParamStore:
 class BluePilotLateral(carcontroller_ext.BluePilotLateral):
   def __init__(self, CP, packer, CAN):
     super().__init__(CP, bp_safety_param(CP), packer, CAN)
+    self._cached_params_list = None
+    self._cached_param_store = None
 
   def update(self, frame_inputs: FrameInputs, frame):
     """Every frame: the inputs and settings StarPilot's openpilot side put in frame_inputs. Returns whether
     BluePilot lateral is active."""
-    return super().update(frame_inputs.lateralInputs, params_from_frame(frame_inputs), frame)
+    plist = frame_inputs.params
+    if plist is not self._cached_params_list:
+      self._cached_params_list = plist
+      self._cached_param_store = params_from_frame(frame_inputs)
+    return super().update(frame_inputs.lateralInputs, self._cached_param_store, frame)

@@ -87,9 +87,10 @@ export const AviatorReviewPanel = {
       if ((h.steerFaults || 0) > 0 || (h.pandaFaults || 0) > 0 || (h.lagAlerts || 0) > 0) return "review"
       return this.data?.autoLearnEnabled ? "saved" : "neutral"
     },
+    vehicleName() { return this.data?.vehicleLabel || "CD6" },
     heroTitle() {
-      if (!this.data) return "Loading Aviator angle review…"
-      if (this.scan?.active && !this.review) return "Scanning your latest Aviator drive…"
+      if (!this.data) return "Loading CD6 angle review…"
+      if (this.scan?.active && !this.review) return `Scanning your latest ${this.vehicleName} drive…`
       if (!this.review) return this.data.autoLearnEnabled ? "Angle Auto-Tune active" : "Angle Auto-Tune ready"
       const h = this.review.health || {}
       const totalFaults = (h.steerFaults || 0) + (h.pandaFaults || 0)
@@ -97,10 +98,10 @@ export const AviatorReviewPanel = {
       if (this.review.curves?.trackingPct != null) {
         return `Angle steering healthy · ${this.review.curves.trackingPct.toFixed(1)}% curve match`
       }
-      return "Latest Aviator drive reviewed"
+      return `Latest ${this.vehicleName} drive reviewed`
     },
     heroDescription() {
-      if (!this.data) return "Reading Lincoln Aviator angle parameters and cached drive telemetry."
+      if (!this.data) return "Reading CD6 angle parameters and cached drive telemetry."
       const mode = this.data.controller?.mode || "StarPilot Angle (100 Hz)"
       const autoText = this.data.autoLearnEnabled ? "Continuous Angle Auto-Learn is on" : "Angle Auto-Learn is off"
       if (!this.review) {
@@ -385,12 +386,12 @@ export const AviatorReviewPanel = {
         <div class="gx-aviator__reset-row">
           <p class="gx-tuner__caption">Manual edits pause Auto-Learn on that parameter for 60 s so your choice always sticks.</p>
           <button type="button" class="gx-btn gx-btn--tonal" :disabled="!parked || resetting || data?.allAtBaseline" @click="resetConfirm = true">
-            <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>Reset to Aviator Baseline
+            <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>Reset to CD6 Baseline
           </button>
         </div>
       </section>
 
-      <GxNotice v-if="data && !parked">Sliders are locked while driving. Park to edit your Aviator tune.</GxNotice>
+      <GxNotice v-if="data && !parked">Sliders are locked while driving. Park to edit your {{ vehicleName }} tune.</GxNotice>
 
       <section class="gx-card gx-tuner__section" aria-label="Aviator angle tuning sliders">
         <div class="gx-tuner__section-heading">

@@ -7,7 +7,7 @@ from opendbc.car.ford.carcontroller import CarController
 from opendbc.car.ford.carstate import CarState
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.radar_interface import RadarInterface
-from opendbc.car.ford.values import CarControllerParams, DBC, Ecu, FordFlags, RADAR, FordSafetyFlags, CAR, FORD_CANFD_CARS, FORD_CLASSIC_CARS
+from opendbc.car.ford.values import CarControllerParams, DBC, Ecu, FordFlags, RADAR, FordSafetyFlags, CAR, FORD_CANFD_CARS, FORD_CLASSIC_CARS, FORD_CD6_CARS
 from opendbc.car.interfaces import CarInterfaceBase
 
 TransmissionType = structs.CarParams.TransmissionType
@@ -36,8 +36,9 @@ class CarInterface(CarInterfaceBase):
     ret.steerControlType = structs.CarParams.SteerControlType.angle
     if ret.flags & FordFlags.LKA_STEERING:
       ret.steerActuatorDelay = 0.05
-    elif candidate == CAR.LINCOLN_AVIATOR_MK2:
-      # System-ID on 64 min of real CD6 logs: 0.40s highway / 0.46s city total delay (lagd adds +0.20s -> 0.44s)
+    elif candidate in FORD_CD6_CARS:
+      # System-ID on CD6 (Lincoln Aviator MK2 / Ford Explorer MK6, shared Nexteer T3T6 PSCM):
+      # 0.40s highway / 0.46s city total delay (lagd adds +0.20s -> 0.44s)
       ret.steerActuatorDelay = 0.24
     else:
       ret.steerActuatorDelay = 0.22
@@ -47,10 +48,10 @@ class CarInterface(CarInterfaceBase):
     ret.longitudinalTuning.kiBP = [0.]
     if candidate == CAR.FORD_MUSTANG_MACH_E_MK1:
       ret.longitudinalTuning.kiV = [0.3]
-    elif candidate == CAR.LINCOLN_AVIATOR_MK2:
-      # 3.0L TT V6 + 10R60 10-speed Reserve AWD: keep Drive 1's smooth 0.35 across all city/suburban
-      # speeds (0-49 mph) so braking never overshoots aTarget, and only gently boost above 50 mph for
-      # highway hill-climb speed hold without 10th-gear droop.
+    elif candidate in FORD_CD6_CARS:
+      # CD6 10R60 10-speed automatic (Lincoln Aviator MK2 & Ford Explorer MK6): keep smooth 0.35 across
+      # all city/suburban speeds (0-49 mph) so braking never overshoots aTarget, and only gently boost
+      # above 50 mph for highway hill-climb speed hold without 10th-gear droop.
       ret.longitudinalTuning.kiBP = [22., 32.]
       ret.longitudinalTuning.kiV = [0.35, 0.48]
     else:

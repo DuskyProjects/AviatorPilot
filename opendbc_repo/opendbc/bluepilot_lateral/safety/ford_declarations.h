@@ -30,6 +30,7 @@
 // BluePilot: steering-angle curvature measurement (bad-yaw-sensor workaround). Index 0 of
 // ford_pinion_geometry is reserved as invalid; see ford_bp_init in ford.h.
 #define FORD_PINION_GEOMETRY_COUNT 13U
+#define FORD_PINION_GEOMETRY_EXPLORER_IDX 5U
 #define FORD_PINION_GEOMETRY_AVIATOR_IDX 13U
 // Row count including the reserved index-0 entry. Kept as a plain literal: the mutation
 // harness rewrites arithmetic in array sizes into runtime expressions, which cannot compile.

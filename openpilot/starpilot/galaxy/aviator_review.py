@@ -51,6 +51,12 @@ from openpilot.starpilot.car.ford.aviator_autotune import (
 )
 
 AVIATOR_FINGERPRINT = "LINCOLN_AVIATOR_MK2"
+EXPLORER_FINGERPRINT = "FORD_EXPLORER_MK6"
+CD6_FINGERPRINTS = frozenset((AVIATOR_FINGERPRINT, EXPLORER_FINGERPRINT))
+CD6_VEHICLE_LABELS = {
+  AVIATOR_FINGERPRINT: "Lincoln Aviator MK2",
+  EXPLORER_FINGERPRINT: "Ford Explorer MK6",
+}
 CACHE_SCHEMA_VERSION = 1
 CACHE_FILENAME = "aviator-review-cache.json"
 HISTORY_FILENAME = "aviator-autotune-history.jsonl"
@@ -220,7 +226,7 @@ def _detect_vehicle(params: Any) -> tuple[bool, str | None, bool | None, Any]:
         with car.CarParams.from_bytes(payload, traversal_limit_in_words=1024 * 1024 // 8) as cp:
           fp = str(cp.carFingerprint)
           if fp:
-            return fp == AVIATOR_FINGERPRINT, fp, parked, cp
+            return fp in CD6_FINGERPRINTS, fp, parked, cp
       except Exception:
         continue
   except Exception:
@@ -233,8 +239,12 @@ def _detect_vehicle(params: Any) -> tuple[bool, str | None, bool | None, Any]:
       if raw:
         text = raw.decode("utf-8", errors="ignore").strip() if isinstance(raw, bytes) else str(raw).strip()
         if text:
-          is_av = AVIATOR_FINGERPRINT in text.upper() or "LINCOLN AVIATOR" in text.upper()
-          return is_av, AVIATOR_FINGERPRINT if is_av else text, parked, None
+          upper = text.upper()
+          if AVIATOR_FINGERPRINT in upper or "LINCOLN AVIATOR" in upper:
+            return True, AVIATOR_FINGERPRINT, parked, None
+          if EXPLORER_FINGERPRINT in upper or "FORD EXPLORER" in upper:
+            return True, EXPLORER_FINGERPRINT, parked, None
+          return False, text, parked, None
     except Exception:
       continue
 
@@ -1031,11 +1041,13 @@ class AviatorReviewManager:
     if review is not None:
       review.pop("routeAdaptations", None)
 
+    vehicle_fp = vehicle if vehicle in CD6_FINGERPRINTS else AVIATOR_FINGERPRINT
     return {
       "version": 1,
       "isAviator": True,
-      "vehicle": AVIATOR_FINGERPRINT,
-      "vehicleLabel": "Lincoln Aviator MK2",
+      "vehicle": vehicle_fp,
+      "vehicleLabel": CD6_VEHICLE_LABELS.get(vehicle_fp, "Ford CD6"),
+      "platform": "CD6",
       "parked": parked,
       "autoLearnEnabled": auto_learn,
       "controller": {
@@ -1063,7 +1075,7 @@ class AviatorReviewManager:
     params = self._get_params()
     is_aviator, _, parked, _ = self._vehicle_detector(params)
     if not is_aviator:
-      raise AviatorReviewError("Aviator Angle Review is only available on Lincoln Aviator MK2.")
+      raise AviatorReviewError("AviatorPilot CD6 Angle Review is only available on Lincoln Aviator MK2 and Ford Explorer MK6.")
     self._maybe_schedule_scan(parked=parked, force=True)
     return self.snapshot(allow_auto_scan=False)
 

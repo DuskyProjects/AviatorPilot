@@ -31,6 +31,7 @@ from openpilot.system.loggerd.config import get_available_percent
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
 from openpilot.system.hardware.power_telemetry import PowerTelemetry
+from openpilot.system.hardware.thermal_telemetry import ThermalTelemetry
 from openpilot.system.hardware.hardware_timing import HardwareLoopTiming
 from openpilot.system.hardware.fan_controller import FanController
 from openpilot.system.hardware.chestnut.monitoring import chestnut_state_thread
@@ -229,7 +230,13 @@ def hw_state_thread(end_event, hw_queue):
     time.sleep(DT_HW)
 
 
-def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> None:
+def hardware_thread(
+  end_event,
+  hw_queue,
+  power_telemetry: PowerTelemetry,
+  thermal_telemetry: ThermalTelemetry | None = None,
+  current_power_telemetry: PowerTelemetry | None = None,
+) -> None:
   system_stats = LinuxSystemStats() if sys.platform == "linux" else None
   timing = HardwareLoopTiming()
   pm = messaging.PubMaster(['deviceState'])
@@ -338,7 +345,7 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
 
     timing.mark("thermal_read")
     msg = messaging.new_message('deviceState', valid=True)
-    msg.deviceState = thermal_config.get_msg()
+    msg.deviceState = thermal_telemetry.value() if thermal_telemetry is not None else thermal_config.get_msg()
     msg.deviceState.deviceType = HARDWARE.get_device_type()
 
     try:
@@ -502,7 +509,7 @@ def hardware_thread(end_event, hw_queue, power_telemetry: PowerTelemetry) -> Non
     msg.deviceState.offroadPowerUsageUwh = power_monitor.get_power_used()
     msg.deviceState.carBatteryCapacityUwh = max(0, power_monitor.get_car_battery_capacity())
     timing.mark("power_draw")
-    current_power_draw = HARDWARE.get_current_power_draw()
+    current_power_draw = current_power_telemetry.value() if current_power_telemetry is not None else HARDWARE.get_current_power_draw()
     msg.deviceState.powerDrawW = current_power_draw
 
     timing.mark("som_power")
@@ -569,14 +576,21 @@ def main():
   end_event = threading.Event()
 
   power_telemetry = PowerTelemetry(HARDWARE.get_som_power_draw, DT_HW)
-  # A kernel sysfs read may not be cancellable. The sole telemetry worker is
-  # daemonized so it cannot delay process shutdown; no health work runs in it.
-  power_thread = threading.Thread(target=power_telemetry.run, args=(end_event,), daemon=True, name="som_power")
-  power_thread.start()
+  current_power_telemetry = PowerTelemetry(HARDWARE.get_current_power_draw, DT_HW)
+  thermal_telemetry = ThermalTelemetry(HARDWARE.get_thermal_config().get_msg, DT_HW)
+  # Kernel sysfs/SPMI/I2C reads may block uninterruptibly (~4.6 s stalls observed on cuatro).
+  # Dedicated daemon telemetry workers prevent them from delaying shutdown or stalling deviceState.
+  for worker_target, worker_name in (
+    (power_telemetry.run, "som_power"),
+    (current_power_telemetry.run, "power_draw"),
+    (thermal_telemetry.run, "thermal_read"),
+  ):
+    threading.Thread(target=worker_target, args=(end_event,), daemon=True, name=worker_name).start()
+  thermal_telemetry.wait_ready(0.5)
 
   threads = [
     threading.Thread(target=hw_state_thread, args=(end_event, hw_queue)),
-    threading.Thread(target=hardware_thread, args=(end_event, hw_queue, power_telemetry)),
+    threading.Thread(target=hardware_thread, args=(end_event, hw_queue, power_telemetry, thermal_telemetry, current_power_telemetry)),
   ]
 
   if COMMA_HARDWARE:

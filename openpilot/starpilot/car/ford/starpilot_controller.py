@@ -16,10 +16,7 @@ No additional feedback loop, integral, torque field or wire authority is introdu
 """
 import math
 
-from numpy import clip, interp
-
 from opendbc.car import DT_CTRL
-from opendbc.car.lateral import apply_std_steer_angle_limits
 from opendbc.car.ford.values import CarControllerParams
 from opendbc.bluepilot_lateral.core.lateral_curv_ext import LateralResult
 from opendbc.bluepilot_lateral.core.values_ext import (
@@ -29,7 +26,7 @@ from opendbc.bluepilot_lateral.core.values_ext import (
 )
 from opendbc.bluepilot_lateral.params.manifest import default, value
 from openpilot.starpilot.car.ford.aviator_autotune import AviatorAngleAutoTuner
-from openpilot.starpilot.car.ford.aviator_nextgen_control import AviatorNextGenLateral
+from openpilot.starpilot.car.ford.aviator_nextgen_control import AviatorNextGenLateral, _clip, _interp_1d
 
 # The host negates path angle before packing the DBC range [-0.5, 0.5235] rad.
 # Keep saturation and clamping in the internal convention to prevent unsigned wrap.
@@ -61,9 +58,28 @@ _STALL_BLIP_FRAMES = 6       # mode-0 pulse length (6 frames @ 20 Hz = 300 ms)
 _STALL_COOLDOWN_S = 2.0      # re-arm delay after a pulse (release ramp + PSCM response time)
 _STALL_MAX_BLIPS = 3         # give up on a stuck episode; devLim telemetry keeps recording the stall
 _STALL_PROGRESS_EPS = 0.00002  # one native CAN curvature unit
+# Proactive hand-off blip (CD6 Nexteer PSCM): any sustained driver press (>=0.5s) attenuates
+# PSCM path-angle delivery (~50% observed in Drive 4 Seg 26). Firing a 300 ms mode-0 pulse on
+# press release while straight clears PSCM attenuation before the next corner.
+_PRESS_BLIP_MIN_S = 0.5      # continuous press duration before release earns a handoff reset pulse
 # The pulse releases steering for 300 ms; never fire it in a curve.
 _BLIP_MAX_PATH_ANGLE = 0.10  # rad
 _AVIATOR_RECOVERY_RAMP_FRAMES = 10  # 0.5 s @ 20 Hz using ramp_type=3 (Immediate) after override/blip recovery
+
+# CD6 Nexteer T3T6 PSCM low-speed effective speed floor (calibrated on 10,433 real Drive 4 frames):
+# The CD6 PSCM keeps a nearly constant path_angle/curvature ratio (~22-24 m) down to ~4 m/s (9 mph),
+# whereas multiplying by raw v_ego collapses authority linearly below 13.5 m/s (causing 37%-65%
+# tracking on 11-22 mph turns). Above 14 m/s (31 mph), v_eff == v_ego identically.
+_CD6_LOW_SPEED_VEFF_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 14.0)
+_CD6_LOW_SPEED_VEFF_VAL = (0.0, 5.0, 9.5, 12.2, 13.2, 13.5, 14.0)
+_GAIN_SPEED_BP = (13.5, 26.82)
+_CD6_CURV_BP = (0.0007, 0.0025, 0.006)
+_STD_CURV_BP = (0.0007, 0.001)
+_SOFT_ROC_SPEED_BP = (9.0, 10.0, 15.0, 25.0)
+_SOFT_ROC_VALS = (0.055, 0.055, 0.0425, 0.009)
+_EPS_AMPS_BP = (35.0, 60.0)
+_EPS_AMPS_SCALE = (1.0, 0.5)
+_EPS_TQ_BP = (0.0, 2.0, 4.0)
 
 # Nexteer T3T6/CD6 EPS SteerReactnLimr 2D envelope (Rte.c:1974-1985):
 # (VehSpd kph x opposing driver HwTq Nm) -> max handwheel velocity (deg/s) before overrun ramp-down.
@@ -83,14 +99,33 @@ def _eps_steer_reactn_roc_limit(v_ego: float, opposing_tq: float, curvature_fact
                                 steer_ratio: float, wheelbase: float, steer_dt: float = _STEER_DT) -> float:
   """Max path_angle step (rad/call) that stays beneath Ford's SteerReactnLimr overrun wall."""
   v_kph = v_ego * 3.6
-  vel_0 = float(interp(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_0NM))
-  vel_2 = float(interp(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_2NM))
-  vel_4 = float(interp(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_4NM))
-  max_hw_vel_deg_s = max(5.0, float(interp(opposing_tq, (0.0, 2.0, 4.0), (vel_0, vel_2, vel_4))))
+  vel_0 = _interp_1d(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_0NM)
+  vel_2 = _interp_1d(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_2NM)
+  vel_4 = _interp_1d(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_4NM)
+  max_hw_vel_deg_s = max(5.0, _interp_1d(opposing_tq, _EPS_TQ_BP, (vel_0, vel_2, vel_4)))
   denom = max(steer_ratio * wheelbase, 10.0)
   max_kappa_rate = math.radians(max_hw_vel_deg_s) / denom
   min_step = 0.002 * (steer_dt / _STEER_DT)
   return max(min_step, max_kappa_rate * max(v_ego, 1.0) * max(curvature_factor, 1.0) * steer_dt)
+
+
+def _apply_angle_limits_scalar(apply_angle: float, apply_angle_last: float, v_ego: float,
+                               lat_active: bool, limits) -> float:
+  """Zero-allocation scalar mirror of opendbc.car.lateral.apply_std_steer_angle_limits."""
+  if not lat_active:
+    return 0.0
+  angle_up = _interp_1d(v_ego, limits.ANGLE_RATE_LIMIT_UP[0], limits.ANGLE_RATE_LIMIT_UP[1])
+  angle_down = _interp_1d(v_ego, limits.ANGLE_RATE_LIMIT_DOWN[0], limits.ANGLE_RATE_LIMIT_DOWN[1])
+  if apply_angle_last > 0.0:
+    lo = apply_angle_last - angle_down
+    hi = apply_angle_last + angle_up
+  elif apply_angle_last < 0.0:
+    lo = apply_angle_last - angle_up
+    hi = apply_angle_last + angle_down
+  else:
+    lo = -angle_up
+    hi = angle_up
+  return _clip(_clip(apply_angle, lo, hi), -limits.STEER_ANGLE_MAX, limits.STEER_ANGLE_MAX)
 
 
 # the settings angle mode reads (params/manifest.py): (attribute, key)
@@ -129,7 +164,7 @@ class CurvatureConditioner:
       alpha = self.dt / (0.05 + self.dt)
       filtered = previous + alpha * (target - previous)
       max_lag = 0.04 / speed_squared  # curvature * speed² request-error budget, not measured acceleration
-      self.curvature = float(clip(filtered, target - max_lag, target + max_lag))
+      self.curvature = _clip(filtered, target - max_lag, target + max_lag)
     return self.curvature
 
 
@@ -164,7 +199,7 @@ class AviatorLeadConditioner:
     filt = prev_filt + alpha_pole * (float(target) - prev_filt)
     dfilt_dt = (filt - prev_filt) / max(self.dt, 1e-4)
     self._filt = filt
-    lead_delta = float(clip((self.TAU_LEAD - self.TAU_POLE) * dfilt_dt, -self.MAX_LEAD, self.MAX_LEAD))
+    lead_delta = _clip((self.TAU_LEAD - self.TAU_POLE) * dfilt_dt, -self.MAX_LEAD, self.MAX_LEAD)
     self.curvature = filt + lead_delta
     return self.curvature
 
@@ -226,7 +261,7 @@ class AviatorCurvatureMicroTrim:
     err = cmd_delayed - float(measured)
     self.trim += (self.K_TRIM * err - self.trim / self.TAU_HOLD) * self.dt
     bound = min(self.MAX_ABS_TRIM, self.MAX_REL_TRIM * abs(kappa_cmd))
-    self.trim = float(clip(self.trim, -bound, bound))
+    self.trim = _clip(self.trim, -bound, bound)
     return self.trim
 
 
@@ -244,7 +279,6 @@ class StarPilotFordController:
     self.micro_trim = AviatorCurvatureMicroTrim(dt=self._steer_dt) if self._is_aviator else None
     self.nextgen = AviatorNextGenLateral(dt=self._steer_dt) if self._is_aviator else None
     self.use_nextgen_control = self._is_aviator
-    self.nextgen_telemetry: dict[str, float] = {}
     self.native_curvature_bounds: tuple[float, float] | None = None
     # StarPilot uses the platform defaults, not hidden BluePilot user adjustment knobs.
     for attr, key in ANGLE_SETTINGS:
@@ -282,6 +316,7 @@ class StarPilotFordController:
     self.stall_blip_count = 0         # pulses fired this stall episode
     self.stall_measured_last: float | None = None
     self.angle_stall_blip_active = False
+    self.press_timer_s = 0.0
     self.recovery_ramp_frames_left = 0
     self._external_saved_sync = False
     self._lane_centering_enabled = False
@@ -289,6 +324,18 @@ class StarPilotFordController:
     self._autotune_accum_dt = 0.0
     self._autotune_dirty = False
     self.autotuner = AviatorAngleAutoTuner() if self._is_aviator else None
+
+  @property
+  def nextgen_telemetry(self) -> dict[str, float]:
+    return self.nextgen.telemetry() if self.nextgen is not None else {}
+
+  def sync_autotuned_factors(self) -> None:
+    """Fast O(1) sync of live auto-tuned feel multipliers without reparsing static params."""
+    if self._is_aviator and self.autotuner is not None and self.autotuner.enabled:
+      self.low_speed_curv_factor = self.autotuner.get_factor("FordLowSpeedFactor_ang")
+      self.high_speed_curv_factor = self.autotuner.get_factor("FordHighSpeedFactor_ang")
+      self.user_dampening_factor = self.autotuner.get_factor("FordHighSpeedDampening_ang")
+      self.lane_change_factor_high_ang = self.autotuner.get_factor("lane_change_factor_high_ang")
 
   def update_angle_params(self, params):
     """Keep platform gains; unlock angle feel factors on Lincoln Aviator while keeping StarPilot centering."""
@@ -375,6 +422,7 @@ class StarPilotFordController:
       self.stall_blip_count = 0
       self.stall_measured_last = None
       self.angle_stall_blip_active = False
+      self.press_timer_s = 0.0
       self.recovery_ramp_frames_left = 0
       self._autotune_accum_dt = 0.0
       self._autotune_dirty = False
@@ -423,6 +471,7 @@ class StarPilotFordController:
       self.stall_blip_count = 0
       self.stall_measured_last = None
       self.angle_stall_blip_active = False
+      self.press_timer_s = 0.0
       self.recovery_ramp_frames_left = 0
       self._autotune_accum_dt = 0.0
       self._autotune_dirty = False
@@ -449,6 +498,19 @@ class StarPilotFordController:
       if self.stall_blip_frames_left > 0 and not self.angle_stall_blip_active:
         self.stall_blip_frames_left = 0
         self.stall_blip_count = max(0, self.stall_blip_count - 1)
+
+    # Proactive hand-off blip (CD6 Nexteer PSCM): reset press-induced PSCM attenuation right on
+    # the falling edge of a sustained driver press (>=0.5 s) while the wheel is straight instead
+    # of waiting for the next corner to stall (Drive 4 Seg 26).
+    if self._is_aviator:
+      if CS.out.steeringPressed:
+        self.press_timer_s += self._steer_dt
+      else:
+        if (self.press_timer_s >= _PRESS_BLIP_MIN_S and self.stall_blip_cooldown_s <= 0.0
+            and self.stall_blip_frames_left <= 0
+            and abs(self.shared.path_angle_last) < _BLIP_MAX_PATH_ANGLE):
+          self.stall_blip_frames_left = self._stall_blip_frames
+        self.press_timer_s = 0.0
 
     # Stall-blip pulse in progress: hold lateral inactive (mode 0, all-zero signals -- the same
     # wire pattern as the human-turn override, no ford.h involvement) for _STALL_BLIP_FRAMES so the
@@ -507,8 +569,8 @@ class StarPilotFordController:
     else:
       self.lane_change = False
 
-    lane_change_factor = interp(
-      v_ego, LANE_CHANGE_FACTOR_BP, [LANE_CHANGE_FACTOR_LOW, self.lane_change_factor_high_ang]
+    lane_change_factor = _interp_1d(
+      v_ego, LANE_CHANGE_FACTOR_BP, (LANE_CHANGE_FACTOR_LOW, self.lane_change_factor_high_ang)
     )
     if self.lane_change and self.inputs.model is not None:
       if self.inputs.model.meta.laneChangeDirection == 1 and requested_curvature < 0:
@@ -549,15 +611,15 @@ class StarPilotFordController:
     self.shared.bp_curvature_deviation_limited = False
     if v_ego > 9:
       _kappa_cmd_pre_error_clip = kappa_cmd
-      kappa_cmd = float(clip(kappa_cmd, current_curvature - CarControllerParams.CURVATURE_ERROR,
-                            current_curvature + CarControllerParams.CURVATURE_ERROR))
+      kappa_cmd = _clip(kappa_cmd, current_curvature - CarControllerParams.CURVATURE_ERROR,
+                        current_curvature + CarControllerParams.CURVATURE_ERROR)
       # BluePilot: did this clip actually constrain kappa_cmd this frame (deviation from measured,
       # not rate-of-change)? The BluePilot UI's deviation flag.
       self.shared.bp_curvature_deviation_limited = bool(abs(kappa_cmd - _kappa_cmd_pre_error_clip) > 1e-9)
 
     if self.native_curvature_bounds is not None:
       low, high = self.native_curvature_bounds
-      constrained = float(clip(kappa_cmd, low, high))
+      constrained = _clip(kappa_cmd, low, high)
       self.shared.bp_curvature_deviation_limited |= abs(constrained - kappa_cmd) > 1e-9
       kappa_cmd = constrained
 
@@ -576,33 +638,36 @@ class StarPilotFordController:
     chassis_drive_mode = int(getattr(CS, 'chassis_drive_mode', 0)) if is_aviator else 0
 
     # Speed-interpolated gain: at low speed both curves use 1.0; at high speed the params take effect.
-    self.low_gain_calc = interp(
-      v_ego, [13.5, 26.82], [1.0, (self.path_angle_gain_lowC_highV * self.user_dampening_factor)]
+    self.low_gain_calc = _interp_1d(
+      v_ego, _GAIN_SPEED_BP, (1.0, (self.path_angle_gain_lowC_highV * self.user_dampening_factor))
     )
     if is_aviator and chassis_drive_mode in (3, 4):
       # Lincoln Excite/Sport mode firms EPS rack response; add 5% on-center highway damping
       self.low_gain_calc *= 0.95
     if is_aviator:
-      # 2020 Aviator slip-corrected 3-point gain curve (calibrated on 64 min D1+D2 controlsState.curvature):
+      # CD6 (Lincoln Aviator / Ford Explorer) slip-corrected 3-point gain curve (Drive 1-4 calibrated):
       # - Straights (<=0.0007): calm on-center damping
       # - Gentle/medium curves (0.0025): 1.28 city / 1.08 highway hits ~1.00 across 25-72 mph
       # - Sharp turns/ramps (>=0.006): 1.48 city / 1.12 highway compensates Nexteer EPS roll-off
-      self.mid_gain_calc = interp(
-        v_ego, [13.5, 26.82],
-        [(1.28 * self.low_speed_curv_factor), (1.08 * self.high_speed_curv_factor)]
+      self.mid_gain_calc = _interp_1d(
+        v_ego, _GAIN_SPEED_BP,
+        ((1.28 * self.low_speed_curv_factor), (1.08 * self.high_speed_curv_factor))
       )
-      self.high_gain_calc = interp(
-        v_ego, [13.5, 26.82],
-        [(1.48 * self.low_speed_curv_factor), (1.12 * self.high_speed_curv_factor)]
+      self.high_gain_calc = _interp_1d(
+        v_ego, _GAIN_SPEED_BP,
+        ((1.48 * self.low_speed_curv_factor), (1.12 * self.high_speed_curv_factor))
       )
-      self.curvature_factor = interp(
-        abs(kappa_cmd), [0.0007, 0.0025, 0.006],
-        [self.low_gain_calc, self.mid_gain_calc, self.high_gain_calc]
+      self.curvature_factor = _interp_1d(
+        abs(kappa_cmd), _CD6_CURV_BP,
+        (self.low_gain_calc, self.mid_gain_calc, self.high_gain_calc)
       )
     else:
-      self.high_gain_calc = interp(v_ego, [13.5, 26.82], [(1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)])
+      self.high_gain_calc = _interp_1d(
+        v_ego, _GAIN_SPEED_BP,
+        ((1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor))
+      )
       # As the curve gets bigger, we will need a little boost to the signal to to not understeer
-      self.curvature_factor = interp(abs(kappa_cmd), [0.0007, 0.001], [self.low_gain_calc, self.high_gain_calc])
+      self.curvature_factor = _interp_1d(abs(kappa_cmd), _STD_CURV_BP, (self.low_gain_calc, self.high_gain_calc))
 
     closed_loop_trim = 0.0
     if self.nextgen is not None and self.use_nextgen_control:
@@ -620,9 +685,10 @@ class StarPilotFordController:
       closed_loop_trim = self.nextgen.compute_smith_trim(
         kappa_cmd, current_curvature, v_ego, _lat_delay, clean=trim_clean,
       )
+      # Keep spatial c3 clothoid FF active on sharp curve entry (bounded by its own Panda ROC & mag limits).
       curvature_rate = self.nextgen.compute_c3_rate(
         v_ego, _yaw_rates, _path_x,
-        bypass=bool(_cond_bypass or self.shared.bp_curvature_deviation_limited),
+        bypass=_cond_bypass,
       )
     elif self.micro_trim is not None:
       eps_amps_trim = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
@@ -639,7 +705,9 @@ class StarPilotFordController:
       closed_loop_trim = self.micro_trim.update(
         kappa_cmd, current_curvature, v_ego, _lat_delay, clean=trim_clean,
       )
-    path_angle_calc = (kappa_cmd + closed_loop_trim) * v_ego * self.curvature_factor
+    v_eff = (_interp_1d(v_ego, _CD6_LOW_SPEED_VEFF_BP, _CD6_LOW_SPEED_VEFF_VAL)
+             if (is_aviator and v_ego < 14.0) else v_ego)
+    path_angle_calc = (kappa_cmd + closed_loop_trim) * v_eff * self.curvature_factor
     path_angle = path_angle_calc
 
     # PSCM authority limit clamp.
@@ -660,14 +728,14 @@ class StarPilotFordController:
         _limited_mag = _last_mag - _pscm_sat_unwind_rate
         path_angle = float(_limited_mag if _last >= 0 else -_limited_mag)
     elif _pscm_lim >= 1:  # LimitClose (F150/non-angle-mode only): block increases only
-      path_angle = float(clip(path_angle, -abs(self.shared.path_angle_last), abs(self.shared.path_angle_last)))
+      path_angle = _clip(path_angle, -abs(self.shared.path_angle_last), abs(self.shared.path_angle_last))
 
     path_angle = min(FORD_PATH_ANGLE_MAX, max(FORD_PATH_ANGLE_MIN, path_angle))
 
     # Soft ROC limit — unconditional, slightly tighter than ford.h, applied before the
     # hardware bypass in ford.h is re-enabled.  Lets us observe whether the limit would
     # suppress control and tune it, while the PSCM still receives the clipped value.
-    _soft_roc = float(interp(v_ego, [9., 10., 15., 25.], [0.055, 0.055, 0.0425, 0.009])) * self._cadence_scale
+    _soft_roc = _interp_1d(v_ego, _SOFT_ROC_SPEED_BP, _SOFT_ROC_VALS) * self._cadence_scale
     if is_aviator:
       if chassis_drive_mode in (7, 8, 9):
         # Slippery / Deep Conditions: soften steering rate slightly for low-mu stability
@@ -676,7 +744,7 @@ class StarPilotFordController:
       if 35.0 < eps_amps < 135.0:
         # Predictive EPS motor-current guard: taper ROC smoothly before thermal/current wall
         # (ignore 0xFFF = 140.75 A NoDataExists startup sentinel)
-        _soft_roc *= float(interp(eps_amps, [35.0, 60.0], [1.0, 0.5]))
+        _soft_roc *= _interp_1d(eps_amps, _EPS_AMPS_BP, _EPS_AMPS_SCALE)
       delta_req = path_angle - self.shared.path_angle_last
       opposing_tq = (max(0.0, -math.copysign(1.0, delta_req) * float(CS.out.steeringTorque))
                      if abs(delta_req) > 1e-6 else 0.0)
@@ -687,18 +755,17 @@ class StarPilotFordController:
           v_ego, max(opposing_tq, 2.0 if _pscm_lim == 3 else 0.0), self.curvature_factor, sr, wb,
           steer_dt=self._steer_dt))
     _path_angle_pre_roc = path_angle
-    path_angle = float(clip(path_angle,
-                            self.shared.path_angle_last - _soft_roc,
-                            self.shared.path_angle_last + _soft_roc))
+    path_angle = _clip(path_angle,
+                       self.shared.path_angle_last - _soft_roc,
+                       self.shared.path_angle_last + _soft_roc)
     # BluePilot: did the soft ROC clip actually limit the path_angle we wanted to send this frame?
     self.bp_angle_rate_limited = bool(abs(path_angle - _path_angle_pre_roc) > 1e-9)
 
     # Feed post-ROC / post-PSCM-clip realized curvature back into Smith internal model (exact anti-windup).
     if self.nextgen is not None and self.use_nextgen_control:
-      denom = v_ego * self.curvature_factor
+      denom = v_eff * self.curvature_factor
       realized_kappa = (path_angle / denom) if denom > 0.1 else kappa_cmd
       self.nextgen.record_applied(realized_kappa)
-      self.nextgen_telemetry = self.nextgen.telemetry()
 
     # c0 always zero -- no centering trim in angle mode.
     path_offset = 0.0
@@ -720,12 +787,11 @@ class StarPilotFordController:
     self.bp_kappa_cmd = self.inputs.get_current_curvature(CS) if CS.out.steeringPressed else kappa_cmd
 
     # BluePilot: would the equivalent curvature (kappa_cmd) have been rate-limited by curvature-mode's
-    # ROC (apply_std_steer_angle_limits)? kappa_cmd is already error-clipped above (same clip
-    # curvature mode applies), so only the rate-of-change portion remains to simulate here.
-    _equiv_curv_rl = apply_std_steer_angle_limits(kappa_cmd, self.sim_curvature_last, v_ego,
-                                                  CS.out.steeringAngleDeg, CC.latActive, self._angle_limits)
+    # ROC? kappa_cmd is already error-clipped above (same clip curvature mode applies), so only the
+    # rate-of-change portion remains to simulate here (zero-allocation scalar implementation).
+    _equiv_curv_rl = _apply_angle_limits_scalar(kappa_cmd, self.sim_curvature_last, v_ego, CC.latActive, self._angle_limits)
     self.bp_curvature_rate_limited = bool(abs(_equiv_curv_rl - kappa_cmd) > 1e-9)
-    self.sim_curvature_last = float(_equiv_curv_rl)
+    self.sim_curvature_last = _equiv_curv_rl
 
     # Post-override stall detection (mechanism in the module constants' comment). Fires the mode-0
     # blip when, hands-free, desired curvature has led measured by more than 2x the deviation
@@ -754,7 +820,7 @@ class StarPilotFordController:
       if CS.out.steeringPressed or abs(_stall_gap) < 0.5 * _STALL_GAP_MIN:
         self.stall_blip_count = 0  # episode over: the car is tracking again or the driver took it
 
-    range_max = int(clip(round(v_ego) * 2, 12, 60)) if is_aviator else 0
+    range_max = int(_clip(round(v_ego) * 2, 12, 60)) if is_aviator else 0
     if is_aviator and self.recovery_ramp_frames_left > 0:
       self.recovery_ramp_frames_left -= 1
       ramp_type = 3  # Immediate re-entry after recovery blip (FIH_LA_function)
