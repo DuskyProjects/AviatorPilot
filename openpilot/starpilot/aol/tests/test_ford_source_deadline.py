@@ -402,3 +402,80 @@ def test_ford_merge_reconciles_late_input_before_axis_decision(gas, after_deadli
         assert not sd.events.contains(fixture.ET.ENABLE)
       if pulse == 'invalid_then_valid':
         assert axis.sourceCarStateMonoTime == 0 and not sd.conditional_car_state_valid
+
+
+@pytest.mark.parametrize('candidate', [
+  CAR.LINCOLN_AVIATOR_MK2,
+  CAR.FORD_EXPLORER_MK6,
+  CAR.FORD_ESCAPE_MK4,
+  CAR.FORD_F_150_MK14,
+])
+def test_ford_all_qualified_reconcile_late_input_without_comm_issue(candidate):
+  from collections import deque
+  from openpilot.starpilot.aol.tests.test_carstate_queue import message
+  from openpilot.starpilot.aol.tests.test_input_deadline_continuity import intent
+
+  fingerprint = gen_empty_fingerprint()
+  fingerprint[0].update({0x5A: 8, 0x3A6: 8, 0x3A7: 8})
+  fingerprint[2].update({0x3D6: 8, 0x186: 8})
+  cp = CarInterface.get_params(candidate, fingerprint, [], True, False, False)
+  cp.alternativeExperience = 32
+  cp.safetyConfigs[0].safetyParam |= BP_LATERAL
+
+  case = fixture.IoniqAvailabilityTests(methodName='runTest')
+  with ExitStack() as cleanup:
+    cleanup.callback(case.doCleanups)
+    cleanup.enter_context(OpenpilotPrefix())
+    sd, _, drive = case._authority_callers(True, cp=cp, genuine_events=True)
+    assert sd.ford_source_deadline_supported()
+    cs = fixture.car_state()
+    cs.cruiseState.enabled = True
+    for tick in range(3):
+      stamp = 10_000_000_000 + tick * 10_000_000
+      old, _, command = drive(tick, observed_state=cs, gas=False, state_stamp=stamp,
+        offset_ns=PUBLISHED_OFFSET if tick == 2 else 0, long_allowed=True,
+        **settings('combined', stamp, tick + 1))
+    assert old.lateralActive and old.longitudinalActive and command.latActive and command.longActive
+
+    # Reproduce ~29 ms SPI/CAN jitter where fresh carState arrives just after socket timeout
+    source = SOURCE
+    fresh = source + 28_900_000
+    observed = source + 31_400_000
+    now = [source + 27_000_000]
+    queue, wires = deque(), deque()
+    original_receive = messaging.recv_one_or_none
+    original_car_update = sd._update_car_event_sample
+    injected = False
+
+    def receive(sock):
+      if sock is sd.car_state_sock:
+        return queue.popleft() if queue else None
+      if sock is sd.aol_intent_companion.sock:
+        return wires.popleft() if wires else None
+      return original_receive(sock)
+
+    def car_update(sample, previous):
+      nonlocal injected
+      result = original_car_update(sample, previous)
+      if not injected:
+        injected = True
+        late = fixture.car_state()
+        late.cruiseState.available = late.cruiseState.enabled = True
+        queue.append(message(fresh, late))
+        wires.append(intent(fresh, 4).as_reader())
+        now[0] = observed
+      return result
+
+    sd.car_state_poller = mock.Mock()
+    sd.car_state_poller.poll.return_value = []
+    with mock.patch('openpilot.selfdrive.selfdrived.selfdrived.time.monotonic_ns', side_effect=lambda: now[0]), \
+         mock.patch('openpilot.selfdrive.selfdrived.selfdrived.messaging.recv_one_or_none', side_effect=receive), \
+         mock.patch.object(sd, '_update_car_event_sample', side_effect=car_update):
+      axis, state, command = drive(4, offset_ns=7_000_000, observed_state=cs,
+        gas=False, state_stamp=source, long_allowed=True,
+        **settings('combined', source, 3))
+    assert axis.sourceCarStateMonoTime == fresh
+    assert axis.lateralActive and axis.longitudinalActive
+    assert command.latActive and command.longActive and state.enabled
+    assert log.OnroadEvent.EventName.commIssue not in sd.events.names
+    assert not sd.aol_authority_lost

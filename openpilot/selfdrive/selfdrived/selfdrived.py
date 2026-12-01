@@ -892,11 +892,10 @@ class SelfdriveD:
     return CS
 
   def ford_source_deadline_supported(self):
-    from opendbc.car.ford.aol import profile_word, qualified
-    from opendbc.car.ford.values import CAR
+    from opendbc.car.ford.aol import AOL_WORDS, profile_word, qualified
     return (qualified(self.CP, marked_only=True) and
-            self.CP.carFingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 and
-            len(self.CP.safetyConfigs) == 1 and profile_word(self.CP.safetyConfigs[0].safetyParam) in (2, 3))
+            len(self.CP.safetyConfigs) == 1 and
+            profile_word(self.CP.safetyConfigs[0].safetyParam) in AOL_WORDS)
 
   def source_deadline_deferral_supported(self):
     from openpilot.starpilot.car.hyundai.aol import source_deadline_supported
@@ -985,7 +984,9 @@ class SelfdriveD:
     user_disable = any(event.userDisable and
       not (held_brake and event.name == EventName.pedalPressed) and
       not (stock_cruise_off and event.name == EventName.pcmDisable) for event in self.events.to_msg())
+    anchor = getattr(self, 'aol_ordinary_source_anchor', None)
     if (proof is None or companion is None or intent is None or previous_native is None or
+        (anchor is not None and anchor[3] != cp_identity(self.CP)) or
         self.aol_authority_lost or
         user_disable or any(self.events.contains(kind) for kind in (ET.SOFT_DISABLE, ET.IMMEDIATE_DISABLE)) or
         not self.sm.all_checks() or self.rk.lagging or
@@ -1130,7 +1131,9 @@ class SelfdriveD:
       # publication's receipt; keep the source invalid and its clocks unchanged.
       source = getattr(self, 'car_state_retained_source_ns', 0)
       source_valid = True
+    anchor = getattr(self, 'aol_ordinary_source_anchor', None)
     if (getattr(self, 'aol_step_deferral_checked', False) or proof is None or proof != getattr(self, 'aol_published_input_proof', None) or
+        (anchor is not None and anchor[3] != cp_identity(self.CP)) or
         not source_valid or not 0 < source <= now_ns or
         now_ns - source <= INTENT_MAX_AGE_NS or source != proof[1] or
         now_ns >= proof[3] or self.aol_authority_lost or
