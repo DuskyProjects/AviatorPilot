@@ -59,13 +59,16 @@ Measured from real on-road `rlog.zst` telemetry on the same 2020 Lincoln Aviator
   - **Road-Curvature-Aware `0.20 Hz` Ping-Pong Damper:** Attenuates straightaway lane hunting (`-45%` AC + `+0.16 s` phase lead) while leaving road crown and genuine curves untouched.
 - **Nexteer EPS Protection & Handoff:** Proactive `300 ms` mode-0 post-press handoff blip (clears Nexteer post-override attenuation on straight release), `0x417` closed-loop `RampOut` recovery, `SteerReactnLimr` opposing-torque ROC cap, `0x41E` drive-mode adaptation, and `0x082` motor-current guard.
 
-### Longitudinal Control, Stopping & Cluster HUD
-- **Kinematic `ForceStops` Distance Braking:** Uses StarPilot's `distance_control` (`0.5 m` stop reserve, proportional `-v² / (2·d)` deceleration down to `0.7 mph`) across all stop lights and vision-only stopped cars — no premature `6 m` early slams.
+### Longitudinal Control, Radar & Cluster HUD
+- **16.67 Hz Delphi MRR Radar:** Publishes both short+long scan pairs `(0, 1)` and `(2, 3)` instead of discarding Scans `0` & `1`, doubling radar update rate (`8.35 Hz → 16.67 Hz`) and halving radar latency (`120 ms → 60 ms`) across all Delphi MRR Ford vehicles.
+- **Kinematic `ForceStops` Distance Braking (`existing_brake=True`):** Uses StarPilot's `distance_control` (`0.5 m` stop reserve, accounting for delivered deceleration during brake delay) across stop lights and vision-only stopped cars — no premature `6 m` early slams.
+- **Mass-Scaled Gentle Curve Slowdown:** Automatically scales StarPilot `7.0.3`'s E2E curve-slowdown threshold from `2.80 m/s²` (`<= 1,650 kg`) smoothly down to `1.95 m/s²` (`>= 2,150 kg`) so heavy SUVs and trucks ease cleanly into tight curves.
 - **Fail-Safe Radar Stopped-Lead Pull-Up:** When closing gently (`< 11 mph`) behind a radar-confirmed centered stopped car (`3.8–12 m`), lets radar `lead0` MPC finish the pull-up cleanly to `~3.4 m` while preserving hard E2E emergency braking (`<= -1.8 m/s²`) and full E2E control on vision-only leads.
 - **CD6 `10R60` Smooth Braking & Creep:** `kiV = 0.35` across `0–49 mph` (ramping gently to `0.48` above `50 mph`), gentle `-0.20 m/s²` rolling creep below `4.5 mph`, split brake pre-charge/decel/release (`-0.18 / -0.22 / -0.08 m/s²`), and `AccStopStat_B_Rq` + `-0.60 m/s²` standstill hold gated strictly to `< 0.3 m/s` (`0.7 mph`) or standstill.
 - **BluePilot 7.1 Integrations:** 33-frame Delphi MRR radar-unfreeze hold (`Reverse → Drive`), `> 50 mph` highway following smoother, cleared bus-2 IPMA TJA nags, audible FCW alerts, and independent per-line lane rendering on the instrument cluster.
 
-### Galaxy Auto-Tuner, Drive Review & `comma four` Reliability
+### Universal Self-Calibration, Auto-Tuner & `comma four` Reliability
+- **Universal Auto-Mount & Radar Geometry Learner (`mount_calibration.py`):** Automatically learns each installation's true `RADAR_TO_CAMERA` distance (`[1.0, 2.8] m`), radar-to-camera lateral offset + horizontal yaw (`±0.45 m`, `±2°`), and disengaged straight-road lateral camera mount offset (`±12 cm`, zero feedback loop) — persisted atomically and auto-reset on vehicle/VIN or remount detection.
 - **Live Online Auto-Tuner (`AviatorAngleAutoTuner`):** Integrates with Galaxy's **`Use StarPilot Auto Learn`** toggle using background atomic CAS persistence (`120 s` throttle, `60 s` manual-edit grace). Adapts all 4 angle feel sliders (`FordLowSpeedFactor_ang` gated to `>= 28 mph`) plus `LaneCenteringStrength` (straight-only `<= 0.0008 /m`, `70%` safe floor).
 - **Galaxy `Your Steering` Dashboard:** Parked-only cached `rlog.zst` analytics with drive-to-drive comparison, live 5-slider tuning, gap-free contiguous curvature & lane-offset plots (`<= 1200 ms` spacing), and an auto-tune activity timeline.
 - **`comma four` Reliability:** Non-blocking `ThermalTelemetry` & `PowerTelemetry` daemon workers in `hardwared` (cuts max `deviceState` dt from `4.6 s` to `0.80 s` and `commIssue` drops by `82%`) plus a zero-allocation pure-scalar 100 Hz `card` hot path (`p99 = 16.4 ms`, `max = 24.6 ms`).
@@ -124,12 +127,13 @@ AviatorPilot operates strictly over Ford's standard **`0x3D3` Lane Centering Ass
 ## Development & Verification
 
 ```bash
-# Run AviatorPilot, ForceStop & hardware telemetry unit tests (116 tests on comma four)
+# Run AviatorPilot, mount calibration, ForceStop & hardware telemetry unit tests
 PYTHONPATH=.:opendbc_repo python3 -m unittest \
   openpilot.starpilot.tests.test_aviator_autotune \
   openpilot.starpilot.tests.test_aviator_control \
   openpilot.starpilot.tests.test_aviator_review \
   openpilot.starpilot.tests.test_aviator_nextgen \
+  openpilot.starpilot.lateral.tests.test_mount_calibration \
   openpilot.starpilot.longitudinal.tests.test_force_stop \
   openpilot.starpilot.longitudinal.tests.test_force_stop_braking \
   openpilot.system.hardware.tests.test_thermal_telemetry \

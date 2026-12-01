@@ -8,10 +8,11 @@ from openpilot.common.realtime import DT_CTRL
 from openpilot.common.params import UnknownKeyName
 from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.lateral.lane_centering import ControlMode, LaneCenteringRequest, LaneCenteringSettings, STRENGTH_BASELINE, STRENGTH_MAX
+from openpilot.starpilot.lateral.mount_calibration import CachedMountOffsetReader, MAX_CAMERA_Y_OFFSET_M
 from openpilot.starpilot.feature_capabilities import lateral_supported
 
 
-def read_settings(params) -> LaneCenteringSettings:
+def read_settings(params, *, mount_offset_m: float = 0.0) -> LaneCenteringSettings:
   def raw(key, default):
     value, readable = read_saved(params, key, 64)
     if not readable:
@@ -37,6 +38,11 @@ def read_settings(params) -> LaneCenteringSettings:
       raise ValueError('Invalid lane strength')
     if not math.isfinite(offset) or not -0.3 <= offset <= 0.3 or not math.isfinite(authority) or not 0 <= authority <= 1:
       raise ValueError('Invalid lane tuning')
+    if math.isfinite(mount_offset_m) and abs(mount_offset_m) > 1e-6:
+      auto_off_raw, auto_off_ok = read_saved(params, 'ForceAutoTuneOff', 4)
+      if not (auto_off_ok and auto_off_raw == b'1'):
+        clamped_mount = max(-MAX_CAMERA_Y_OFFSET_M, min(MAX_CAMERA_Y_OFFSET_M, float(mount_offset_m)))
+        offset = max(-0.3, min(0.3, offset + clamped_mount))
     return LaneCenteringSettings(enabled, offset, authority, pause, strength)
   except (OSError, ValueError):
     return LaneCenteringSettings()
@@ -53,9 +59,10 @@ class LaneCenteringHost:
   REQUIRED = ('carState', 'selfdriveState', 'modelV2', 'vehicleParameters')
   FREQUENCY_CHECKED = ('carState', 'modelV2', 'vehicleParameters')
 
-  def __init__(self, params, *, settings_reader=None):
+  def __init__(self, params, *, settings_reader=None, mount_reader: CachedMountOffsetReader | None = None):
     self.params = params
     self.settings_reader = settings_reader
+    self._mount_reader = mount_reader if mount_reader is not None else CachedMountOffsetReader()
     self.settings = LaneCenteringSettings()
     self.last_refresh_ns: int | None = None
     self.last_tick_ns: int | None = None
@@ -83,7 +90,8 @@ class LaneCenteringHost:
         self.settings = settings
         self.last_refresh_ns = now_ns
     elif self.last_refresh_ns is None or now_ns < self.last_refresh_ns or now_ns - self.last_refresh_ns >= self.REFRESH_NS:
-      self.settings = read_settings(self.params)
+      mount_offset = self._mount_reader.read().effective_camera_y_offset_m
+      self.settings = read_settings(self.params, mount_offset_m=mount_offset)
       self.last_refresh_ns = now_ns
     if not self.settings.enabled:
       self.last_refusal = 'host_disabled'

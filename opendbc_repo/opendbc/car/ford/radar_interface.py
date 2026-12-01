@@ -250,9 +250,11 @@ class RadarInterface(RadarInterfaceBase):
       ret.errors.radarUnavailableTemporary = True
       return True
 
-    # Use points with Doppler coverage of +-60 m/s, reduces similar points
-    if headerScanIndex not in (2, 3):
-      return False
+    # Use both scan pairs: (0, 1) [+-71 m/s Doppler] and (2, 3) [+-60 m/s Doppler] so radar
+    # publishes at 16.67 Hz (60 ms, matching ret.radarDelay) instead of 8.33 Hz (120 ms).
+    # Clear any partial-pair points at the start of each short-range scan (0 or 2).
+    if headerScanIndex in (0, 2):
+      self.points.clear()
 
     if DELPHI_MRR_RADAR_RANGE_COVERAGE[headerScanIndex] != int(self.rcp.vl["MRR_Header_SensorCoverage"]["CAN_RANGE_COVERAGE"]):
       self.scan_index_invalid_cnt += 1
@@ -290,8 +292,8 @@ class RadarInterface(RadarInterfaceBase):
 
         self.points.append([dRel, yRel * 2, distRate * 2])
 
-    # Cluster and publish using stored points once we've cycled through all 4 scan modes
-    if headerScanIndex != 3:
+    # Cluster and publish after each short+long scan pair (0->1 and 2->3) for 16.67 Hz cadence
+    if headerScanIndex not in (1, 3):
       return False
 
     # Cluster points from this cycle against the centroids from the previous cycle

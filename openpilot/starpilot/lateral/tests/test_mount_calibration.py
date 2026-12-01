@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Unit tests for universal auto-mount and radar geometry calibration."""
+import math
+from pathlib import Path
+import tempfile
+import unittest
+
+from openpilot.starpilot.lateral.mount_calibration import (
+  CALIB_SHIFT_RESET_RAD,
+  CAMERA_Y_FULL_SAMPLES,
+  CAMERA_Y_WARMUP_SAMPLES,
+  DEFAULT_RADAR_TO_CAMERA_M,
+  DX_FULL_SAMPLES,
+  DX_WARMUP_SAMPLES,
+  MAX_CAMERA_Y_OFFSET_M,
+  MAX_RADAR_TO_CAMERA_M,
+  MAX_RADAR_Y_OFFSET_M,
+  MAX_RADAR_YAW_RAD,
+  MIN_RADAR_TO_CAMERA_M,
+  RADAR_ALIGN_FULL_SAMPLES,
+  CachedMountOffsetReader,
+  MountGeometryLearner,
+  load_geometry,
+)
+
+
+class TestMountCalibration(unittest.TestCase):
+  def setUp(self):
+    self._tmp = tempfile.TemporaryDirectory()
+    self.path = Path(self._tmp.name) / 'mount_geometry.json'
+
+  def tearDown(self):
+    self._tmp.cleanup()
+
+  def test_learns_longitudinal_radar_to_camera_and_rejects_outliers(self):
+    learner = MountGeometryLearner(fingerprint='FORD_F_150_MK14', vin='1FTFW1E80NFA00001',
+                                   path=self.path, async_save=False)
+    self.assertAlmostEqual(learner.geometry.effective_radar_to_camera_m, DEFAULT_RADAR_TO_CAMERA_M)
+
+    # Feed 25 clean samples (below warmup -> stays at stock 1.52 m)
+    for i in range(25):
+      learner.observe_radar_vision_lead(
+        v_ego=20.0, steering_angle_deg=0.5, yaw_rate=0.001,
+        raw_radar_d_rel=22.0 + (i % 10), raw_radar_y_rel=0.0, v_lead=20.0,
+        model_x=22.0 + (i % 10) + 2.25, model_y=0.0, model_prob=0.95,
+      )
+    self.assertAlmostEqual(learner.geometry.effective_radar_to_camera_m, DEFAULT_RADAR_TO_CAMERA_M)
+
+    # Inject huge outliers (should be ignored)
+    for bad_dx in (0.1, 6.5, float('nan')):
+      learner.observe_radar_vision_lead(
+        v_ego=20.0, steering_angle_deg=0.5, yaw_rate=0.001,
+        raw_radar_d_rel=25.0, raw_radar_y_rel=0.0, v_lead=20.0,
+        model_x=25.0 + bad_dx, model_y=0.0, model_prob=0.95,
+      )
+
+    # Complete warmup + full blend
+    for i in range(DX_FULL_SAMPLES):
+      d = 15.0 + (i % 25)
+      learner.observe_radar_vision_lead(
+        v_ego=22.0, steering_angle_deg=0.2, yaw_rate=0.001,
+        raw_radar_d_rel=d, raw_radar_y_rel=0.0, v_lead=22.0,
+        model_x=d + 2.25, model_y=0.0, model_prob=0.95,
+      )
+    self.assertAlmostEqual(learner.geometry.effective_radar_to_camera_m, 2.25, delta=0.03)
+
+    # Verify clamp on extreme synthetic hood
+    learner_extreme = MountGeometryLearner(fingerprint='TEST_TRUCK', path=self.path.with_name('ext.json'), async_save=False)
+    for _ in range(DX_FULL_SAMPLES + 20):
+      learner_extreme.observe_radar_vision_lead(
+        v_ego=20.0, steering_angle_deg=0.0, yaw_rate=0.0,
+        raw_radar_d_rel=20.0, raw_radar_y_rel=0.0, v_lead=20.0,
+        model_x=20.0 + 3.30, model_y=0.0, model_prob=0.95,
+      )
+    self.assertLessEqual(learner_extreme.geometry.effective_radar_to_camera_m, MAX_RADAR_TO_CAMERA_M)
+    self.assertGreaterEqual(learner_extreme.geometry.effective_radar_to_camera_m, MIN_RADAR_TO_CAMERA_M)
+
+  def test_learns_radar_lateral_offset_and_yaw_independently(self):
+    learner = MountGeometryLearner(fingerprint='LINCOLN_AVIATOR_MK2', vin='5LM5J7XC0LGL00001',
+                                   path=self.path, async_save=False)
+    true_y0 = -0.18    # radar shifted 18 cm relative to camera (+left frame)
+    true_yaw = -0.008  # ~ -0.46 deg radar yaw misalignment
+
+    for i in range(300):
+      d = 12.0 + (i % 34)  # 12..45 m spread
+      raw_radar_y = 0.05 * math.sin(i * 0.1)
+      # (-model_y) - raw_radar_y = true_y0 + d * true_yaw  =>  model_y = -(raw_radar_y + true_y0 + d * true_yaw)
+      model_y = -(raw_radar_y + true_y0 + d * true_yaw)
+      learner.observe_radar_vision_lead(
+        v_ego=25.0, steering_angle_deg=0.1, yaw_rate=0.001,
+        raw_radar_d_rel=d, raw_radar_y_rel=raw_radar_y, v_lead=24.0,
+        model_x=d + 1.57, model_y=model_y, model_prob=0.94,
+      )
+
+    g = learner.geometry
+    self.assertGreaterEqual(g.radar_align_samples, RADAR_ALIGN_FULL_SAMPLES)
+    self.assertAlmostEqual(g.radar_y_offset_m, true_y0, delta=0.04)
+    self.assertAlmostEqual(g.radar_yaw_rad, true_yaw, delta=0.0015)
+
+    # Verify align_radar_y brings raw radar point right onto -model_y at both near and far distances
+    for d in (15.0, 35.0):
+      raw_y = 0.10
+      expected_cam_left = raw_y + true_y0 + d * true_yaw
+      self.assertAlmostEqual(g.align_radar_y(d, raw_y), expected_cam_left, delta=0.03)
+
+    self.assertLessEqual(abs(g.radar_y_offset_m), MAX_RADAR_Y_OFFSET_M)
+    self.assertLessEqual(abs(g.radar_yaw_rad), MAX_RADAR_YAW_RAD)
+
+  def test_learns_camera_lateral_mount_offset_only_when_disengaged_and_straight(self):
+    learner = MountGeometryLearner(fingerprint='FORD_EXPLORER_MK6', path=self.path, async_save=False)
+
+    # Engaged frames MUST be ignored (zero closed-loop feedback with LaneCentering)
+    for i in range(150):
+      learner.observe_straight_lanes(
+        now_s=float(i), lat_active=True, v_ego=25.0, steering_angle_deg=0.0, yaw_rate=0.0,
+        left_blinker=False, right_blinker=False, lane_change_active=False,
+        left_y=-1.95, right_y=1.65, left_prob=0.95, right_prob=0.95, left_std=0.08, right_std=0.08,
+      )
+    self.assertEqual(learner.geometry.camera_y_samples, 0)
+    self.assertAlmostEqual(learner.geometry.effective_camera_y_offset_m, 0.0)
+
+    # Curves, blinkers, low speed, and lane changes MUST be ignored
+    for kwargs in (
+      {'v_ego': 10.0}, {'steering_angle_deg': 8.0}, {'yaw_rate': 0.02},
+      {'left_blinker': True}, {'lane_change_active': True}, {'left_prob': 0.5},
+    ):
+      base = dict(
+        now_s=200.0, lat_active=False, v_ego=25.0, steering_angle_deg=0.0, yaw_rate=0.0,
+        left_blinker=False, right_blinker=False, lane_change_active=False,
+        left_y=-1.88, right_y=1.72, left_prob=0.95, right_prob=0.95, left_std=0.08, right_std=0.08,
+      )
+      base.update(kwargs)
+      learner.observe_straight_lanes(**base)
+    self.assertEqual(learner.geometry.camera_y_samples, 0)
+
+    # Clean disengaged straight human driving with camera mounted +8 cm to the RIGHT of center:
+    # centered car sees left_y = -1.88, right_y = +1.72  =>  lane_mid = -0.08  =>  camera_y_offset = +0.08
+    t = 300.0
+    for i in range(CAMERA_Y_FULL_SAMPLES + 10):
+      t += 0.6
+      jitter = 0.01 * math.sin(i * 0.3)
+      learner.observe_straight_lanes(
+        now_s=t, lat_active=False, v_ego=25.0, steering_angle_deg=0.2, yaw_rate=0.001,
+        left_blinker=False, right_blinker=False, lane_change_active=False,
+        left_y=-1.88 + jitter, right_y=1.72 + jitter,
+        left_prob=0.92, right_prob=0.92, left_std=0.09, right_std=0.09,
+      )
+    eff = learner.geometry.effective_camera_y_offset_m
+    self.assertAlmostEqual(eff, 0.08, delta=0.01)
+    # End-to-end sign check matching lane_centering.py line 221:
+    # target_y = (left + right) * 0.5 + eff == 0.0 when car is physically centered!
+    self.assertAlmostEqual(0.5 * (-1.88 + 1.72) + eff, 0.0, delta=0.01)
+
+  def test_rejects_erratic_weaving_during_camera_y_warmup(self):
+    learner = MountGeometryLearner(fingerprint='TEST_CAR', path=self.path, async_save=False)
+    t = 0.0
+    for i in range(CAMERA_Y_WARMUP_SAMPLES + 20):
+      t += 0.6
+      # Alternating +-0.28 m weaving -> IQR > 0.22 m -> must refuse to commit
+      mid = 0.28 if (i % 2 == 0) else -0.28
+      learner.observe_straight_lanes(
+        now_s=t, lat_active=False, v_ego=22.0, steering_angle_deg=0.0, yaw_rate=0.0,
+        left_blinker=False, right_blinker=False, lane_change_active=False,
+        left_y=-1.8 + mid, right_y=1.8 + mid,
+        left_prob=0.95, right_prob=0.95, left_std=0.08, right_std=0.08,
+      )
+    self.assertAlmostEqual(learner.geometry.effective_camera_y_offset_m, 0.0)
+    self.assertLessEqual(abs(learner.geometry.camera_y_offset_m), MAX_CAMERA_Y_OFFSET_M)
+
+  def test_persists_atomically_and_resets_on_remount_or_vehicle_change(self):
+    learner = MountGeometryLearner(fingerprint='LINCOLN_AVIATOR_MK2', vin='VIN_A',
+                                   path=self.path, async_save=False)
+    learner.observe_calibration(0.015, 0.020, valid=True)
+    for i in range(DX_FULL_SAMPLES + 5):
+      d = 15.0 + (i % 20)
+      learner.observe_radar_vision_lead(
+        v_ego=20.0, steering_angle_deg=0.0, yaw_rate=0.0,
+        raw_radar_d_rel=d, raw_radar_y_rel=0.0, v_lead=20.0,
+        model_x=d + 1.95, model_y=0.0, model_prob=0.95,
+      )
+    self.assertTrue(learner.maybe_save(force=True))
+
+    # Reload same vehicle + cached reader
+    reloaded = load_geometry(self.path, fingerprint='LINCOLN_AVIATOR_MK2', vin='VIN_A')
+    self.assertAlmostEqual(reloaded.effective_radar_to_camera_m, 1.95, delta=0.03)
+    reader = CachedMountOffsetReader(self.path, refresh_s=0.0)
+    self.assertAlmostEqual(reader.read(now_s=1.0).effective_radar_to_camera_m, 1.95, delta=0.03)
+
+    # Different vehicle or VIN resets to stock defaults
+    other_car = load_geometry(self.path, fingerprint='TOYOTA_COROLLA_TSS2', vin='VIN_B')
+    self.assertAlmostEqual(other_car.effective_radar_to_camera_m, DEFAULT_RADAR_TO_CAMERA_M)
+    self.assertEqual(other_car.radar_to_camera_samples, 0)
+
+    # Physical remount (> CALIB_SHIFT_RESET_RAD shift) resets cleanly
+    shifted = learner.observe_calibration(0.015 + CALIB_SHIFT_RESET_RAD + 0.01, 0.020, valid=True)
+    self.assertTrue(shifted)
+    self.assertEqual(learner.geometry.radar_to_camera_samples, 0)
+    self.assertAlmostEqual(learner.geometry.effective_radar_to_camera_m, DEFAULT_RADAR_TO_CAMERA_M)
+
+  def test_disabled_learner_makes_no_updates(self):
+    learner = MountGeometryLearner(fingerprint='LINCOLN_AVIATOR_MK2', path=self.path,
+                                   enabled=False, async_save=False)
+    for i in range(DX_FULL_SAMPLES + 10):
+      learner.observe_radar_vision_lead(
+        v_ego=20.0, steering_angle_deg=0.0, yaw_rate=0.0,
+        raw_radar_d_rel=20.0, raw_radar_y_rel=0.0, v_lead=20.0,
+        model_x=22.4, model_y=0.1, model_prob=0.95,
+      )
+    self.assertEqual(learner.geometry.radar_to_camera_samples, 0)
+    self.assertFalse(learner.maybe_save(force=True))
+
+
+if __name__ == '__main__':
+  unittest.main()

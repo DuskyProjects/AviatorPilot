@@ -23,7 +23,7 @@ from opendbc.bluepilot_lateral.core.lateral_angle_ext import LateralAngleExt
 from opendbc.bluepilot_lateral.core.lateral_inputs import lateral_inputs_complete
 from opendbc.bluepilot_lateral.can.fordcan_ext import lat_ctl2_checksum, create_lat_ctl_msg, create_lat_ctl2_msg
 from opendbc.car.ford.values import CAR, CarControllerParams, FordFlags
-from opendbc.car.ford.aol import qualified as qualified_aol
+from openpilot.starpilot.car.ford.aol import qualified as qualified_aol
 from opendbc.car import structs
 from opendbc.car.vehicle_model import calc_slip_factor
 from opendbc.bluepilot_lateral.core.carcontroller_ext import pinion_vehicle_model

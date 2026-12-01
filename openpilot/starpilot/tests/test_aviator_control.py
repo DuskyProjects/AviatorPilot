@@ -371,6 +371,94 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       cp_no_long = SimpleNamespace(**{**vars(cp), "openpilotLongitudinalControl": False})
       self.assertFalse(eligible(cp_no_long))
 
+  def test_delphi_mrr_publishes_both_scan_pairs_at_16hz(self):
+    from types import SimpleNamespace
+    from opendbc.car import structs
+    from opendbc.car.ford.radar_interface import (
+      DELPHI_MRR_RADAR_MSG_COUNT,
+      DELPHI_MRR_RADAR_RANGE_COVERAGE,
+      RadarInterface,
+    )
+
+    ri = object.__new__(RadarInterface)
+    ri.pts = {}
+    ri.points = []
+    ri.clusters = []
+    ri.track_id = 1
+    ri.scan_index_invalid_cnt = 0
+    ri.radar_unavailable_cnt = 0
+    ri.prev_headerScanIndex = 3
+    ri.radar_unavailable_hold_frames = 0
+
+    vl = {
+      "MRR_Header_InformationDetections": {"CAN_SCAN_INDEX": 0},
+      "MRR_Header_SensorCoverage": {"CAN_RANGE_COVERAGE": 42},
+    }
+    for i in range(1, DELPHI_MRR_RADAR_MSG_COUNT + 1):
+      vl[f"MRR_Detection_{i:03d}"] = {
+        f"CAN_SCAN_INDEX_2LSB_{i:02d}": 0,
+        f"CAN_DET_VALID_LEVEL_{i:02d}": 0,
+        f"CAN_DET_RANGE_{i:02d}": 0.0,
+        f"CAN_DET_AZIMUTH_{i:02d}": 0.0,
+        f"CAN_DET_RANGE_RATE_{i:02d}": 0.0,
+      }
+    ri.rcp = SimpleNamespace(vl=vl)
+
+    published_scans = []
+    track_ids = []
+    for si in (0, 1, 2, 3, 0, 1):
+      vl["MRR_Header_InformationDetections"]["CAN_SCAN_INDEX"] = si
+      vl["MRR_Header_SensorCoverage"]["CAN_RANGE_COVERAGE"] = DELPHI_MRR_RADAR_RANGE_COVERAGE[si]
+      # Inject a steady 18 m short-range lead on scans 0 & 2, and a 55 m far lead on scans 1 & 3
+      d1 = vl["MRR_Detection_001"]
+      d1["CAN_SCAN_INDEX_2LSB_01"] = si
+      d1["CAN_DET_VALID_LEVEL_01"] = 1
+      d1["CAN_DET_RANGE_01"] = 18.0 if si in (0, 2) else 55.0
+      d1["CAN_DET_AZIMUTH_01"] = 0.0
+      d1["CAN_DET_RANGE_RATE_01"] = -1.0
+      ret = structs.RadarData()
+      if ri._update_delphi_mrr(ret):
+        published_scans.append(si)
+        self.assertFalse(ret.errors.wrongConfig)
+        self.assertEqual(len(ri.pts), 2)
+        near = min(ri.pts.values(), key=lambda p: p.dRel)
+        self.assertAlmostEqual(near.dRel, 18.0, delta=0.1)
+        track_ids.append(near.trackId)
+
+    self.assertEqual(published_scans, [1, 3, 1])
+    self.assertEqual(len(set(track_ids)), 1, f"Track ID flickered across scan pairs: {track_ids}")
+
+  def test_mass_scaled_curve_speed_and_cd6_existing_brake(self):
+    from types import SimpleNamespace
+    from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, MAX_LAT_ACCEL, lat_accel_limit_for_mass
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+
+    self.assertAlmostEqual(lat_accel_limit_for_mass(0.0), MAX_LAT_ACCEL)
+    self.assertAlmostEqual(lat_accel_limit_for_mass(1400.0), MAX_LAT_ACCEL)
+    self.assertAlmostEqual(lat_accel_limit_for_mass(2050.0), 2.12, delta=0.02)
+    self.assertAlmostEqual(lat_accel_limit_for_mass(2220.0), 1.95, delta=0.01)
+
+    model = SimpleNamespace(
+      position=SimpleNamespace(t=[0.0, 1.0, 2.0, 3.0]),
+      velocity=SimpleNamespace(x=[18.0, 18.0, 18.0, 18.0]),
+      orientationRate=SimpleNamespace(z=[0.0, 0.05, 0.12, 0.05]),  # peak 2.16 m/s^2
+    )
+    compact = CurveSpeed(0.05, max_lat_accel=lat_accel_limit_for_mass(1400.0))
+    aviator = CurveSpeed(0.05, max_lat_accel=lat_accel_limit_for_mass(2220.0))
+    self.assertEqual(compact.update(model, 0.0), 0.0)
+    self.assertLess(aviator.update(model, 0.0), 0.0)
+
+    cp = SimpleNamespace(
+      carFingerprint="LINCOLN_AVIATOR_MK2", brand="ford", mass=2220.0,
+      openpilotLongitudinalControl=True, passive=False, dashcamOnly=False, notCar=False,
+      longitudinalActuatorDelay=0.4, vEgoStopping=0.5, steerRatio=16.8, wheelbase=3.025,
+      longitudinalTuning=SimpleNamespace(kiBP=[0.0], kiV=[0.35]),
+      safetyConfigs=[SimpleNamespace(safetyParam=0)], alternativeExperience=0,
+    )
+    lp = LongitudinalPlanner(cp)
+    self.assertTrue(lp.cd6_distance_braking)
+    self.assertAlmostEqual(lp.curve_speed.max_lat_accel, 1.95, delta=0.01)
+
 
 if __name__ == "__main__":
   unittest.main()

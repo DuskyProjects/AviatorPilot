@@ -20,7 +20,9 @@ from openpilot.starpilot.conditional_mode.adjacent import (
   AdjacentFrame, AdjacentObservation, AdjacentTrack, MonoSource, UNKNOWN, evaluate,
 )
 from openpilot.starpilot.feature_runtime import enabled as feature_enabled
+from openpilot.starpilot.lateral.mount_calibration import MountGeometryLearner
 from openpilot.starpilot.longitudinal.voacc import selected as voacc_selected
+from openpilot.starpilot.saved_source import read_saved
 
 
 # Default lead acceleration decay set to 50% at 1s
@@ -81,10 +83,11 @@ class Track:
     self.K_K = kalman_params.K
     self.kf = KF1D([[v_lead], [0.0]], self.K_A, self.K_C, self.K_K)
 
-  def update(self, d_rel: float, y_rel: float, v_rel: float, v_lead: float):
+  def update(self, d_rel: float, y_rel: float, v_rel: float, v_lead: float, raw_y_rel: float | None = None):
     # relative values, copy
     self.dRel = d_rel   # LONG_DIST
-    self.yRel = y_rel   # -LAT_DIST
+    self.yRel = y_rel   # -LAT_DIST (aligned into camera centerline frame when learned)
+    self.raw_yRel = y_rel if raw_y_rel is None else raw_y_rel
     self.vRel = v_rel   # REL_SPEED
     self.vLead = v_lead
 
@@ -133,8 +136,9 @@ def laplacian_pdf(x: float, mu: float, b: float):
   return math.exp(-abs(x-mu)/b)
 
 
-def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks: dict[int, Track]):
-  offset_vision_dist = lead.x[0] - RADAR_TO_CAMERA
+def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks: dict[int, Track],
+                          radar_to_camera: float = RADAR_TO_CAMERA):
+  offset_vision_dist = lead.x[0] - radar_to_camera
 
   def prob(c):
     prob_d = laplacian_pdf(c.dRel, offset_vision_dist, lead.xStd[0])
@@ -156,10 +160,11 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks
     return None
 
 
-def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: float, model_v_ego: float, lead_prob: float):
+def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: float, model_v_ego: float, lead_prob: float,
+                               radar_to_camera: float = RADAR_TO_CAMERA):
   lead_v_rel_pred = lead_msg.v[0] - model_v_ego
   return {
-    "dRel": float(lead_msg.x[0] - RADAR_TO_CAMERA),
+    "dRel": float(lead_msg.x[0] - radar_to_camera),
     "yRel": float(-lead_msg.y[0]),
     "vRel": float(lead_v_rel_pred),
     "vLead": float(v_ego + lead_v_rel_pred),
@@ -174,10 +179,11 @@ def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: floa
 
 
 def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capnp._DynamicStructReader,
-             model_v_ego: float, lead_prob: float, low_speed_override: bool = True) -> dict[str, Any]:
+             model_v_ego: float, lead_prob: float, low_speed_override: bool = True,
+             radar_to_camera: float = RADAR_TO_CAMERA) -> dict[str, Any]:
   # Determine leads, this is where the essential logic happens
   if len(tracks) > 0 and ready and lead_prob > .5:
-    track = match_vision_to_track(v_ego, lead_msg, tracks)
+    track = match_vision_to_track(v_ego, lead_msg, tracks, radar_to_camera=radar_to_camera)
   else:
     track = None
 
@@ -185,7 +191,7 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
   if track is not None:
     lead_dict = track.get_RadarState(lead_prob)
   elif (track is None) and ready and (lead_prob > .5):
-    lead_dict = get_RadarState_from_vision(lead_msg, v_ego, model_v_ego, lead_prob)
+    lead_dict = get_RadarState_from_vision(lead_msg, v_ego, model_v_ego, lead_prob, radar_to_camera=radar_to_camera)
 
   if low_speed_override:
     low_speed_tracks = [c for c in tracks.values() if c.potential_low_speed_lead(v_ego)]
@@ -201,8 +207,10 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
 
 class RadarD:
   def __init__(self, delay: float = 0.0, *, adjacent_enabled: bool = False, radar_available: bool = False,
-               clock_pair_fn=None, honda_bosch_a_radar: bool = False, use_voacc: bool = False):
+               clock_pair_fn=None, honda_bosch_a_radar: bool = False, use_voacc: bool = False,
+               mount_learner: MountGeometryLearner | None = None):
     self.use_voacc = use_voacc
+    self.mount_learner = mount_learner
     self.tracks: dict[int, Track] = {}
     self.honda_bosch_a = None
     if honda_bosch_a_radar:
@@ -309,6 +317,9 @@ class RadarD:
       self.v_ego_hist.append(self.v_ego)
       self.last_v_ego_frame = sm.recv_frame['carState']
 
+    mount_geom = self.mount_learner.geometry if self.mount_learner is not None else None
+    radar_to_camera = mount_geom.effective_radar_to_camera_m if mount_geom is not None else RADAR_TO_CAMERA
+
     if self.honda_bosch_a is not None:
       self.honda_bosch_a.update_tracks(sm, rr, self)
     else:
@@ -325,11 +336,13 @@ class RadarD:
 
         # align v_ego by a fixed time to align it with the radar measurement
         v_lead = rpt[2] + self.v_ego_hist[0]
+        raw_y = rpt[1]
+        aligned_y = mount_geom.align_radar_y(rpt[0], raw_y) if mount_geom is not None else raw_y
 
         # create the track if it doesn't exist or it's a new track
         if ids not in self.tracks:
           self.tracks[ids] = Track(ids, v_lead, self.kalman_params)
-        self.tracks[ids].update(rpt[0], rpt[1], rpt[2], v_lead)
+        self.tracks[ids].update(rpt[0], aligned_y, rpt[2], v_lead, raw_y_rel=raw_y)
 
     # *** publish radarState ***
     self.radar_state_valid = sm.all_checks()
@@ -353,17 +366,81 @@ class RadarD:
 
       if self.use_voacc:
         self.radar_state.leadOne = get_lead(self.v_ego, self.ready, {}, leads_v3[0], model_v_ego,
-                                          self.lead_prob_filters[0].x, low_speed_override=False)
+                                          self.lead_prob_filters[0].x, low_speed_override=False,
+                                          radar_to_camera=radar_to_camera)
         self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, {}, leads_v3[1], model_v_ego,
-                                          self.lead_prob_filters[1].x, low_speed_override=False)
+                                          self.lead_prob_filters[1].x, low_speed_override=False,
+                                          radar_to_camera=radar_to_camera)
       elif self.honda_bosch_a is not None:
         self.radar_state.leadOne, self.radar_state.leadTwo = self.honda_bosch_a.leads(sm, self, model_v_ego)
       else:
-        self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x, low_speed_override=True)
+        self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego,
+                                          self.lead_prob_filters[0].x, low_speed_override=True,
+                                          radar_to_camera=radar_to_camera)
         self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego,
-                                          self.lead_prob_filters[1].x, low_speed_override=False)
+                                          self.lead_prob_filters[1].x, low_speed_override=False,
+                                          radar_to_camera=radar_to_camera)
+    if self.mount_learner is not None:
+      self._update_mount_geometry(sm)
     if self.adjacent_enabled:
       self._qualified_adjacent(sm, rr)
+
+  def _update_mount_geometry(self, sm: messaging.SubMaster) -> None:
+    learner = self.mount_learner
+    if learner is None:
+      return
+    try:
+      if 'extrinsicsCalibration' in sm.updated and sm.updated['extrinsicsCalibration']:
+        cal = sm['extrinsicsCalibration']
+        if len(cal.rpyCalib) >= 3 and cal.calStatus == log.ExtrinsicsCalibration.Status.calibrated:
+          learner.observe_calibration(float(cal.rpyCalib[1]), float(cal.rpyCalib[2]), valid=True)
+      cs = sm['carState']
+      md = sm['modelV2']
+      if not (cs.canValid and not cs.canTimeout and self.ready):
+        return
+      if self.radar_state is not None and len(md.leadsV3) > 0:
+        l1 = self.radar_state.leadOne
+        ml = md.leadsV3[0]
+        if l1.present and l1.radar and len(ml.x) > 0 and len(ml.y) > 0:
+          track = self.tracks.get(int(l1.radarTrackId))
+          raw_y = track.raw_yRel if track is not None else float(l1.yRel)
+          learner.observe_radar_vision_lead(
+            v_ego=float(cs.vEgo),
+            steering_angle_deg=float(cs.steeringAngleDeg),
+            yaw_rate=float(cs.yawRate),
+            raw_radar_d_rel=float(l1.dRel),
+            raw_radar_y_rel=float(raw_y),
+            v_lead=float(l1.vLead),
+            model_x=float(ml.x[0]),
+            model_y=float(ml.y[0]),
+            model_prob=float(ml.prob),
+            gas_pressed=bool(cs.gasPressed),
+            brake_pressed=bool(cs.brakePressed),
+          )
+      if 'carControl' in sm.seen and sm.seen['carControl'] and len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and len(md.laneLineStds) >= 3:
+        ll = md.laneLines[1]
+        rl = md.laneLines[2]
+        if len(ll.y) > 0 and len(rl.y) > 0:
+          lc_active = int(md.meta.laneChangeState) != 0
+          learner.observe_straight_lanes(
+            now_s=time.monotonic(),
+            lat_active=bool(sm['carControl'].latActive),
+            v_ego=float(cs.vEgo),
+            steering_angle_deg=float(cs.steeringAngleDeg),
+            yaw_rate=float(cs.yawRate),
+            left_blinker=bool(cs.leftBlinker),
+            right_blinker=bool(cs.rightBlinker),
+            lane_change_active=lc_active,
+            left_y=float(ll.y[0]),
+            right_y=float(rl.y[0]),
+            left_prob=float(md.laneLineProbs[1]),
+            right_prob=float(md.laneLineProbs[2]),
+            left_std=float(md.laneLineStds[1]),
+            right_std=float(md.laneLineStds[2]),
+          )
+      learner.maybe_save()
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+      pass
 
   def publish(self, pm: messaging.PubMaster):
     assert self.radar_state is not None
@@ -412,14 +489,26 @@ def main() -> None:
   cloudlog.info("radard got CarParams")
 
   # *** setup messaging
-  sm = messaging.SubMaster(['modelV2', 'carState', 'radarTracks'], poll='modelV2')
+  sm = messaging.SubMaster(['modelV2', 'carState', 'radarTracks', 'carControl', 'extrinsicsCalibration'],
+                           poll='modelV2',
+                           ignore_alive=['carControl', 'extrinsicsCalibration'],
+                           ignore_valid=['carControl', 'extrinsicsCalibration'])
   adjacent_enabled = feature_enabled(params, CP, 'conditional', os.environ) and 'REPLAY' not in os.environ
   pm = messaging.PubMaster(['radarState', 'starpilotRadarState'] if adjacent_enabled else ['radarState'])
 
   from opendbc.car.honda.bosch_a_radar import VERIFIED_BOSCH_A_CARS
   honda_bosch_a = CP.brand == "honda" and CP.carFingerprint in VERIFIED_BOSCH_A_CARS and not CP.radarUnavailable
+  auto_learn_raw, auto_learn_ok = read_saved(params, 'ForceAutoTuneOff', 4)
+  mount_learner = None
+  if 'REPLAY' not in os.environ and not CP.notCar:
+    mount_learner = MountGeometryLearner(
+      fingerprint=str(CP.carFingerprint),
+      vin=str(CP.carVin),
+      enabled=not (auto_learn_ok and auto_learn_raw == b'1'),
+    )
   RD = RadarD(CP.radarDelay, adjacent_enabled=adjacent_enabled, radar_available=not CP.radarUnavailable,
-              honda_bosch_a_radar=honda_bosch_a, use_voacc=voacc_selected(params, CP))
+              honda_bosch_a_radar=honda_bosch_a, use_voacc=voacc_selected(params, CP),
+              mount_learner=mount_learner)
   set_core_affinity([3, 5])
 
   while 1:
