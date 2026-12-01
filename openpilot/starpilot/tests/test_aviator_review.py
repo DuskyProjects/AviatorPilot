@@ -309,6 +309,68 @@ class TestAviatorReview(unittest.TestCase):
       self.assertEqual(snap2["review"]["previousDrive"]["routeId"], "00000006--0a842f1747")
       self.assertIsNotNone(snap2["review"]["previousDrive"]["curveTrackingPct"])
 
+  def test_plots_extract_solid_contiguous_window_without_gaps(self):
+    """Plot series must never contain >1200 ms gaps (plots.js breaks polylines at >1500 ms)."""
+    def make_choppy_spike_segment() -> list[_FakeEvent]:
+      events: list[_FakeEvent] = []
+      t0_ns = 2_000_000_000_000
+      dt = 0.05
+      events.append(_FakeEvent("lateralDelay", t0_ns, SimpleNamespace(lateralDelay=0.40)))
+      for step in range(int(60.0 / dt)):
+        t_s = step * dt
+        t_ns = t0_ns + int(t_s * 1e9)
+        # Frequent steeringPressed windows (creating 5+ second holes in clean stream) + single tight spike
+        pressed = (7.0 <= t_s < 12.0) or (20.0 <= t_s < 28.0) or (36.0 <= t_s < 44.0)
+        des = -0.020 if (45.0 <= t_s < 47.0) else 0.0012 * math.sin(0.25 * t_s)
+        events.append(_FakeEvent("carState", t_ns, SimpleNamespace(
+          vEgo=18.0, steeringPressed=pressed, steerFaultTemporary=False, steerFaultPermanent=False,
+        )))
+        events.append(_FakeEvent("carControl", t_ns, SimpleNamespace(latActive=True)))
+        events.append(_FakeEvent("controlsState", t_ns, SimpleNamespace(
+          desiredCurvature=des, curvature=0.95 * des,
+        )))
+        events.append(_FakeEvent("pandaStates", t_ns, [SimpleNamespace(faultStatus="none", faults=[])]))
+        events.append(_FakeEvent("selfdriveState", t_ns, SimpleNamespace(alertText1="", alertText2="", alertType="")))
+      return events
+
+    with tempfile.TemporaryDirectory() as tmp:
+      seg_choppy = Path(tmp) / "seg0.zst"
+      seg_clean = Path(tmp) / "seg1.zst"
+      seg_choppy.write_bytes(b"fake")
+      seg_clean.write_bytes(b"fake")
+      by_path = {
+        seg_choppy: make_choppy_spike_segment(),
+        seg_clean: _make_synthetic_segment_events(),
+      }
+
+      # 1. With both choppy-spike seg 0 and clean solid seg 1, clean seg 1 must win with zero gaps
+      review = analyze_route_segments(
+        "0000000a--6cceebcf41",
+        [(0, seg_choppy), (1, seg_clean)],
+        events_loader=lambda p: by_path[p],
+      )
+      curv = review["curvatureSeries"]
+      self.assertIsNotNone(curv)
+      self.assertEqual(curv["segment"], 1)
+      pts = curv["points"]
+      self.assertEqual(pts[0]["at"], 0)
+      max_gap = max(pts[i]["at"] - pts[i - 1]["at"] for i in range(1, len(pts)))
+      self.assertLessEqual(max_gap, 1200)
+
+      # 2. Even if ONLY the choppy steeringPressed segment exists, active fallback renders a full solid line
+      review_only_choppy = analyze_route_segments(
+        "0000000a--6cceebcf41",
+        [(0, seg_choppy)],
+        events_loader=lambda p: by_path[p],
+      )
+      curv2 = review_only_choppy["curvatureSeries"]
+      self.assertIsNotNone(curv2)
+      self.assertGreaterEqual(curv2["durationS"], 45.0)
+      pts2 = curv2["points"]
+      self.assertEqual(pts2[0]["at"], 0)
+      max_gap2 = max(pts2[i]["at"] - pts2[i - 1]["at"] for i in range(1, len(pts2)))
+      self.assertLessEqual(max_gap2, 1200)
+
 
 if __name__ == "__main__":
   unittest.main()

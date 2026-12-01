@@ -57,7 +57,7 @@ CD6_VEHICLE_LABELS = {
   AVIATOR_FINGERPRINT: "Lincoln Aviator MK2",
   EXPLORER_FINGERPRINT: "Ford Explorer MK6",
 }
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 CACHE_FILENAME = "aviator-review-cache.json"
 HISTORY_FILENAME = "aviator-autotune-history.jsonl"
 MAX_HISTORY_ITEMS = 80
@@ -65,6 +65,9 @@ MAX_SCAN_SEGMENTS = 36
 MAX_SCAN_WALL_S = 120.0
 SERIES_MAX_POINTS = 140
 SERIES_CADENCE_S = 0.5
+SERIES_MAX_GAP_MS = 1200  # strictly under plots.js 1500 ms polyline break limit
+SERIES_MIN_CONTIGUOUS_PTS = 16
+SERIES_PREFERRED_CLEAN_DUR_S = 20.0
 
 # AviatorPilot verified baseline values (README + Drive 1-3 System-ID).
 AVIATOR_BASELINES: dict[str, float] = {
@@ -429,6 +432,52 @@ def _downsample_series(points: list[dict[str, Any]], max_points: int = SERIES_MA
   return [points[int(round(i * step))] for i in range(max_points)]
 
 
+def _split_contiguous_runs(points: list[dict[str, Any]], max_gap_ms: int = SERIES_MAX_GAP_MS) -> list[list[dict[str, Any]]]:
+  """Split a time-ordered series into gap-free contiguous runs so PlotGraph renders one solid line."""
+  if not points:
+    return []
+  runs: list[list[dict[str, Any]]] = []
+  cur: list[dict[str, Any]] = [points[0]]
+  for pt in points[1:]:
+    if pt["at"] - cur[-1]["at"] > max_gap_ms:
+      runs.append(cur)
+      cur = [pt]
+    else:
+      cur.append(pt)
+  runs.append(cur)
+  return runs
+
+
+def _rezero_series(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  if not points:
+    return []
+  t0 = points[0]["at"]
+  return [{**pt, "at": pt["at"] - t0} for pt in points]
+
+
+def _run_duration_s(points: list[dict[str, Any]]) -> float:
+  if len(points) < 2:
+    return 0.0
+  return max(0.0, (points[-1]["at"] - points[0]["at"]) / 1000.0)
+
+
+def _score_curvature_run(run: list[dict[str, Any]]) -> float:
+  """Score a gap-free curvature run, rewarding sustained curves without letting single spikes dominate."""
+  if len(run) < SERIES_MIN_CONTIGUOUS_PTS:
+    return -1.0
+  dur_s = _run_duration_s(run)
+  if dur_s < 7.0:
+    return -1.0
+  # Cap per-sample curvature at 10 /km (0.010 rad/m) so a single tight turn doesn't beat a full 45-60s curved clip
+  energy = sum(min(abs(float(p["desired"])) * 1e-3, 0.010) ** 2 for p in run)
+  if energy <= 1e-9:
+    return -1.0
+  curved_pts = sum(1 for p in run if abs(float(p["desired"])) >= 0.5)
+  dur_weight = min(dur_s / 30.0, 1.5)
+  curve_bonus = 1.0 if curved_pts >= 4 else 0.25
+  return energy * dur_weight * curve_bonus
+
+
 def _parse_autotune_log_event(msg_text: str, route_id: str, fallback_ts: float) -> dict[str, Any] | None:
   if "AviatorAutoTune persisted" not in msg_text:
     return None
@@ -503,14 +552,22 @@ def analyze_route_segments(
   lane_offsets_cm: list[float] = []
   ping_pong_episodes = 0
 
-  # Best plot windows (scored per segment so each chart is a clean, contiguous 60 s clip)
-  best_curv_score = -1.0
-  best_curv_seg = None
-  best_curv_points: list[dict[str, Any]] = []
+  # Best plot windows (strictly gap-free contiguous clips so PlotGraph never fragments into islands)
+  best_clean_curv_score = -1.0
+  best_clean_curv_seg = None
+  best_clean_curv_points: list[dict[str, Any]] = []
 
-  best_lane_score = -1
-  best_lane_seg = None
-  best_lane_points: list[dict[str, Any]] = []
+  best_active_curv_score = -1.0
+  best_active_curv_seg = None
+  best_active_curv_points: list[dict[str, Any]] = []
+
+  best_clean_lane_score = -1
+  best_clean_lane_seg = None
+  best_clean_lane_points: list[dict[str, Any]] = []
+
+  best_active_lane_score = -1
+  best_active_lane_seg = None
+  best_active_lane_points: list[dict[str, Any]] = []
 
   autotune_events: list[dict[str, Any]] = []
   segments_scanned = 0
@@ -555,12 +612,17 @@ def analyze_route_segments(
     lane_last_valid_t = -1e9
     lane_last_episode_t = -1e9
 
-    seg_curv_points: list[dict[str, Any]] = []
-    seg_curv_energy = 0.0
-    last_curv_sample_t = -1e9
+    seg_clean_curv_points: list[dict[str, Any]] = []
+    last_clean_curv_t = -1e9
 
-    seg_lane_points: list[dict[str, Any]] = []
-    last_lane_sample_t = -1e9
+    seg_active_curv_points: list[dict[str, Any]] = []
+    last_active_curv_t = -1e9
+
+    seg_clean_lane_points: list[dict[str, Any]] = []
+    last_clean_lane_t = -1e9
+
+    seg_active_lane_points: list[dict[str, Any]] = []
+    last_active_lane_t = -1e9
 
     try:
       for event in events:
@@ -650,11 +712,20 @@ def analyze_route_segments(
                 acc[2] += aligned_cmd * aligned_cmd
                 acc[3] += err * err
 
-            # Downsampled curve series (every 0.5 s) in 1/km (mrad/m) for crisp PlotGraph labels
-            if t_s - last_curv_sample_t >= SERIES_CADENCE_S and seg_first_t is not None:
-              last_curv_sample_t = t_s
-              seg_curv_energy += aligned_cmd * aligned_cmd
-              seg_curv_points.append({
+            # Clean hands-free curve series (every 0.5 s) in 1/km (mrad/m)
+            if t_s - last_clean_curv_t >= SERIES_CADENCE_S and seg_first_t is not None:
+              last_clean_curv_t = t_s
+              seg_clean_curv_points.append({
+                "at": int(round((t_s - seg_first_t) * 1000.0)),
+                "desired": round(aligned_cmd * 1000.0, 3),
+                "actual": round(actual_curv * 1000.0, 3),
+              })
+
+          # Continuous active-steering fallback series (tolerates light wheel touch / speed dips)
+          if lat_active and v_ego >= 5.0 and aligned_cmd is not None and seg_first_t is not None:
+            if t_s - last_active_curv_t >= SERIES_CADENCE_S:
+              last_active_curv_t = t_s
+              seg_active_curv_points.append({
                 "at": int(round((t_s - seg_first_t) * 1000.0)),
                 "desired": round(aligned_cmd * 1000.0, 3),
                 "actual": round(actual_curv * 1000.0, 3),
@@ -662,22 +733,34 @@ def analyze_route_segments(
 
         elif which == "modelV2":
           md = event.modelV2
+          probs = md.laneLineProbs
+          lines = md.laneLines
+          has_lines = len(probs) >= 3 and len(lines) >= 3 and len(lines[1].y) >= 1 and len(lines[2].y) >= 1
+          center_m = (0.5 * (float(lines[1].y[0]) + float(lines[2].y[0]))) if has_lines else float("nan")
+          valid_center = math.isfinite(center_m) and abs(center_m) <= 2.5
+
+          # Continuous active-lane fallback series (tolerates brief wheel touch / gentle bends)
+          if (lat_active and v_ego >= 10.0 and abs(desired_curv) <= 0.0025 and valid_center
+              and float(probs[1]) >= 0.40 and float(probs[2]) >= 0.40 and seg_first_t is not None):
+            if t_s - last_active_lane_t >= SERIES_CADENCE_S:
+              last_active_lane_t = t_s
+              seg_active_lane_points.append({
+                "at": int(round((t_s - seg_first_t) * 1000.0)),
+                "offsetCm": round(center_m * 100.0, 2),
+                "zero": 0.0,
+              })
+
           if not (lat_active and not steering_pressed and v_ego >= LANE_MIN_VEGO_MPS and abs(desired_curv) <= LANE_MAX_CURV):
             if t_s - lane_last_valid_t > LANE_DROPOUT_GRACE_S:
               lane_reversals.clear()
               lane_last_sign = 0
             continue
-          probs = md.laneLineProbs
-          lines = md.laneLines
-          if len(probs) < 3 or len(lines) < 3 or float(probs[1]) < 0.50 or float(probs[2]) < 0.50:
+          if not has_lines or float(probs[1]) < 0.50 or float(probs[2]) < 0.50:
             if t_s - lane_last_valid_t > LANE_DROPOUT_GRACE_S:
               lane_reversals.clear()
               lane_last_sign = 0
             continue
-          if len(lines[1].y) < 1 or len(lines[2].y) < 1:
-            continue
-          center_m = 0.5 * (float(lines[1].y[0]) + float(lines[2].y[0]))
-          if not math.isfinite(center_m) or abs(center_m) > 2.5:
+          if not valid_center:
             continue
           lane_last_valid_t = t_s
           offset_cm = center_m * 100.0
@@ -698,9 +781,9 @@ def analyze_route_segments(
               lane_last_episode_t = t_s
               lane_reversals.clear()
 
-          if t_s - last_lane_sample_t >= SERIES_CADENCE_S and seg_first_t is not None:
-            last_lane_sample_t = t_s
-            seg_lane_points.append({
+          if t_s - last_clean_lane_t >= SERIES_CADENCE_S and seg_first_t is not None:
+            last_clean_lane_t = t_s
+            seg_clean_lane_points.append({
               "at": int(round((t_s - seg_first_t) * 1000.0)),
               "offsetCm": round(offset_cm, 2),
               "zero": 0.0,
@@ -718,15 +801,31 @@ def analyze_route_segments(
     if seg_first_t is not None and seg_last_t is not None and seg_last_t > seg_first_t:
       duration_s += min(120.0, seg_last_t - seg_first_t)
 
-    if len(seg_curv_points) >= 12 and seg_curv_energy > best_curv_score:
-      best_curv_score = seg_curv_energy
-      best_curv_seg = seg_num
-      best_curv_points = seg_curv_points
+    for run in _split_contiguous_runs(seg_clean_curv_points):
+      score = _score_curvature_run(run)
+      if score > best_clean_curv_score:
+        best_clean_curv_score = score
+        best_clean_curv_seg = seg_num
+        best_clean_curv_points = run
 
-    if len(seg_lane_points) >= 12 and len(seg_lane_points) > best_lane_score:
-      best_lane_score = len(seg_lane_points)
-      best_lane_seg = seg_num
-      best_lane_points = seg_lane_points
+    for run in _split_contiguous_runs(seg_active_curv_points):
+      score = _score_curvature_run(run)
+      if score > best_active_curv_score:
+        best_active_curv_score = score
+        best_active_curv_seg = seg_num
+        best_active_curv_points = run
+
+    for run in _split_contiguous_runs(seg_clean_lane_points):
+      if len(run) >= 12 and len(run) > best_clean_lane_score:
+        best_clean_lane_score = len(run)
+        best_clean_lane_seg = seg_num
+        best_clean_lane_points = run
+
+    for run in _split_contiguous_runs(seg_active_lane_points):
+      if len(run) >= 12 and len(run) > best_active_lane_score:
+        best_active_lane_score = len(run)
+        best_active_lane_seg = seg_num
+        best_active_lane_points = run
 
   if progress_cb is not None:
     progress_cb(total_segs, total_segs)
@@ -767,19 +866,40 @@ def analyze_route_segments(
 
   live_delay_med = round(statistics.median(delay_samples), 3) if delay_samples else None
 
+  # Prefer clean hands-free contiguous clips >= 20 s; fall back to continuous lat_active clips when hands touched the wheel.
+  if best_clean_curv_points and _run_duration_s(best_clean_curv_points) >= SERIES_PREFERRED_CLEAN_DUR_S:
+    best_curv_seg, best_curv_points = best_clean_curv_seg, best_clean_curv_points
+  elif best_active_curv_points and (
+    not best_clean_curv_points
+    or _run_duration_s(best_active_curv_points) > _run_duration_s(best_clean_curv_points) * 1.25
+  ):
+    best_curv_seg, best_curv_points = best_active_curv_seg, best_active_curv_points
+  else:
+    best_curv_seg, best_curv_points = best_clean_curv_seg, best_clean_curv_points
+
+  if best_clean_lane_points and _run_duration_s(best_clean_lane_points) >= SERIES_PREFERRED_CLEAN_DUR_S:
+    best_lane_seg, best_lane_points = best_clean_lane_seg, best_clean_lane_points
+  elif best_active_lane_points and len(best_active_lane_points) > len(best_clean_lane_points):
+    best_lane_seg, best_lane_points = best_active_lane_seg, best_active_lane_points
+  else:
+    best_lane_seg, best_lane_points = best_clean_lane_seg, best_clean_lane_points
+
+  curv_points_norm = _rezero_series(_downsample_series(best_curv_points))
+  lane_points_norm = _rezero_series(_downsample_series(best_lane_points))
+
   curv_series = {
     "segment": best_curv_seg,
     "units": "1/km",
-    "durationS": round((best_curv_points[-1]["at"] - best_curv_points[0]["at"]) / 1000.0, 1) if len(best_curv_points) > 1 else 0.0,
-    "points": _downsample_series(best_curv_points),
-  } if best_curv_points else None
+    "durationS": round(_run_duration_s(curv_points_norm), 1),
+    "points": curv_points_norm,
+  } if curv_points_norm else None
 
   lane_series = {
     "segment": best_lane_seg,
     "units": "cm",
-    "durationS": round((best_lane_points[-1]["at"] - best_lane_points[0]["at"]) / 1000.0, 1) if len(best_lane_points) > 1 else 0.0,
-    "points": _downsample_series(best_lane_points),
-  } if best_lane_points else None
+    "durationS": round(_run_duration_s(lane_points_norm), 1),
+    "points": lane_points_norm,
+  } if lane_points_norm else None
 
   return {
     "schemaVersion": CACHE_SCHEMA_VERSION,
@@ -872,7 +992,7 @@ class AviatorReviewManager:
       return
     try:
       data = json.loads(path.read_text(encoding="utf-8"))
-      if isinstance(data, dict) and data.get("schemaVersion") == CACHE_SCHEMA_VERSION and isinstance(data.get("routeId"), str):
+      if isinstance(data, dict) and data.get("schemaVersion") in (1, CACHE_SCHEMA_VERSION) and isinstance(data.get("routeId"), str):
         self._cached_review = data
     except (OSError, ValueError):
       pass
@@ -967,6 +1087,7 @@ class AviatorReviewManager:
       cached = self._cached_review
       cache_fresh = (
         cached is not None
+        and cached.get("schemaVersion") == CACHE_SCHEMA_VERSION
         and cached.get("routeId") == route_id
         and int(cached.get("segmentsTotal") or 0) == len(segments)
       )
