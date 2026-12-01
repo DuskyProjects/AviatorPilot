@@ -35,24 +35,25 @@ DEFAULT_PATH = Path('/data/starpilot/mount_geometry.json')
 ENV_PATH_KEY = 'AVIATOR_MOUNT_GEOMETRY_PATH'
 
 DEFAULT_RADAR_TO_CAMERA_M = 1.52
-MIN_RADAR_TO_CAMERA_M = 1.00
-MAX_RADAR_TO_CAMERA_M = 2.80
-RAW_DX_MIN_M = 0.60
-RAW_DX_MAX_M = 3.40
-DX_WARMUP_SAMPLES = 30
-DX_FULL_SAMPLES = 60
-DX_EMA_ALPHA = 0.004
-DX_HUBER_DELTA_M = 0.35
+MIN_RADAR_TO_CAMERA_M = 1.20
+MAX_RADAR_TO_CAMERA_M = 2.50
+RAW_DX_MIN_M = 0.80
+RAW_DX_MAX_M = 3.20
+RADAR_OBS_MIN_INTERVAL_S = 0.50  # 2 Hz max so warmup spans multiple cars/distances, not one 2 s clip
+DX_WARMUP_SAMPLES = 40
+DX_FULL_SAMPLES = 80
+DX_EMA_ALPHA = 0.008
+DX_HUBER_DELTA_M = 0.30
 
-MAX_RADAR_Y_OFFSET_M = 0.45
-MAX_RADAR_YAW_RAD = 0.035  # ~2.0 deg
-RAW_DY_MAX_M = 1.00
+MAX_RADAR_Y_OFFSET_M = 0.25
+MAX_RADAR_YAW_RAD = 0.025  # ~1.43 deg
+RAW_DY_MAX_M = 0.80
 RADAR_ALIGN_WARMUP_SAMPLES = 40
 RADAR_ALIGN_FULL_SAMPLES = 80
 RADAR_RLS_GAMMA = 0.995
 RADAR_RLS_D_CENTER_M = 25.0
-RADAR_RLS_RIDGE_Y = 4.0
-RADAR_RLS_RIDGE_YAW = 1200.0
+RADAR_RLS_RIDGE_Y = 12.0
+RADAR_RLS_RIDGE_YAW = 4000.0
 RADAR_RLS_HUBER_DELTA_M = 0.25
 
 MAX_CAMERA_Y_OFFSET_M = 0.12  # +-12 cm (~4.7 in)
@@ -60,10 +61,10 @@ RAW_LANE_MID_MAX_M = 0.35
 MIN_LANE_WIDTH_M = 2.90
 MAX_LANE_WIDTH_M = 4.20
 CAMERA_Y_MIN_INTERVAL_S = 0.50
-CAMERA_Y_WARMUP_SAMPLES = 60
-CAMERA_Y_FULL_SAMPLES = 100
+CAMERA_Y_WARMUP_SAMPLES = 40
+CAMERA_Y_FULL_SAMPLES = 80
 CAMERA_Y_MAX_IQR_M = 0.22
-CAMERA_Y_EMA_ALPHA = 0.005
+CAMERA_Y_EMA_ALPHA = 0.008
 CAMERA_Y_HUBER_DELTA_M = 0.10
 
 CALIB_SHIFT_RESET_RAD = 0.020  # ~1.15 deg physical remount detection
@@ -250,6 +251,7 @@ class MountGeometryLearner:
     self._saving = False
     self._dirty = False
     self._last_save_s = 0.0
+    self._last_radar_obs_s = -1e9
     self._last_camera_y_s = -1e9
 
     self._dx_buf: deque[float] = deque(maxlen=DX_WARMUP_SAMPLES)
@@ -335,6 +337,7 @@ class MountGeometryLearner:
     raw_radar_d_rel: float, raw_radar_y_rel: float, v_lead: float,
     model_x: float, model_y: float, model_prob: float,
     gas_pressed: bool = False, brake_pressed: bool = False,
+    now_s: float | None = None,
   ) -> None:
     """Update longitudinal RADAR_TO_CAMERA and lateral radar-to-camera alignment from raw radar + vision."""
     if not self.enabled:
@@ -344,7 +347,10 @@ class MountGeometryLearner:
       return
     if gas_pressed or brake_pressed:
       return
-    if v_ego < 8.0 or abs(steering_angle_deg) > 5.0 or abs(yaw_rate) > 0.015:
+    if now_s is not None:
+      if not _finite(now_s) or (float(now_s) - self._last_radar_obs_s) < RADAR_OBS_MIN_INTERVAL_S:
+        return
+    if v_ego < 8.0 or abs(steering_angle_deg) > 4.0 or abs(yaw_rate) > 0.010:
       return
     if model_prob < 0.85 or v_lead < 3.0 or abs(raw_radar_y_rel) > 1.2:
       return
@@ -357,8 +363,9 @@ class MountGeometryLearner:
     align_n = g.radar_align_samples
     changed = False
 
-    # 1. Longitudinal RADAR_TO_CAMERA (10-45 m clean straight-road leads)
-    if 10.0 <= raw_radar_d_rel <= 45.0:
+    # 1. Longitudinal RADAR_TO_CAMERA: require close, steady following (8-28 m, |dv| <= 2.5 m/s)
+    # where monocular vision depth has minimal scale error.
+    if 8.0 <= raw_radar_d_rel <= 28.0 and abs(float(v_ego) - float(v_lead)) <= 2.5:
       dx = float(model_x) - float(raw_radar_d_rel)
       if RAW_DX_MIN_M <= dx <= RAW_DX_MAX_M:
         if dx_n < DX_WARMUP_SAMPLES:
@@ -373,7 +380,7 @@ class MountGeometryLearner:
         changed = True
 
     # 2. Lateral radar-to-camera alignment: dy = (-model_y) - raw_radar_y_rel = a + b * (d - D0)
-    if 10.0 <= raw_radar_d_rel <= 55.0 and abs(steering_angle_deg) <= 4.0 and abs(yaw_rate) <= 0.010:
+    if 10.0 <= raw_radar_d_rel <= 50.0 and abs(steering_angle_deg) <= 3.5 and abs(yaw_rate) <= 0.008:
       dy = (-float(model_y)) - float(raw_radar_y_rel)
       if abs(dy) <= RAW_DY_MAX_M:
         # Huber-clamp measurement around current prediction once warmed up
@@ -402,6 +409,8 @@ class MountGeometryLearner:
         changed = True
 
     if changed:
+      if now_s is not None:
+        self._last_radar_obs_s = float(now_s)
       self._geometry = MountGeometry(
         version=g.version, fingerprint=g.fingerprint, vin=g.vin,
         calib_pitch_rad=g.calib_pitch_rad, calib_yaw_rad=g.calib_yaw_rad,
@@ -425,7 +434,7 @@ class MountGeometryLearner:
       return
     if now_s - self._last_camera_y_s < CAMERA_Y_MIN_INTERVAL_S:
       return
-    if v_ego < 15.0 or abs(steering_angle_deg) > 3.0 or abs(yaw_rate) > 0.005:
+    if v_ego < 12.0 or abs(steering_angle_deg) > 3.0 or abs(yaw_rate) > 0.005:
       return
     if left_prob < 0.80 or right_prob < 0.80 or left_std > 0.25 or right_std > 0.25:
       return

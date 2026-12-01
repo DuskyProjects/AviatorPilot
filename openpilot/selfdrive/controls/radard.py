@@ -416,6 +416,7 @@ class RadarD:
             model_prob=float(ml.prob),
             gas_pressed=bool(cs.gasPressed),
             brake_pressed=bool(cs.brakePressed),
+            now_s=time.monotonic(),
           )
       if 'carControl' in sm.seen and sm.seen['carControl'] and len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and len(md.laneLineStds) >= 3:
         ll = md.laneLines[1]
