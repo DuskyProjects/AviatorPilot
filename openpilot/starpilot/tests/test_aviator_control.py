@@ -144,6 +144,7 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     from types import SimpleNamespace
     from opendbc.car import structs
     from opendbc.car.ford.radar_interface import (
+      DELPHI_MRR_RADAR_MSG_COUNT,
       DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES,
       RadarInterface,
     )
@@ -157,6 +158,8 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     ri.prev_headerScanIndex = 0
     ri.radar_unavailable_hold_frames = 0
     vl = {"MRR_Header_InformationDetections": {"CAN_SCAN_INDEX": 0}, "MRR_Header_SensorCoverage": {"CAN_RANGE_COVERAGE": 42}}
+    for i in range(1, DELPHI_MRR_RADAR_MSG_COUNT + 1):
+      vl[f"MRR_Detection_{i:03d}"] = {f"CAN_SCAN_INDEX_2LSB_{i:02d}": 0, f"CAN_DET_VALID_LEVEL_{i:02d}": 0}
     ri.rcp = SimpleNamespace(vl=vl)
 
     # 5 frozen scan-index frames (all 0) trigger radarUnavailableTemporary and arm 33-frame hold
