@@ -421,7 +421,7 @@ class RadarD:
         ll = md.laneLines[1]
         rl = md.laneLines[2]
         if len(ll.y) > 0 and len(rl.y) > 0:
-          lc_active = int(md.meta.laneChangeState) != 0
+          lc_active = str(md.meta.laneChangeState) not in ('off', '0')
           learner.observe_straight_lanes(
             now_s=time.monotonic(),
             lat_active=bool(sm['carControl'].latActive),

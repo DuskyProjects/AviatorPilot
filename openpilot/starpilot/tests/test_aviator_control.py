@@ -159,7 +159,11 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     ri.radar_unavailable_hold_frames = 0
     vl = {"MRR_Header_InformationDetections": {"CAN_SCAN_INDEX": 0}, "MRR_Header_SensorCoverage": {"CAN_RANGE_COVERAGE": 42}}
     for i in range(1, DELPHI_MRR_RADAR_MSG_COUNT + 1):
-      vl[f"MRR_Detection_{i:03d}"] = {f"CAN_SCAN_INDEX_2LSB_{i:02d}": 0, f"CAN_DET_VALID_LEVEL_{i:02d}": 0}
+      vl[f"MRR_Detection_{i:03d}"] = {
+        f"CAN_SCAN_INDEX_2LSB_{i:02d}": 0,
+        f"CAN_DET_VALID_LEVEL_{i:02d}": 0,
+        f"CAN_DET_RANGE_{i:02d}": 0.0,
+      }
     ri.rcp = SimpleNamespace(vl=vl)
 
     # 5 frozen scan-index frames (all 0) trigger radarUnavailableTemporary and arm 33-frame hold
