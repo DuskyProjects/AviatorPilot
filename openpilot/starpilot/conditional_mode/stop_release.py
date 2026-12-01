@@ -14,6 +14,8 @@ CLEAR_DWELL_NS = 500_000_000
 MIN_TURN_PATH_M = 45.0
 MIN_TURN_FORWARD_M = 36.0
 MIN_TURN_LEAD_GAP_M = 4.0
+MIN_RADAR_FORWARD_M = 30.0
+MIN_RADAR_LEAD_GAP_M = 3.75
 
 
 def _supported(cp):
@@ -64,7 +66,11 @@ class StoppedLeadRelease:
           turn_displacement = y[-1] - y[0]
           turning = (turn_displacement * (-1 if car.leftBlinker else 1) >= 3. and
                      sum(math.hypot(b - a, d - c) for a, b, c, d in zip(x, x[1:], y, y[1:], strict=False)) >= MIN_TURN_PATH_M)
-      minimum_extent = MIN_TURN_FORWARD_M if turning else FROZEN_RAW_STOP_DISTANCE_M + STOP_MODEL_RELEASE_MARGIN_M
+      leads = [(slot, lead) for slot, lead in enumerate((sm['radarState'].leadOne, sm['radarState'].leadTwo)) if lead.present]
+      radar_confirmed = bool(leads) and all(lead.radar and lead.radarTrackId >= 0 for _, lead in leads)
+      minimum_extent = (MIN_RADAR_FORWARD_M if radar_confirmed else
+                        MIN_TURN_FORWARD_M if turning else
+                        FROZEN_RAW_STOP_DISTANCE_M + STOP_MODEL_RELEASE_MARGIN_M)
       if extent is None or extent < max(minimum_extent, detector.commit_distance_m + STOP_MODEL_RELEASE_MARGIN_M):
         self.reset()
         return False
@@ -81,8 +87,8 @@ class StoppedLeadRelease:
       if not tail or min(tail) < .3 or tail[-1] < 5. or any(b < a for a, b in zip(tail, tail[1:], strict=False)):
         self.reset()
         return False
-      leads = [(slot, lead) for slot, lead in enumerate((sm['radarState'].leadOne, sm['radarState'].leadTwo)) if lead.present]
-      minimum_gap = MIN_TURN_LEAD_GAP_M if turning else 6.3
+      minimum_gap = (MIN_RADAR_LEAD_GAP_M if radar_confirmed else
+                     MIN_TURN_LEAD_GAP_M if turning else 6.3)
       if not leads or any(lead.radar and lead.radarTrackId < 0 or not all(math.isfinite(v) for v in
           (lead.dRel, lead.vLead, lead.aLeadK, lead.yRel, lead.modelProb)) or
           not minimum_gap <= lead.dRel <= 18. or lead.vLead < .6 or lead.aLeadK < -.15 or
@@ -112,7 +118,8 @@ class StoppedLeadRelease:
             self.reset()
             return False
       key = (drive_id, cp.carFingerprint, tuple((str(config.safetyModel), config.safetyParam) for config in cp.safetyConfigs),
-             turning, tuple((slot, bool(lead.radar), lead.radarTrackId if lead.radar else -1) for slot, lead in leads))
+             turning and (not radar_confirmed or prefix_noise),
+             tuple((slot, bool(lead.radar), lead.radarTrackId if lead.radar else -1) for slot, lead in leads))
       stamp = int(sm.logMonoTime['modelV2'])
       if (key != self.key or not self.last_ns < now_ns <= self.last_ns + MAX_AGE_NS or stamp <= self.model_ns):
         self.reset()

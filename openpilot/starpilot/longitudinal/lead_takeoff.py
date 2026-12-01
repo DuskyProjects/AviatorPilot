@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import math
 
 from opendbc.car.toyota.values import CAR as TOYOTA, ToyotaFlags
+from openpilot.starpilot.model_geometry import STANDSTILL_RELEASE_SPEED_MPS
 
 BREAKAWAY_MIN_DISTANCE = 3.75
 BREAKAWAY_MIN_LEAD_SPEED = .6
@@ -186,8 +187,11 @@ def project(sm, cp, *, now_ns, drive_id, stop_plan, acceleration_max, mpc_accel,
                    any(radar.radar and radar.distance <= 18 and abs(radar.lateral) >= 1.5 and
                        abs(radar.distance - float(lead.x[0])) <= 4. for radar in leads)
                    for lead in model.leadsV3)
+    ego_speed = float(car.vEgo)
+    if car.standstill and getattr(car, 'vEgoRaw', 0.0) == 0.0 and -STANDSTILL_RELEASE_SPEED_MPS <= ego_speed < 0.0:
+      ego_speed = 0.0
     return Frame(now_ns, int(sm.logMonoTime['modelV2']), drive_id, bool(eligible), bool(car.standstill),
-                 float(car.vEgo), float(model.action.desiredAcceleration), float(mpc_accel), float(acceleration_max),
+                 ego_speed, float(model.action.desiredAcceleration), float(mpc_accel), float(acceleration_max),
                  float(follow_seconds), leads, bool(blocked or not light_current or stop_plan.takeoff_light or
                                                   stop_plan.forcing or stop_plan.should_stop or conflict),
                  maximum_breakaway=(getattr(cp, "carFingerprint", "") != TOYOTA.TOYOTA_HIGHLANDER_TSS2 or

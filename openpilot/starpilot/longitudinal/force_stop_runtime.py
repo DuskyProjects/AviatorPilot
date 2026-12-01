@@ -6,14 +6,16 @@ import math
 from opendbc.car.gm.values import CAR as GM, is_bolt_euv_longitudinal
 from openpilot.starpilot.conditional_mode.curve import frozen_raw_curve
 from openpilot.starpilot.conditional_mode.preferences import CEMOptions, decode_preferences, PreferenceError
-from openpilot.starpilot.conditional_mode.projection import _horizon
+from openpilot.starpilot.conditional_mode.projection import _horizon, _standstill_path_extent
 from openpilot.starpilot.conditional_mode.stop import (
   FROZEN_RAW_STOP_DISTANCE_M, STOP_MODEL_RELEASE_MARGIN_M, StopFrame as LightFrame, StopLead, StopLightDetector,
 )
 from openpilot.starpilot.lead_tracking import LeadDetector
 from openpilot.starpilot.longitudinal.enhanced_stop_hold import selected as always_hold_selected
 from openpilot.starpilot.longitudinal.force_stop import ForceStop, StopFrame, StopPlan, vehicle_tune
-from openpilot.starpilot.model_geometry import road_curvature, standstill_clear_horizon, standstill_release_speed
+from openpilot.starpilot.model_geometry import (
+  STANDSTILL_RELEASE_SPEED_MPS, road_curvature, standstill_clear_horizon, standstill_release_speed,
+)
 from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.longitudinal.stop_resume import StopResume
 from openpilot.starpilot.longitudinal.force_stop_braking import eligible as distance_braking_eligible, kona_eligible
@@ -23,6 +25,54 @@ from openpilot.starpilot.speed_limits.vision.stop_observation import CONTROL_STO
 KEY = 'ForceStops'
 OFFSET_KEY = 'ForceStopDistanceOffset'
 SOURCE_AGE_NS = 150_000_000
+
+
+def _standstill_speed(car) -> float:
+  speed = float(car.vEgo)
+  if car.standstill and getattr(car, 'vEgoRaw', 0.0) == 0.0 and -STANDSTILL_RELEASE_SPEED_MPS <= speed < 0.0:
+    return 0.0
+  return speed
+
+
+def _radar_lead_departure_clear(sm, car, model, extent: float | None, *,
+                                sign_confirmed: bool, forcing: bool, always_hold: bool) -> bool:
+  """Corroborated in-lane radar lead pulling away with clear forward model agreement."""
+  try:
+    if not car.standstill or sign_confirmed or forcing or always_hold:
+      return False
+    if extent is None or not math.isfinite(extent) or extent < 30.0:
+      return False
+    if model.action.shouldStop is not False:
+      return False
+    desired_accel = float(model.action.desiredAcceleration)
+    if not math.isfinite(desired_accel) or desired_accel < 0.25:
+      return False
+    velocities = tuple(model.velocity.x)
+    if len(velocities) != len(model.position.x) or not velocities:
+      return False
+    end_v = float(velocities[-1])
+    if not math.isfinite(end_v) or end_v < 5.0:
+      return False
+    radar = sm['radarState']
+    lead = radar.leadOne
+    if not (lead.present and lead.radar and int(lead.radarTrackId) >= 0):
+      return False
+    vals = (float(lead.dRel), float(lead.vLead), float(lead.aLeadK), float(lead.yRel), float(lead.modelProb))
+    if not all(math.isfinite(v) for v in vals):
+      return False
+    d_rel, v_lead, a_lead, y_rel, prob = vals
+    if not (3.75 <= d_rel <= 18.0 and v_lead >= 0.45 and a_lead >= -0.15 and abs(y_rel) <= 1.0 and prob >= 0.95):
+      return False
+    lead_two = radar.leadTwo
+    if lead_two.present:
+      d2, v2, a2 = float(lead_two.dRel), float(lead_two.vLead), float(lead_two.aLeadK)
+      if not all(math.isfinite(v) for v in (d2, v2, a2)):
+        return False
+      if d2 <= d_rel + 3.0 and (v2 < 0.45 or a2 < -0.15):
+        return False
+    return True
+  except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+    return False
 
 
 def standstill_takeoff_light(model, car) -> bool | None:
@@ -135,15 +185,16 @@ class ForceStopRuntime:
         self.reset()
         return self.plan
       stamp = int(sm.logMonoTime['modelV2'])
+      ego_speed = _standstill_speed(car)
       horizon = _horizon(model)
-      curvature = road_curvature(model, car.vEgo)
-      raw_curve = frozen_raw_curve(model, car.vEgo, sm['controlsState'].curvature, car.leftBlinker, car.rightBlinker)
+      curvature = road_curvature(model, ego_speed)
+      raw_curve = frozen_raw_curve(model, ego_speed, sm['controlsState'].curvature, car.leftBlinker, car.rightBlinker)
       lead = sm['radarState'].leadOne
       perception_available = horizon is not None and curvature is not None and raw_curve is not None
       tracked = None
       light_context = False
       if perception_available:
-        tracked = self.lead.step(lead, model, speed_mps=float(car.vEgo), t_follow_s=follow_seconds,
+        tracked = self.lead.step(lead, model, speed_mps=ego_speed, t_follow_s=follow_seconds,
                                  standstill=bool(car.standstill), observed_mono_s=stamp / 1e9, now_mono_s=now_ns / 1e9,
                                  radar_fresh=True, model_fresh=True, car_fresh=True, headway_fresh=follow_seconds is not None)
         perception_available = tracked.tracked is not None
@@ -153,7 +204,7 @@ class ForceStopRuntime:
                              float(lead.modelProb), tracked.tracked)
         observation = self.light.step(LightFrame(
           observed_mono_s=min(int(sm.logMonoTime[name]) for name in services) / 1e9,
-          now_mono_s=now_ns / 1e9, speed_mps=float(car.vEgo), model_horizon_m=horizon,
+          now_mono_s=now_ns / 1e9, speed_mps=ego_speed, model_horizon_m=horizon,
           model_stop_time_s=self.options.model_stop_s if self.options.stop_lights or takeoff_enabled else 0.0,
           traffic_mode=False, stop_sign_confirmed=False, forcing_stop=self.policy.forcing,
           lead=stop_lead, standstill=bool(car.standstill), left_blinker=bool(car.leftBlinker),
@@ -172,6 +223,10 @@ class ForceStopRuntime:
         fallback = standstill_takeoff_light(model, car)
         if fallback is not None:
           takeoff_observed, takeoff_light = True, fallback
+      if takeoff_enabled and _radar_lead_departure_clear(
+          sm, car, model, horizon if horizon is not None else _standstill_path_extent(model),
+          sign_confirmed=self.policy.sign_confirmed, forcing=self.policy.forcing, always_hold=self.always_hold):
+        takeoff_observed, takeoff_light = True, False
       if takeoff_enabled and not self.enabled:
         # Perception may veto takeoff while Force Stop stays entirely inactive.
         self.resume.reset()
@@ -199,7 +254,7 @@ class ForceStopRuntime:
         vision_distance = self.vision_stop.distance_m - float(car.vEgo) * (stamp - vision_sign) / 1e9
       dashboard_sign = dashboard_stop_sign(sm, now_ns=now_ns, drive_id=drive_id)
       # A stationary forecast tail alone does not identify a fixed stop line.
-      frame = StopFrame(stamp, float(car.vEgo), horizon, light_context, horizon is not None and horizon < 50,
+      frame = StopFrame(stamp, ego_speed, horizon, light_context, horizon is not None and horizon < 50,
                         bool(model.action.shouldStop), bool(car.standstill), True, bool(car.gasPressed),
                         tracked is not None and tracked.tracked is True, bool(lead.present), float(lead.dRel), float(lead.vLead),
                         raw_curve[1] if raw_curve is not None else False, curvature[0] if curvature is not None else None,

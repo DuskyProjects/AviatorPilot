@@ -275,11 +275,13 @@ class ForceStop:
     go_scene = available and horizon >= 50.0 and not frame.raw_model_stopped and not frame.model_should_stop
     held_before = self.previously_enabled and self.standstill_reason is not None
     engaged_stopped = not self.previously_enabled and frame.standstill
+    close_lead_stop = (not frame.always_hold and not self.sign_confirmed and
+                       frame.lead_present and frame.lead_distance_m < QUEUE_LEAD_MAX_M)
     if frame.standstill and self.sign_confirmed and self.standstill_reason != 'sign':
       self.standstill_since_ns = now
       self.standstill_reason = 'sign'
       self.distance = 0
-    elif frame.standstill and (self.forcing or engaged_stopped and stop_scene) and self.standstill_reason is None:
+    elif frame.standstill and (self.forcing or engaged_stopped and stop_scene) and self.standstill_reason is None and not close_lead_stop:
       self.standstill_since_ns = now
       self.standstill_reason = 'manual' if frame.always_hold else 'unclassified'
       self.distance = 0
@@ -288,9 +290,12 @@ class ForceStop:
         self.standstill_clear_ns = 0
       elif not self.standstill_clear_ns:
         self.standstill_clear_ns = now
+    lead_departing = (frame.lead_present and frame.lead_distance_m >= 3.75 and
+                      frame.lead_speed_mps >= 0.45 and not frame.model_should_stop)
     hold_expired = self.standstill_reason not in (None, 'sign', 'manual') and (
       now - self.standstill_since_ns >= STANDSTILL_HOLD_NS or
-      self.standstill_clear_ns > 0 and now - self.standstill_clear_ns >= STANDSTILL_CLEAR_NS)
+      self.standstill_clear_ns > 0 and now - self.standstill_clear_ns >= STANDSTILL_CLEAR_NS or
+      lead_departing)
     if held_before and frame.standstill and frame.resume_requested:
       self.resume_until_ns = now + 6_000_000_000
     if abs(speed) >= 2.0 or frame.lead_present or frame.tracking_lead:
@@ -308,7 +313,7 @@ class ForceStop:
       self.timer = 0
     elif held:
       self.timer = max(self.timer, STOP_COMMIT_TIME_S)
-    elif self.forcing and frame.standstill and not frame.sign and not frame.light and not frame.raw_model_stopped:
+    elif self.forcing and frame.standstill and (close_lead_stop or (not frame.sign and not frame.light and not frame.raw_model_stopped)):
       self.timer = 0
     else:
       self.timer = max(0, self.timer - DT_MDL * .25)
