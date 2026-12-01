@@ -58,8 +58,8 @@ export const AppDownloadReminder = {
   template: `<GxDialog v-if="visible" labelledby="gx-app-download-title" describedby="gx-app-download-description"
     class="gx-app-download" @close="dismiss">
     <img class="gx-app-download__icon" src="./assets/galaxy-icon-180.png" width="72" height="72" alt="" />
-    <h2 id="gx-app-download-title">Get the Galaxy app</h2>
-    <p id="gx-app-download-description">The most seamless way to connect to your StarPilot via Bluetooth, Wi-Fi, or over the network.</p>
+    <h2 id="gx-app-download-title">Get the companion app</h2>
+    <p id="gx-app-download-description">The most seamless way to connect to your AviatorPilot device via Bluetooth, Wi-Fi, or over the network.</p>
     <a class="gx-btn gx-app-download__get" :href="download.href" target="_blank" rel="noopener noreferrer" @click="dismiss">
       <i class="bi" :class="download.icon" aria-hidden="true"></i>{{ download.label }}</a>
     <div class="gx-app-download__actions">

@@ -21,15 +21,19 @@ AviatorPilot fixes those real-world pain points directly.
 ### Better for Everyone (Any Supported Vehicle)
 
 - **Stops Pushing Toward Curbs in Curves:** On suburban roads where one lane line fades next to a curb, stock Lane Centering guesses a wide lane width and pushes you straight toward the curb — or fights the driving model on the outside of a curve. AviatorPilot adds a universal road-edge & outside-curve guard so Lane Centering stays dead-center on straights without ever pushing you toward a curb.
-- **Natural, Human-Like Red-Light Stopping:** Instead of braking 50–100+ feet too early and awkwardly creeping forward at 1–3 mph for 5 seconds, AviatorPilot removes phantom moving-car headway from stationary stop lines, approaches at a natural pace, and settles smoothly to a clean stop right at the line.
-- **Learns Your Mount & Radar Automatically:** No need to peel off and reposition your comma mount. AviatorPilot quietly learns your camera's lateral mount offset, radar alignment (offset + angle), and hood length from normal driving — and resets automatically if you ever remount the device or switch cars.
+- **Natural, Human-Like Red-Light Stopping (All OP-Long Cars):** Brings smooth kinematic distance-controlled stopping to **all** openpilot-longitudinal vehicles (not just 3–5 specific models), removes phantom moving-car headway from stationary stop lines, approaches at a natural pace, and settles cleanly right at the line instead of creeping at 1–3 mph.
+- **Cleaner Stop-and-Go Queue Pull-Ups (All Radar Cars):** In Experimental Mode, lets radar pull smoothly up to a natural gap behind stopped traffic instead of stopping 20–30 feet short while keeping full emergency E2E brake override.
+- **Calmer Highway Tracking (Less Micro-Hunting):** Gently damps tiny lane-centering steering nudges above 40 mph once you're already centered within ~7 inches — cutting highway micro-chatter by up to 75% while keeping full curve authority and sustained drift correction active.
+- **Learns Your Mount & Radar Automatically (+ Stratosphere Dashboard):** No need to peel off and reposition your comma mount. AviatorPilot quietly learns your camera's lateral mount offset (even with Always-On Lateral enabled, preserving warmup progress across short drives), radar alignment (offset + angle), and hood length — with a live **Auto Mount & Radar Calibration** card and one-tap reset right in **Stratosphere**.
 - **Weight-Aware Curve Slowdown:** Automatically adjusts gentle curve slowdown based on your vehicle's actual curb weight — nimble sedans keep brisk curve speeds while heavier SUVs and trucks ease comfortably into tight turns.
-- **Smoother `comma four` Reliability:** Moves slow power and thermal reads off the main loop so the device stays responsive instead of stuttering under background load.
+- **Faster `comma four` & Working Blind-Spot Vision (`V-ASM`):** Moves slow power/thermal reads off the main loop and fixes `vasm_monitor` single-core CPU bottlenecks (cutting inference time by ~40% and ending endless camera-disconnect reconnect loops that starved the UI).
+- **Stratosphere Companion UI & Aviator Boot Logo:** Replaces the web companion with **Stratosphere** — featuring a bright sunlit-clouds Day theme and a deep thunderstorm Night theme — paired with a custom glowing `comma AVIATOR` winged boot splash.
 
 ### Extra Upgrades for Ford & Lincoln Drivers
 
 - **2× Faster Delphi MRR Radar:** Uses all four radar scan modes instead of discarding half of them, doubling radar refresh from `8.3 Hz` to **`16.7 Hz`** and cutting detection delay in half for quicker reactions to cut-ins and slowing traffic.
 - **No More False *"Take Control Immediately"* Alarms:** Extends StarPilot's Ford late-input reconciliation (previously limited only to the Mustang Mach-E) to **all** qualified Ford and Lincoln models, eliminating brief 2-second *"Communication Issue"* takeover chimes caused by normal millisecond CAN jitter.
+- **Smoother Mild Braking Across All Fords:** Extends gentle brake-onset rate limiting during mild highway and suburban slowdowns from Mach-E/CD6 to the entire Ford & Lincoln lineup while keeping full hard-braking authority for stops and FCW.
 - **BluePilot `7.1` Refinements:** Includes radar unfreeze protection when shifting from Reverse to Drive, smoother highway following above 50 mph, audible FCW alerts, clean cluster lane rendering, and cleared factory TJA nags.
 
 ### Purpose-Built for 2020–24 Lincoln Aviator & Ford Explorer (CD6)
@@ -38,8 +42,8 @@ The Aviator (`LINCOLN_AVIATOR_MK2`) and Explorer (`FORD_EXPLORER_MK6`) share For
 
 - **5× Faster Steering (`100 Hz`):** Matches Ford's native camera command rate instead of updating at `20 Hz`, noticeably sharpening corner entry and cutting steering lag.
 - **Tighter Corners Without Straightaway Ping-Pong:** Closed-loop pinion feedback and curve preview hold through tight suburban turns, while a road-curvature-aware damper cuts straightaway lane weaving in half without resisting real curves.
-- **Smooth 10-Speed Braking & Stopped-Car Pull-Ups:** Tuned specifically for the `10R60` transmission so braking stays progressive without abrupt brake slams, and slow pull-ups behind stopped traffic glide cleanly to a natural gap instead of stopping two car lengths short.
-- **Live Auto-Tuning & `Your Steering` Dashboard in Galaxy:** Learns subtle steering feel refinements over time while you drive, with a clean parked-only review page in Galaxy showing curve tracking, lane centering, and drive-to-drive progress.
+- **Smooth 10-Speed Braking:** Tuned specifically for the `10R60` transmission so low-speed braking stays progressive without abrupt brake slams.
+- **Live Auto-Tuning & `Your Steering` Dashboard in Stratosphere:** Learns subtle steering feel refinements over time while you drive, with a clean parked-only review page in Stratosphere showing full-drive curve tracking, lane centering, and drive-to-drive progress.
 
 ---
 
@@ -55,9 +59,9 @@ Measured from back-to-back daily driving logs on the same vehicle vs. stock Star
 
 ---
 
-## Quick Setup (Recommended Galaxy Settings)
+## Quick Setup (Recommended Stratosphere Settings)
 
-Everything works great right out of the box. For the best experience in **Galaxy**:
+Everything works great right out of the box. For the best experience in **Stratosphere** (your device's web companion at `http://<comma-ip>:8082`):
 
 - **Driving Model:** **Polaris Vega 2** *(fastest and smoothest in on-device testing)*
 - **Ford Lateral Controller:** **StarPilot Controller** *(runs the 100 Hz CD6 stack)*

@@ -211,7 +211,7 @@ createApp({
       <header class="gx-appbar">
         <button type="button" class="gx-icon-btn gx-appbar__back gx-back-btn" aria-label="Back" @click="routeBack"><i class="bi bi-arrow-left"></i></button>
         <div class="gx-appbar__pill">
-          <button type="button" class="gx-appbar__home" aria-label="Galaxy Home" @click="go('/')"><span class="gx-brand" aria-hidden="true"></span><span class="gx-appbar__title">Galaxy</span></button>
+          <button type="button" class="gx-appbar__home" aria-label="Stratosphere Home" @click="go('/')"><span class="gx-brand" aria-hidden="true"></span><span class="gx-appbar__title">Stratosphere</span></button>
           <ToggleSearch :enabled="!state.loading" :settings-enabled="state.monitorMode === 'local' && authState.status === 'authenticated'"
             :tools="visibleTools" :unauthorized="sessionExpired" :open-page="openSearchHit" />
           <div class="gx-appbar__right">
@@ -219,12 +219,12 @@ createApp({
             <span v-else class="gx-status-pill"><span class="gx-status-dot offline"></span>{{ connectionLabel }}</span>
             <button v-if="state.monitorMode === 'local' && authState.status === 'authenticated' && !authState.localAccess && !authState.gatewayAccess" type="button" class="gx-btn gx-btn--tonal" @click="signOut">Sign out</button></div>
         </div>
-        <button type="button" class="gx-icon-btn gx-theme-toggle" :aria-label="isLight ? 'Switch to dark mode' : 'Switch to light mode'" @click="toggleTheme"><i class="bi" :class="isLight ? 'bi-moon-stars-fill' : 'bi-sun-fill'"></i></button>
+        <button type="button" class="gx-icon-btn gx-theme-toggle" :aria-label="isLight ? 'Switch to thunderstorm night mode' : 'Switch to sunlit clouds day mode'" @click="toggleTheme"><i class="bi" :class="isLight ? 'bi-cloud-lightning-rain-fill' : 'bi-cloud-sun-fill'"></i></button>
         <button type="button" class="gx-icon-btn gx-appbar__menu" aria-label="Menu" @click="state.drawerOpen=true"><i class="bi bi-list"></i></button>
       </header>
       <div v-if="state.drawerOpen && !state.navPinned" class="gx-underlay" @click="state.drawerOpen=false"></div>
-      <aside class="gx-drawer" :class="{open:state.drawerOpen || state.navPinned}" aria-label="Galaxy navigation">
-        <div class="gx-drawer__header"><span class="gx-brand" aria-hidden="true"></span><span class="gx-drawer-title">Galaxy</span><button type="button" class="gx-icon-btn gx-drawer__pin" :aria-pressed="state.navPinned" :aria-label="state.navPinned ? 'Unpin navigation' : 'Pin navigation'" @click="togglePin"><i class="bi" :class="state.navPinned ? 'bi-pin-angle-fill' : 'bi-pin-angle'"></i></button></div>
+      <aside class="gx-drawer" :class="{open:state.drawerOpen || state.navPinned}" aria-label="Stratosphere navigation">
+        <div class="gx-drawer__header"><span class="gx-brand" aria-hidden="true"></span><span class="gx-drawer-title">Stratosphere</span><button type="button" class="gx-icon-btn gx-drawer__pin" :aria-pressed="state.navPinned" :aria-label="state.navPinned ? 'Unpin navigation' : 'Pin navigation'" @click="togglePin"><i class="bi" :class="state.navPinned ? 'bi-pin-angle-fill' : 'bi-pin-angle'"></i></button></div>
         <div class="gx-nav-section"><div class="gx-nav-section__title">Main</div>
           <button v-for="item in NAV.slice(0,3)" :key="item.path" type="button" class="gx-nav-item" :class="{active:isActive(item.path)}" @click="goFromMenu(item.path)"><i class="bi" :class="item.icon"></i><span>{{ item.name }}</span></button>
         </div>
@@ -234,19 +234,19 @@ createApp({
 
         </div>
         <div class="gx-nav-footer"><DevicePicker />
-          <button type="button" class="gx-nav-item" :class="{active:isActive('/galaxy')}" @click="goFromMenu('/galaxy')"><i class="bi bi-globe"></i><span>Galaxy Access &amp; Connections</span></button>
+          <button type="button" class="gx-nav-item" :class="{active:isActive('/galaxy')}" @click="goFromMenu('/galaxy')"><i class="bi bi-cloud-check"></i><span>Stratosphere Access &amp; Connections</span></button>
         </div>
       </aside>
       <main class="gx-content" :style="{'--route-direction': routeDirection}"><div class="gx-route-stage">
         <Transition name="gx-route" @before-enter="setPageActive($event, true)" @before-leave="setPageActive($event, false)"><div class="gx-route" :key="isActive('/recordings') ? '/recordings' : route.path.startsWith('/navigation') ? '/navigation' : route.path">
         <template v-if="state.loading && !state.error"></template>
         <GxNotice v-else-if="state.error" tone="danger">{{ state.error }}</GxNotice>
-        <section v-else-if="state.monitorMode === 'local' && authState.status !== 'authenticated'" class="gx-card gx-auth" aria-label="Galaxy sign in">
-          <div class="gx-section__header"><i class="bi bi-shield-lock"></i><h2 class="gx-section__title">Galaxy access</h2></div>
-          <p v-if="authState.status === 'checking'">Checking Galaxy access…</p>
-          <p v-else-if="authState.status === 'setup_required'">Remote Galaxy access is not configured.</p>
-          <p v-else-if="authState.status === 'unavailable'">Galaxy access is unavailable.</p>
-          <p v-else-if="authState.status === 'gateway_login'"><a class="gx-btn" href="/">Reconnect to Galaxy</a></p>
+        <section v-else-if="state.monitorMode === 'local' && authState.status !== 'authenticated'" class="gx-card gx-auth" aria-label="Stratosphere sign in">
+          <div class="gx-section__header"><i class="bi bi-shield-lock"></i><h2 class="gx-section__title">Stratosphere access</h2></div>
+          <p v-if="authState.status === 'checking'">Checking Stratosphere access…</p>
+          <p v-else-if="authState.status === 'setup_required'">Remote Stratosphere access is not configured.</p>
+          <p v-else-if="authState.status === 'unavailable'">Stratosphere access is unavailable.</p>
+          <p v-else-if="authState.status === 'gateway_login'"><a class="gx-btn" href="/">Reconnect to Stratosphere</a></p>
           <form v-else @submit.prevent="signIn"><label for="galaxy-password">Password</label><input id="galaxy-password" class="gx-field" type="password" v-model="authForm.password" minlength="8" maxlength="255" autocomplete="current-password" required><button class="gx-btn" type="submit">Sign in</button></form>
           <GxNotice v-if="authState.error" tone="danger">{{ authState.error }}</GxNotice>
 
@@ -255,7 +255,7 @@ createApp({
         <Home v-else-if="route.path === '/'" :mode="state.monitorMode" :unauthorized="sessionExpired" :go="go" />
         <LocalRecordingsPage v-else-if="isActive('/recordings') && authState.localAccess" :mode="state.monitorMode" :unauthorized="sessionExpired" :route-path="route.path" :go="go" />
         <div v-else-if="isActive('/recordings')" class="gx-stack">
-          <GxState title="Local connection required">Routes are unavailable through the Galaxy tunnel. Open Galaxy locally to access Routes.</GxState>
+          <GxState title="Local connection required">Routes are unavailable through the remote tunnel. Open Stratosphere locally to access Routes.</GxState>
           <LocalAccess :mode="state.monitorMode" :on-unauthorized="sessionExpired" />
         </div>
         <CamerasPage v-else-if="route.path === '/cameras'" :mode="state.monitorMode" :go="go" :unauthorized="sessionExpired" :tools="currentTool?.children || []" />
@@ -329,7 +329,7 @@ async function initialize() {
     if (state.monitorMode === "local") await auth.check()
     else authState.status = "preview"
   } catch {
-    if (generation === startupGeneration) state.error = "Galaxy could not connect. Reconnecting automatically…"
+    if (generation === startupGeneration) state.error = "Stratosphere could not connect. Reconnecting automatically…"
   } finally {
     if (generation === startupGeneration) {
       state.loading = false

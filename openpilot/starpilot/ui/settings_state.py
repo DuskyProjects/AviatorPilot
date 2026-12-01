@@ -41,7 +41,7 @@ class DestinationAvailability:
   request_revision: str | None = None
 
 
-RAIL = ((Destination.STAR, "StarPilot"), (Destination.DEVICE, "Device"), (Destination.NETWORK, "Network"),
+RAIL = ((Destination.STAR, "AviatorPilot"), (Destination.DEVICE, "Device"), (Destination.NETWORK, "Network"),
         (Destination.BLUETOOTH, "Bluetooth"), (Destination.TOGGLES, "Toggles"), (Destination.SOFTWARE, "Software"),
         (Destination.DEVELOPER, "Developer"))
 TILES = ((Destination.SOUNDS, "Sounds & Alerts", "sound"), (Destination.DRIVING_MODEL, "Driving Model", "aicar"),
@@ -59,7 +59,7 @@ COMPACT_MENU = (
   (Destination.DRIVING_MODEL, "Driving Model", "icons_mici/settings/device/lkas.png", 72, 56),
   (Destination.DRIVING_CONTROLS, "Driving Controls", "icons_mici/settings/device/lkas.png", 72, 56),
   (Destination.APPEARANCE, "Visuals", "icons_mici/settings/device/cameras.png", 64, 64),
-  (Destination.GALAXY, "Galaxy", "icons_mici/settings/galaxy.png", 64, 64),
+  (Destination.GALAXY, "Stratosphere", "icons_mici/settings/galaxy.png", 64, 64),
   (Destination.PAIR, "Pair to Connect", "icons_mici/settings/comma_icon.png", 33, 60),
   (Destination.DEVELOPER, "Developer", "icons_mici/settings/developer_icon.png", 64, 60),
 )

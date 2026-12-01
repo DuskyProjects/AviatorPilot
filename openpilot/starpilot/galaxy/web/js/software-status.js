@@ -565,7 +565,7 @@ export const SoftwarePage = {
       if (this.selectedVersion?.hash === this.downloadedCommit) return this.operations?.history?.downloadedReleaseNotes
       return null
     },
-    commitsUrl() { return this.data?.installed.branch ? `https://github.com/StarPilotHQ/StarPilot/commits/${encodeURIComponent(this.data.installed.branch)}/` : "" },
+    commitsUrl() { return this.data?.installed.branch ? `https://github.com/DuskyProjects/AviatorPilot/commits/${encodeURIComponent(this.data.installed.branch)}/` : "" },
   },
   methods: {
     switchRow,
@@ -674,7 +674,7 @@ export const SoftwarePage = {
     askRestart() {
       if (this.actionDisabled) return
       this.dialog = { action: "restart", title: "Restart device?",
-        message: "Galaxy will disconnect briefly. If an update is ready, it may install during the restart.", label: "Restart device" }
+        message: "Stratosphere will disconnect briefly. If an update is ready, it may install during the restart.", label: "Restart device" }
     },
     async restartDevice() {
       if (this.actionDisabled) return
@@ -690,7 +690,7 @@ export const SoftwarePage = {
       } catch (error) {
         this.restartState = ""
         if (error.status === 401) this.unauthorized()
-        else this.restartError = error.status ? error.message : "Galaxy lost the connection. Check whether the device is restarting before trying again."
+        else this.restartError = error.status ? error.message : "Stratosphere lost the connection. Check whether the device is restarting before trying again."
       }
     },
     closeDialog() { this.dialog = null },
@@ -833,7 +833,7 @@ export const SoftwarePage = {
           <div class="gx-actions">
             <button type="button" class="gx-btn gx-btn--tonal" :disabled="actionDisabled" @click="askRestart"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i> Restart device</button>
           </div>
-          <GxNotice v-if="restartState === 'requested'" tone="info">Restart requested. Galaxy will reconnect when the device is back online.</GxNotice>
+          <GxNotice v-if="restartState === 'requested'" tone="info">Restart requested. Stratosphere will reconnect when the device is back online.</GxNotice>
           <GxNotice v-if="restartError" tone="danger">{{ restartError }}</GxNotice>
         </section>
         <SystemMaintenance :unauthorized="unauthorized" />

@@ -17,17 +17,17 @@ def confirmation_question(request):
   if request.key in LABELS:
     return f"{verb} {LABELS[request.key][0].lower()}? This changes Panda firmware after the next device restart."
   if request.key == "AlphaLongitudinalEnabled":
-    return (f"{verb} Alpha Longitudinal after the next startup? StarPilot will request speed control instead of factory ACC. " +
+    return (f"{verb} Alpha Longitudinal after the next startup? AviatorPilot will request speed control instead of factory ACC. " +
             "Automatic Emergency Braking may be disabled; exact startup checks still apply.")
   if request.key == MUTE_CLUSTER_TAKEOVER:
     return ("Mute the cluster takeover chime and message after the next startup?" if request.value == "On" else
             "Restore the cluster takeover chime and message after the next startup?")
   if request.key == "GMPedalLongitudinal":
     return (f"{verb} Pedal Speed Control after the next startup? " +
-            "A compatible connected interceptor must be detected before StarPilot can control it.")
+            "A compatible connected interceptor must be detected before AviatorPilot can control it.")
   if request.key == "DisableOpenpilotLongitudinal":
     verb = "Turn off" if request.value == "On" else "Turn on"
-    return f"{verb} StarPilot speed control after the next startup? Steering stays unchanged."
+    return f"{verb} AviatorPilot speed control after the next startup? Steering stays unchanged."
   if request.key == "SubaruAvhStartup":
     return f"{verb} AVH ON at the next startup? A bounded request runs once in Park with the engine running."
   if request.key == "SubaruStopStartOff":
@@ -57,6 +57,6 @@ def confirmation_question(request):
   if request.key == "TeslaAOLDisengageOnBrake":
     return f"{verb} disarming Always On Lateral with the brake after the next startup? This applies with either Tesla harness."
   if request.key == "TeslaSpeedSync":
-    return (f"{verb} Comma can set speed on Tesla dashboard? While it is on, StarPilot keeps its own set speed and scrolls the " +
+    return (f"{verb} Comma can set speed on Tesla dashboard? While it is on, AviatorPilot keeps its own set speed and scrolls the " +
             "Tesla's set speed to match it.")
   raise ValueError("Unsupported vehicle preference")

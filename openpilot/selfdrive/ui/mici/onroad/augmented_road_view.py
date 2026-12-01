@@ -248,7 +248,7 @@ class AugmentedRoadView(CameraView):
     self._offroad_label = UnifiedLabel("start the car", 46, FontWeight.DISPLAY,
                                        alignment=TextAlignment.LEFT,
                                        alignment_vertical=TextAlignmentVertical.TOP)
-    self._offroad_sublabel = UnifiedLabel("to use StarPilot", 40, FontWeight.ROMAN,
+    self._offroad_sublabel = UnifiedLabel("to use AviatorPilot", 40, FontWeight.ROMAN,
                                           text_color=rl.Color(255, 255, 255, 166),
                                           alignment=TextAlignment.LEFT)
 
@@ -306,11 +306,11 @@ class AugmentedRoadView(CameraView):
 
   def render_offroad(self, rect: rl.Rectangle) -> None:
     if ui_state.panda_type == log.PandaState.PandaType.unknown:
-      title, detail = "StarPilot starting", "system booting"
+      title, detail = "AviatorPilot starting", "system booting"
     elif ui_state.ignition and not ui_state.started:
-      title, detail = "StarPilot can't start", "check alerts"
+      title, detail = "AviatorPilot can't start", "check alerts"
     else:
-      title, detail = "start the car", "to use StarPilot"
+      title, detail = "start the car", "to use AviatorPilot"
     self._offroad_label.set_text(title)
     self._offroad_sublabel.set_text(detail)
     rl.draw_rectangle_rec(rect, rl.BLACK)

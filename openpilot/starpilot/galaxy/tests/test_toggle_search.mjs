@@ -119,10 +119,10 @@ test("galaxy connections children appear in global search with Galaxy context", 
     entries.map(({ path, context }) => ({ path, context })),
     [
       { path: "/galaxy", context: "" },
-      { path: "/networks", context: "Galaxy Access & Connections" },
-      { path: "/bluetooth", context: "Galaxy Access & Connections" },
-      { path: "/bluetooth/uniden", context: "Galaxy Access & Connections" },
-      { path: "/bluetooth/controllers", context: "Galaxy Access & Connections" },
+      { path: "/networks", context: "Stratosphere Access & Connections" },
+      { path: "/bluetooth", context: "Stratosphere Access & Connections" },
+      { path: "/bluetooth/uniden", context: "Stratosphere Access & Connections" },
+      { path: "/bluetooth/controllers", context: "Stratosphere Access & Connections" },
     ],
   )
   assert.equal(searchSettings(entries, "uniden")[0].path, "/bluetooth/uniden")

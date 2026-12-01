@@ -35,7 +35,7 @@ class SettingsView:
       self._compact(state)
 
   def _large(self, state: SettingsState):
-    draw_settings_header(self.fonts, state.sidebar_expanded, "StarPilot", back=True)
+    draw_settings_header(self.fonts, state.sidebar_expanded, "AviatorPilot", back=True)
     icons = []
     for (_, title, icon), bounds in zip(TILES, tile_rects(state), strict=True):
       rect = rl.Rectangle(*bounds)

@@ -234,4 +234,4 @@ class HomeLayout(Widget):
 
   def _get_version_text(self) -> str:
     description = home_description(self.params.get("UpdaterCurrentDescription") or "")
-    return f"StarPilot {description}"
+    return f"AviatorPilot {description}"

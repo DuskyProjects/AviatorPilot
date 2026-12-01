@@ -15,7 +15,7 @@ export const GalaxyPage = {
   data: () => ({ url: '' }),
   template: `<div class="gx-settings gx-tunnel">
     <header class="gx-settings__header gx-page-header">
-      <div><h2>Galaxy Access &amp; Connections</h2><p>Remote access, app setup, networks, Bluetooth, and peripherals.</p></div>
+      <div><h2>Stratosphere Access &amp; Connections</h2><p>Remote access, app setup, networks, Bluetooth, and peripherals.</p></div>
       <div class="gx-actions">
         <button type="button" class="gx-btn gx-btn--tonal" @click="go('/logs/help')">Get help</button>
         <WikiHelp />
@@ -26,7 +26,7 @@ export const GalaxyPage = {
       <RemoteAccess title="Set up remote access" :mode="mode" :unauthorized="unauthorized" @link="url = $event" />
       <li class="gx-card gx-step" aria-label="Get the app">
         <div class="gx-step__head"><span class="gx-step__num" aria-hidden="true">2</span>
-          <div><h3>Get the app</h3><p>Choose the phone app or install Galaxy in your browser.</p></div></div>
+          <div><h3>Get the app</h3><p>Install Stratosphere in your browser or connect via the companion app.</p></div></div>
         <div class="gx-step__body">
           <AppStoreLinks><InstallApp :url="url" /></AppStoreLinks>
           <p class="gx-note">Connect through your Firestar Link, nearby Wi-Fi, or Bluetooth.</p>

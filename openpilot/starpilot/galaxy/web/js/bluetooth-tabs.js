@@ -18,7 +18,7 @@ export const BluetoothTabs = {
     go: { type: Function, default: path => { location.hash = path } },
   },
   data: () => ({ tabs: GALAXY_TABS }),
-  template: `<nav class="gx-settings-tabs" aria-label="Galaxy sections">
+  template: `<nav class="gx-settings-tabs" aria-label="Stratosphere sections">
     <button v-for="tab in tabs" :key="tab.id" type="button" class="gx-chip"
       :aria-pressed="active === tab.id" @click="go(tab.path)">{{ tab.label }}</button>
   </nav>`,

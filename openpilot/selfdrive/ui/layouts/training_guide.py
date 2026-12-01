@@ -414,8 +414,8 @@ class TrainingGuide(Widget):
     nxt = self._next
     self._loader = loader = TextureLoader()
 
-    welcome = HeroStep("bg_welcome", tr_noop("Welcome to StarPilot"),
-                       tr_noop("Let's review the functionality and limitations of StarPilot before getting started."),
+    welcome = HeroStep("bg_welcome", tr_noop("Welcome to AviatorPilot"),
+                       tr_noop("Let's review the functionality and limitations of AviatorPilot before getting started."),
                        loader)
     welcome.add_control(GuideButton(tr_noop("Begin Training"), nxt, rl.WHITE), BEGIN_RECT)
 
@@ -428,10 +428,10 @@ class TrainingGuide(Widget):
     dm_record.add_control(GuideButton(tr_noop("No"), lambda: self._record_front(False), _shade(TEAL[0], -0.55), rl.WHITE), DM_NO_RECT)
     dm_record.add_control(GuideButton(tr_noop("Yes"), lambda: self._record_front(True), rl.WHITE), DM_YES_RECT)
 
-    finish = HeroStep("bg_finish", tr_noop("Congratulations! You have completed StarPilot training."),
+    finish = HeroStep("bg_finish", tr_noop("Congratulations! You have completed AviatorPilot training."),
                       (
                         tr_noop("This guide can be replayed at any time from the device settings."),
-                        tr_noop("See the StarPilot wiki for features and supported vehicles."),
+                        tr_noop("See the AviatorPilot repository and StarPilot wiki for features and supported vehicles."),
                       ),
                       loader)
     finish.add_control(GuideButton(tr_noop("Restart"), self._restart, rl.Color(64, 64, 64, 255), rl.WHITE), RESTART_RECT)

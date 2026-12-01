@@ -55,7 +55,7 @@ try {
   const stepList = nodes.find(item => item.type === 'ol' && item.props.class === 'gx-steps')
   assert.equal(stepList.children.filter(item => item.type === 'li' && item.props.class?.includes('gx-step')).length, 2)
   assert.equal(nodes.filter(item => item.props.class === 'gx-step__head').length, 2)
-  assert.match(text(host), /Galaxy Access & Connections/)
+  assert.match(text(host), /Stratosphere Access & Connections/)
   assert.doesNotMatch(text(host), /MB today|Status:|offline app version/)
   assert.ok(tools.some(tool => tool.path === '/starport'), 'StarPort remains a standalone tool')
   assert.equal(nodes.filter(item => item.props.class === 'gx-menu-tile').length, 0)

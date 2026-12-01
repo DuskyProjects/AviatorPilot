@@ -245,7 +245,7 @@ for (const base of ["https://example.test/", "https://example.test/device-slug/"
 }
 const icon = readFileSync(new URL("../web/assets/galaxy-icon.svg", import.meta.url), "utf8")
 assert.match(icon, /fill="#fff"/)
-assert.match(icon, /fill="#6f42a6"/)
+assert.match(icon, /stop-color="#0e74cc"/)
 assert.doesNotMatch(icon, /<image|<script/)
 console.log("Galaxy Home source, lifecycle, and route checks passed")
 

@@ -2,9 +2,9 @@ import { requestJson } from "./startup.js"
 
 export const UPDATE_RESTART_KEY = "galaxy-update-restart"
 export const UPDATE_RESTART_PREPARED_KEY = "galaxy-update-prepared"
-export const UPDATE_RESTART_MESSAGE = "StarPilot is restarting after an update. Galaxy is waiting for your device to come online and will reconnect automatically."
+export const UPDATE_RESTART_MESSAGE = "AviatorPilot is restarting after an update. Stratosphere is waiting for your device to come online and will reconnect automatically."
 export const UPDATE_RESTART_TIMEOUT = 5 * 60 * 1000
-export const UPDATE_RESTART_TIMEOUT_MESSAGE = "Galaxy could not verify the update after five minutes. Your device may still be updating. Check its connection and refresh to read its status before trying another update."
+export const UPDATE_RESTART_TIMEOUT_MESSAGE = "Stratosphere could not verify the update after five minutes. Your device may still be updating. Check its connection and refresh to read its status before trying another update."
 
 export function savedUpdateRestart(storage = globalThis.sessionStorage) {
   try {

@@ -86,7 +86,7 @@ export const ConnectionLogs = {
     <div v-else class="gx-actions">
       <button type="button" class="gx-btn gx-btn--tonal" :disabled="captureBusy" @click="downloadConnectionLogs">{{ captureBusy ? 'Preparing ZIP…' : 'Download connection ZIP' }}</button>
     </div>
-    <p class="gx-note">Before collecting fresh logs, park and update your comma to the latest testing build from StarPilotHQ/StarPilot. Try the connection again.</p>
+    <p class="gx-note">Before collecting fresh logs, park and update your comma to the latest build from DuskyProjects/AviatorPilot. Try the connection again.</p>
     <GxNotice v-if="captureError" tone="danger">{{ captureError }}</GxNotice>
   </div>`,
 }
@@ -106,7 +106,7 @@ export const LocalAccess = {
     <div class="gx-section__header"><i class="bi bi-router" aria-hidden="true"></i><span class="gx-section__title">Local access</span></div>
     <GxNotice v-if="state.error" tone="danger">{{ state.error }}</GxNotice>
     <template v-else-if="state.data?.available">
-      <p>Connect your phone to the Galaxy hotspot or the same network as your comma, then open an address below. No Internet or Galaxy password needed.</p>
+      <p>Connect your phone to the Stratosphere hotspot or the same network as your comma, then open an address below. No Internet or Stratosphere password needed.</p>
       <ul class="gx-stack"><li v-if="state.data.name"><a :href="state.data.name" target="_blank" rel="noopener" class="gx-btn gx-btn--tonal gx-wrap">This comma · {{ state.data.name }}</a></li><li v-for="address in state.data.addresses" :key="address.interface + address.url"><a :href="address.url" target="_blank" rel="noopener" class="gx-btn gx-btn--tonal gx-wrap">{{ address.label }} · {{ address.url }}</a></li></ul>
       <p v-if="state.data.name" class="gx-note">The first comma on a network is galaxy.local; the next ones become galaxy-2.local, galaxy-3.local, and so on.</p>
       <p class="gx-note">Use the full http:// address and bookmark it. Allow local-network access if prompted. Your Firestar Link uses Internet instead.</p>

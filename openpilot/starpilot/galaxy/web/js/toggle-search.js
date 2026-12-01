@@ -198,18 +198,18 @@ export const ToggleSearch = {
   },
   template: `
     <div class="gx-searchbox" :class="{ open: state.open }">
-      <button type="button" ref="toggle" class="gx-icon-btn gx-search-toggle" :aria-label="state.open ? 'Close search' : 'Search Galaxy'" :aria-expanded="state.open"
+      <button type="button" ref="toggle" class="gx-icon-btn gx-search-toggle" :aria-label="state.open ? 'Close search' : 'Search Stratosphere'" :aria-expanded="state.open"
         :disabled="!enabled" @click="toggle"><i class="bi" :class="state.open ? 'bi-x-lg' : 'bi-search'"></i><span v-if="!state.open" class="gx-search-toggle__label" aria-hidden="true">Search</span></button>
       <div class="gx-searchwrap">
       <i class="bi bi-search gx-search__icon" aria-hidden="true"></i>
-      <input ref="input" v-model="state.query" class="gx-search gx-appbar__search" type="search" placeholder="Search Galaxy…"
-        aria-label="Search Galaxy" :disabled="!enabled" role="combobox" aria-autocomplete="list"
+      <input ref="input" v-model="state.query" class="gx-search gx-appbar__search" type="search" placeholder="Search Stratosphere…"
+        aria-label="Search Stratosphere" :disabled="!enabled" role="combobox" aria-autocomplete="list"
         :aria-expanded="showResults" aria-controls="gx-toggle-search-results"
         :aria-activedescendant="showResults && results.length ? 'gx-toggle-result-' + state.active : undefined"
         @input="onInput" @focus="onFocus" @keydown="onKey">
       </div>
       <Teleport to="body">
-        <div v-if="showResults && state.rect" id="gx-toggle-search-results" ref="results" class="gx-search-results" :style="resultsStyle" role="listbox" aria-label="Galaxy search results">
+        <div v-if="showResults && state.rect" id="gx-toggle-search-results" ref="results" class="gx-search-results" :style="resultsStyle" role="listbox" aria-label="Stratosphere search results">
           <p v-if="state.status === 'loading' && !results.length" class="gx-search-results__status" role="status">Searching…</p>
           <button v-for="(hit, index) in results" :key="(hit.path || hit.page) + ':' + hit.label" type="button" role="option"
             :id="'gx-toggle-result-' + index" class="gx-search-results__item" :class="{active:index === state.active}"

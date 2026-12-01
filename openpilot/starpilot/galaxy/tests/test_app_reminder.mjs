@@ -35,7 +35,7 @@ assert.ok(appReminderPreference.error)
 assert.equal(reminderHidden({}), false)
 assert.equal(reminderDismissed({}), false)
 const context = { download: APP_DOWNLOADS.ios, pref: { hidden: false }, dismissed: false }
-assert.match(AppDownloadReminder.template, /The most seamless way to connect to your StarPilot via Bluetooth, Wi-Fi, or over the network\./)
+assert.match(AppDownloadReminder.template, /The most seamless way to connect to your AviatorPilot device via Bluetooth, Wi-Fi, or over the network\./)
 assert.ok(AppDownloadReminder.computed.visible.call(context))
 context.pref.hidden = true
 assert.equal(AppDownloadReminder.computed.visible.call(context), false)

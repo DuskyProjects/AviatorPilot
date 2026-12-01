@@ -32,7 +32,7 @@
       ]
     },
     {
-      "name": "Galaxy Access & Connections",
+      "name": "Stratosphere Access & Connections",
       "path": "/galaxy",
       "icon": "bi-globe2",
       "description": "Remote access, app setup, networks, Bluetooth, and support",
@@ -42,7 +42,7 @@
           "name": "Networks",
           "path": "/networks",
           "icon": "bi-wifi",
-          "description": "Preferred Wi-Fi, cellular data and the Galaxy hotspot",
+          "description": "Preferred Wi-Fi, cellular data and the Stratosphere hotspot",
           "availability": "local-only"
         },
         {
@@ -182,7 +182,7 @@
       "name": "StarPort",
       "path": "/starport",
       "icon": "bi-phone",
-      "description": "Connect StarPilot directly to your car screen, customize its layout, save offline maps, and set up Spotify or phone audio",
+      "description": "Connect AviatorPilot directly to your car screen, customize its layout, save offline maps, and set up Spotify or phone audio",
       "availability": "local-only",
       "visibility": "authenticated",
       "children": [
