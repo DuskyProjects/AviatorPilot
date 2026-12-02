@@ -3,90 +3,80 @@
 [![Branch](https://img.shields.io/badge/branch-stable-blue)](https://github.com/DuskyProjects/AviatorPilot/tree/stable)
 [![Last Commit](https://img.shields.io/github/last-commit/DuskyProjects/AviatorPilot)](https://github.com/DuskyProjects/AviatorPilot)
 [![Base](https://img.shields.io/badge/base-StarPilot_7.0.3_%2B_BluePilot_7.1-1f4b99)](https://github.com/DuskyProjects/AviatorPilot)
-[![Hardware](https://img.shields.io/badge/hardware-comma_four-black)](https://comma.ai)
+[![Hardware](https://img.shields.io/badge/hardware-comma_3_%7C_3X_%7C_four-black)](https://comma.ai)
 
-**AviatorPilot** is a driving-quality-first openpilot fork built on **StarPilot `7.0.3`** (`openpilot 0.11.3`) and **BluePilot `7.1`**. It started as a deep engineering build for the **2020–24 Lincoln Aviator** and **2020–24 Ford Explorer**, and grew into a refined daily-driver upgrade packed with **universal improvements that make openpilot smoother, safer, and smarter on every supported vehicle** — without manual calibration, mount repositioning, or endless slider tweaking.
+**A daily-driver-first openpilot fork** built on **StarPilot `7.0.3`** (`openpilot 0.11.3`) and **BluePilot `7.1`**. Engineered for the **2020–24 Lincoln Aviator & Ford Explorer** and packed with universal steering, braking, and UI refinements for **every supported vehicle**.
 
-> **Install URL (comma 3 / 3X / four → Custom Software):**
-> `duskyprojects.github.io/install`
->
-> *(Enter this directly into **Custom Software** on your comma setup screen — all lowercase, HTTPS, works on comma 3, comma 3X, and comma four.)*
-
----
-
-## Why Use AviatorPilot?
-
-Stock forks often feel robotic in everyday suburban driving: hugging curbs when a lane line fades, braking way too early for red lights and creeping forward at 2 mph, drifting slightly off-center because your comma isn't mounted dead-center, or flashing random *"Communication Issue"* alarms on healthy drives.
-
-AviatorPilot fixes those real-world pain points directly.
-
-### Better for Everyone (Any Supported Vehicle)
-
-- **Stops Pushing Toward Curbs in Curves:** On suburban roads where one lane line fades next to a curb, stock Lane Centering guesses a wide lane width and pushes you straight toward the curb — or fights the driving model on the outside of a curve. AviatorPilot adds a universal road-edge & outside-curve guard so Lane Centering stays dead-center on straights without ever pushing you toward a curb.
-- **Hands-Free Traffic Takeoffs (All OP-Long Radar Cars):** No more sitting still waiting for you to tap the gas when the car ahead pulls away. AviatorPilot launches smoothly on its own behind departing traffic while still holding firmly for red lights and stop signs.
-- **Instant Braking From Cruise:** Fixes an underlying cruise-control windup bug that could cause a multi-second hesitation followed by a sudden brake jolt when transitioning from cruising to slowing down.
-- **Natural, Human-Like Red-Light Stopping (All OP-Long Cars):** Brings smooth distance-controlled stopping to **all** openpilot-longitudinal vehicles (not just 3–5 specific models), removes phantom moving-car headway from stationary stop lines, approaches at a natural pace, and settles cleanly right at the line instead of creeping at 1–3 mph.
-- **Cleaner Stop-and-Go Queue Pull-Ups (All Radar Cars):** In Experimental Mode, lets radar pull smoothly up to a natural gap behind stopped traffic instead of stopping 20–30 feet short while keeping full emergency E2E brake override.
-- **Calmer Highway Tracking (Less Micro-Hunting):** Gently damps tiny lane-centering steering nudges above 40 mph once you're already centered within ~7 inches — cutting highway micro-chatter by up to 75% while keeping full curve authority and sustained drift correction active.
-- **Learns Your Mount & Radar Automatically (+ Stratosphere Dashboard):** No need to peel off and reposition your comma mount. AviatorPilot quietly learns your camera's lateral mount offset (even with Always-On Lateral enabled, preserving warmup progress across short drives), radar alignment (offset + angle), and hood length — with a live **Auto Mount & Radar Calibration** card and one-tap reset right in **Stratosphere**.
-- **Weight-Aware Curve Slowdown:** Automatically adjusts gentle curve slowdown based on your vehicle's actual curb weight — nimble sedans keep brisk curve speeds while heavier SUVs and trucks ease comfortably into tight turns.
-- **Faster `comma four` & Working Blind-Spot Vision (`V-ASM`):** Moves slow power/thermal reads off the main loop and fixes `vasm_monitor` single-core CPU bottlenecks (cutting inference time by ~40% and ending endless camera-disconnect reconnect loops that starved the UI).
-- **Ready Out of the Box (Polaris Vega 2 + Curated Defaults):** Ships with **Polaris Vega 2** bundled as the default driving model (no Wi-Fi download needed) and pre-configured with Lane Centering (`80%` strength, `35%` model path), Automatic Lane Changes (requiring cruise, with gap closing), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic updates, and sensible Speed Limit Controller presets — while keeping Standard following distance and never overwriting your own later edits.
-- **AviatorPilot Device Branding & Stratosphere Companion UI:** Features a custom glowing `comma AVIATOR` winged boot splash, **AviatorPilot** on-device Home & settings screens, and **Stratosphere** — a bright sunlit-clouds Day theme and deep thunderstorm Night theme web companion, including a built-in **Give Feedback** page that attaches sanitized vehicle specs, ECU firmware, tuning sliders, crash tracebacks, and control logs (with VIN, serial, GPS, and passwords automatically stripped).
-
-### Extra Upgrades for Ford, Lincoln & GM Drivers
-
-- **Live Steering Auto-Tuning & `Your Steering` Dashboard in Stratosphere (All Angle-Steering Ford & Lincoln Models):** Automatically learns subtle steering feel refinements (low-speed curves, highway sweepers, straightaway dampening, lane changes, and anti-ping-pong lane centering strength) while you drive in both **StarPilot Controller** and **BluePilot Angle** modes across all 14 angle-steering Ford & Lincoln models — paired with unlocked angle feel sliders, a per-vehicle Auto Learn toggle, and a parked-only drive review dashboard in Stratosphere showing full-drive curve tracking, lane centering, and drive-to-drive progress *(excludes Transit LKA steering; pauses automatically if you select BluePilot Curvature)*.
-- **2× Faster Delphi MRR Radar (Ford/Lincoln):** Uses all four radar scan modes instead of discarding half of them, doubling radar refresh from `8.3 Hz` to **`16.7 Hz`** and cutting detection delay in half for quicker reactions to cut-ins and slowing traffic.
-- **No More False *"Take Control Immediately"* Alarms (Ford/Lincoln):** Extends StarPilot's Ford late-input reconciliation (previously limited only to the Mustang Mach-E) to **all** qualified Ford and Lincoln models, eliminating brief 2-second *"Communication Issue"* takeover chimes caused by normal millisecond CAN jitter.
-- **Verified Nexteer EPS Protections & Controller Upgrades (Select Ford/Lincoln & GM Trucks):** Built strictly from verified Nexteer RH850 EPS firmware — verified Nexteer Ford platforms (**2020–24 Aviator**, **2020–24 Explorer**, **2021–23 F-150**, **2022–23 F-150 Lightning**, **2022–24 Expedition**, and **2024 Ranger**) default to **StarPilot Controller** with steering overrun-wall protection, EPS current-load tapering, dynamic highway/recovery ramp shaping, fast `RampOut` recovery, smoother > 50 mph highway following, EV low-speed braking polish on F-150 Lightning, and true truck/SUV exterior body widths for curb clearance. Verified Nexteer GM T1XX trucks (**2020–21 Chevrolet Silverado 1500** & **GMC Sierra 1500**) get **3× faster** temporary lockout recovery, high-speed slew-wall shaping, accurate steering delay calibration, and true full-size truck width for curb clearance. Unverified platforms remain untouched.
-- **Smoother Mild Braking Across All Fords:** Extends gentle brake-onset rate limiting during mild highway and suburban slowdowns from Mach-E/CD6 to the entire Ford & Lincoln lineup while keeping full hard-braking authority for stops and FCW.
-- **BluePilot `7.1` Refinements:** Includes radar unfreeze protection when shifting from Reverse to Drive, smoother highway following above 50 mph, audible FCW alerts, clean cluster lane rendering, and cleared factory TJA nags.
-
-### Purpose-Built for 2020–24 Lincoln Aviator & Ford Explorer (CD6)
-
-The Aviator (`LINCOLN_AVIATOR_MK2`) and Explorer (`FORD_EXPLORER_MK6`) share Ford's CD6 steering rack, radar, ABS, and 10-speed transmission. AviatorPilot unlocks the full CD6 control stack on both while keeping each vehicle's true weight, balance, and body dimensions:
-
-- **5× Faster Steering (`100 Hz`):** Matches Ford's native camera command rate instead of updating at `20 Hz`, noticeably sharpening corner entry and cutting steering lag.
-- **Tighter Corners Without Straightaway Ping-Pong:** Closed-loop pinion feedback and curve preview hold through tight suburban turns, while a road-curvature-aware damper cuts straightaway lane weaving in half without resisting real curves.
-- **Smooth 10-Speed Braking & Responsive Highway Following:** Tuned specifically for the `10R60` transmission so low-speed braking stays progressive without abrupt brake slams, and highway following lets off the gas cleanly the moment traffic slows instead of hanging on the throttle.
+> ### Quick Install (Custom Software URL)
+> ```
+> duskyprojects.github.io/install
+> ```
+> Enter this all-lowercase URL in **Custom Software** on your comma 3, 3X, or four setup screen. **Polaris Vega 2** ships bundled — no extra model download required.
 
 ---
 
-## Real-World Results
+## Highlights
 
-Measured from back-to-back daily driving logs on the same vehicle vs. stock StarPilot + BluePilot:
+### Every Supported Vehicle
+- **Curb-Safe Lane Centering:** Stops pushing toward curbs when a lane line fades or in outside-curbed curves, while damping tiny highway micro-weave near center and keeping 100% authority in freeway curves.
+- **Natural Stops & Hands-Free Takeoffs:** Smooth distance-controlled red-light stopping across all OP-long cars (no 1–3 mph creep), instant cruise-to-brake response, and automatic takeoffs behind departing traffic on radar cars.
+- **Auto Mount & Radar Calibration:** Quietly learns camera lateral mount offset, radar alignment, and hood length as you drive — view or reset anytime in **Stratosphere**.
+- **Weight-Aware Curves & Snappier `comma four`:** Scales gentle curve slowdown to vehicle curb weight, eliminates `V-ASM` blind-spot CPU bottlenecks (~40% faster inference), and moves slow thermal/power reads off the main loop.
+- **Stratosphere Web Companion + Zero-SSH Feedback:** Bright Day / deep Night web UI with one-tap **Give Feedback** — automatically attaches privacy-scrubbed logs, drive telemetry, and ECU firmware (with offline queue + phone cellular relay, no SSH/ADB needed).
 
-- **~31% tighter curve tracking** with in-curve accuracy now up to **`97.7%`**, virtually zero steering max-out (`0.01%`), and **zero** curb-bound Lane Centering pushes on curbed 40–45 mph curves.
-- **50% fewer lane-weaving (ping-pong) episodes**, holding within **`~1 cm`** of dead center on straights (`~3 inches` typical variation).
-- **100% hands-free takeoffs from stops** — every stop behind departing traffic launched on its own with **zero** gas-pedal nudges (as quick as **`0.17 s`** roll-away) and **zero** false launches during a nearly 1-minute red-light wait.
-- **~79% fewer hard braking spikes** with immediate cruise-to-brake response (eliminating 1–6 second braking delays and highway throttle hang) and smooth, natural red-light stops.
-- **2× faster live radar (`16.7 Hz`, `99.9%` valid)** and **87% lower peak system timing jitter** on `comma four`.
-- **Zero** steering, cruise, CAN, or Panda safety faults across full mixed city/highway drives.
+### Ford, Lincoln & GM Extras
+- **Live Steering Auto-Tune (15 Angle-Steering Fords/Lincolns):** Adapts steering feel automatically across **StarPilot Controller** and **BluePilot Angle** (now including **2022–23 Lincoln Navigator**), with BluePilot **AngleSmoother** anti-weave and a parked **Your Steering** review dashboard in Stratosphere.
+- **2× Faster Delphi MRR Radar (`16.7 Hz`):** Uses all four radar scan modes instead of discarding half, cutting detection lag in half with reverse-to-drive unfreeze protection and silent-radar detection.
+- **No False *"Communication Issue"* Chimes:** Extends StarPilot's Ford late-input reconciliation to all qualified Ford/Lincoln models, plus smoother mild braking and hardened SYNC APIM GPS parsing.
+- **Verified Nexteer EPS Protections:** Firmware-verified overrun-wall, motor-current tapering, and true exterior body widths on **Aviator, Explorer, F-150, F-150 Lightning, Expedition, Navigator, Ranger**, and **2020–21 Silverado / Sierra 1500** (3× faster lockout recovery on GM T1XX).
+
+### 2020–24 Lincoln Aviator & Ford Explorer (CD6)
+- **`100 Hz` Steering (5× Faster):** Matches Ford's native camera command cadence for crisper turn-in and lower steering lag.
+- **Next-Gen Lateral Stack:** Filtered Smith Predictor pinion feedback, curve preview, clothoid rate feedforward, and dead-straight anti-weave damping.
+- **`10R60` Braking & Highway Following:** Progressive low-speed braking and immediate throttle release when highway traffic slows.
+
+---
+
+## Real-World Results *(vs. Stock StarPilot + BluePilot)*
+
+| Metric | Measured Result |
+| --- | --- |
+| Curve Tracking Accuracy | **~31% tighter** (up to **98.5%** on highway sweepers, **0** curb pushes) |
+| Straightaway Lane Hold | **~8–12 cm std** (~3–4 in variation, **50% less** ping-pong) |
+| Hands-Free Takeoffs | **100%** behind departing traffic (as fast as **0.17 s** roll-away) |
+| Braking Smoothness | **~79% fewer** hard braking spikes, instant cruise-to-brake handoff |
+| Radar & System Health | **16.7 Hz** live radar (**2×**), **87% lower** timing jitter, **0** safety faults |
 
 ---
 
-## Quick Setup (Pre-Configured Out of the Box)
+## Getting Started
 
-AviatorPilot automatically sets up its recommended settings on first boot (without ever overwriting your own later tweaks):
-
-- **Pre-enabled for every vehicle:** Lane Centering (`80%` strength, `35%` model path), Automatic Lane Changes (requiring cruise, with gap closing), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Force Stops, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic updates, and Standard (`1.45 s`) following distance.
-- **Auto-enabled on 2020–24 Aviator & Explorer (CD6):** **StarPilot Controller** (`100 Hz`) and **Use Pinion Yaw Sensor** turn on automatically on your very first drive.
-- **Default driving model included:** **Polaris Vega 2** ships bundled out of the box — no Wi-Fi model download needed to get started *(all other StarPilot models remain available in Stratosphere → Models)*.
+1. **Install** via `duskyprojects.github.io/install` — recommended daily-driver defaults auto-enroll once on first boot without ever overwriting your later changes.
+2. **Drive** — **2020–24 Aviator & Explorer** auto-enable **StarPilot Controller (`100 Hz`)** and **Use Pinion Yaw Sensor** automatically on drive 1.
+3. **Review or Report Issues** — open **Stratosphere** from your phone (`http://<device-ip>:8082` or via StarPort) to inspect **Your Steering**, **Auto Mount & Radar Calibration**, or send sanitized logs via **Give Feedback** (even offline over your phone's cellular connection).
 
 ---
 
-## Safety Philosophy
+<details>
+<summary><strong>Pre-Configured Out-of-the-Box Defaults</strong></summary>
 
-AviatorPilot drives strictly through factory-supported steering (**LCA**) and cruise (**ACC**) interfaces. It **never** flashes custom EPS firmware, **never** uses ParkAid or Emergency Steering Assist, and **never** weakens Panda safety limits — in fact, it adds tighter Panda pinion checksum verification, 100 Hz cadence-scaled limits, vehicle body-envelope curb checking, and strict vehicle/VIN reset guards on all learned calibration.
+- **All vehicles:** Bundled **Polaris Vega 2** driving model, Lane Centering (`80%` strength, `35%` E2E authority), Automatic Lane Changes (requires cruise, close gap), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Force Stops, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic offroad updates, sensible SLC offset presets, and Standard (`1.45 s`) following distance.
+- **2020–24 Aviator & Explorer (CD6):** **StarPilot Controller (`100 Hz`)**, **Use Pinion Yaw Sensor**, and **AngleSmoother (`1.6`)**.
 
----
+</details>
+
+<details>
+<summary><strong>Safety Philosophy</strong></summary>
+
+AviatorPilot drives strictly through factory-supported steering (**LCA**) and cruise (**ACC**) interfaces. It **never** flashes custom EPS firmware, **never** uses ParkAid or Emergency Steering Assist, and **never** weakens Panda safety limits — adding tighter Panda pinion checksum verification, 100 Hz cadence-scaled bounds, vehicle body-envelope curb guards, and automatic VIN/remount reset protection on learned calibration.
+
+</details>
 
 <details>
 <summary><strong>For Developers: Tests, Simulator & On-Device Builds</strong></summary>
 
 ```bash
-# Run core AviatorPilot, curb guard, ForceStop, mount calibration & telemetry tests
+# Run core AviatorPilot, curb guard, ForceStop, mount calibration & BluePilot port tests
 PYTHONPATH=.:opendbc_repo python3 -m unittest \
   openpilot.starpilot.lateral.tests.test_lane_centering \
   openpilot.starpilot.lateral.tests.test_lane_runtime \
@@ -98,6 +88,7 @@ PYTHONPATH=.:opendbc_repo python3 -m unittest \
   openpilot.starpilot.tests.test_aviator_defaults_and_eps \
   openpilot.starpilot.tests.test_aviator_review \
   openpilot.starpilot.tests.test_aviator_nextgen \
+  openpilot.starpilot.tests.test_bluepilot_upstream_ports \
   openpilot.system.hardware.tests.test_thermal_telemetry \
   openpilot.system.hardware.tests.test_power_telemetry -v
 
@@ -116,9 +107,9 @@ scons -u -j2 panda/board/obj/panda_h7.bin.signed panda/board/obj/version
 
 - **[openpilot](https://comma.ai/openpilot)** by comma.ai — core driving, perception, safety, and Panda foundation.
 - **[StarPilot](https://github.com/StarPilotHQ/StarPilot)** by firestar5683 and contributors — fork base, Galaxy companion app, Lane Centering 2.0, Force Stops, StarPilot Ford controller, and model runner.
-- **[BluePilot](https://github.com/BluePilotDev/bluepilot)** (`bp-7.0` / `bp-7.1` / `bp-dev`) principally developed by [Alan Polk](https://github.com/alan-polk) and BluePilot contributors — Ford lateral control library, Delphi MRR radar freeze hold, highway following smoother, and Ford cluster HUD.
+- **[BluePilot](https://github.com/BluePilotDev/bluepilot)** (`bp-7.0` / `bp-7.1` / `bp-dev`) principally developed by [Alan Polk](https://github.com/alan-polk) and BluePilot contributors — Ford lateral control library, AngleSmoother anti-weave, Delphi MRR radar freeze hold, highway following smoother, and Ford cluster HUD.
 - **[sunnypilot](https://github.com/sunnypilot/sunnypilot)** — shared openpilot enhancements and HKG angle steering work.
 
-Upstream contributors do not maintain or endorse AviatorPilot; please direct questions and issues for this fork to [DuskyProjects/AviatorPilot](https://github.com/DuskyProjects/AviatorPilot). See [CREDITS.md](CREDITS.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full provenance and third-party license notices (including Apache 2.0 Material Design Icons in `LICENSE-MDI`, MIT, and applicable upstream notices).
+Upstream contributors do not maintain or endorse AviatorPilot; please direct questions and issues to [DuskyProjects/AviatorPilot](https://github.com/DuskyProjects/AviatorPilot). See [CREDITS.md](CREDITS.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full provenance and licenses (including Apache 2.0 Material Design Icons in `LICENSE-MDI`, MIT, and upstream notices).
 
 > This project retains upstream components from Haibin Wen and SUNNYPILOT LLC subject to the notices preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
