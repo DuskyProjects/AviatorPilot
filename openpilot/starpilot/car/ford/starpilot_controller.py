@@ -825,13 +825,13 @@ class StarPilotFordController:
         self.stall_blip_count = 0  # episode over: the car is tracking again or the driver took it
 
     range_max = int(_clip(round(v_ego) * 2, 12, 60)) if is_aviator else 0
-    if is_aviator and self.recovery_ramp_frames_left > 0:
+    if self._is_nexteer_eps and self.recovery_ramp_frames_left > 0:
       self.recovery_ramp_frames_left -= 1
-      ramp_type = 3  # Immediate re-entry after recovery blip (FIH_LA_function)
-    elif is_aviator and (chassis_drive_mode in (7, 8, 9) or
-                         (v_ego >= 15.0 and abs(kappa_cmd) <= 0.0006 and not self.lane_change and
-                          chassis_drive_mode not in (3, 4))):
-      ramp_type = 1  # Medium ramp on steady cruising / Slippery mode (matches stock Aviator IPMA)
+      ramp_type = 3  # Immediate re-entry after recovery blip (Nexteer T3T6/CD6 FIH_LA_function)
+    elif self._is_nexteer_eps and ((is_aviator and chassis_drive_mode in (7, 8, 9)) or
+                                   (v_ego >= 15.0 and abs(kappa_cmd) <= 0.0006 and not self.lane_change and
+                                    not (is_aviator and chassis_drive_mode in (3, 4)))):
+      ramp_type = 1  # Medium ramp on steady straight highway cruising / CD6 Slippery mode
     else:
       ramp_type = 2  # Fast ramp in curves, lane changes, Excite mode, and low speed
 

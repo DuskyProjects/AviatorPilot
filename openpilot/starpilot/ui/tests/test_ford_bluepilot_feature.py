@@ -57,7 +57,7 @@ def test_compact_menu_has_three_controllers_and_versioned_options_page(tmp_path)
   primary, options = FordBluePilotFeature(o).rows(True)
   assert primary.key == MODE and primary.label == "Ford Controller"
   assert primary.choices == ("BluePilot Curvature", "BluePilot Angle", "StarPilot Controller")
-  assert primary.value == primary.default_value == "BluePilot Angle"
+  assert primary.value == primary.default_value == "StarPilot Controller"
   assert options.label == "BluePilot Controller Options" and options.value == BLUEPILOT_VERSION
   assert options.page == FeaturePage.BLUEPILOT and options.available
   assert feature_parent_page(options.page) == FeaturePage.TORQUE
@@ -67,7 +67,7 @@ def test_compact_menu_has_three_controllers_and_versioned_options_page(tmp_path)
 
 
 def test_retired_stock_choice_cannot_be_saved(tmp_path):
-  o = owner(tmp_path)
+  o = owner(tmp_path, CAR.FORD_ESCAPE_MK4)
   save(o, "disable_BP_lat_UI", b"1")
   assert rows(o)[MODE].value == "BluePilot Angle"
   assert rows(o)["lane_change_factor_high_ang"].available
@@ -230,7 +230,10 @@ def test_real_native_and_galaxy_owners_share_the_options_page(tmp_path):
   (CAR.FORD_MUSTANG_MACH_E_MK1, 'StarPilot Controller'),
   (CAR.FORD_EXPLORER_MK6, 'StarPilot Controller'),
   (CAR.LINCOLN_AVIATOR_MK2, 'StarPilot Controller'),
-  (CAR.FORD_F_150_MK14, 'BluePilot Angle'),
+  (CAR.FORD_F_150_MK14, 'StarPilot Controller'),
+  (CAR.FORD_F_150_LIGHTNING_MK1, 'StarPilot Controller'),
+  (CAR.FORD_EXPEDITION_MK4, 'StarPilot Controller'),
+  (CAR.FORD_RANGER_MK2, 'StarPilot Controller'),
   (CAR.FORD_ESCAPE_MK4, 'BluePilot Angle'),
 ])
 def test_vehicle_defaults_and_explicit_controller_choices(tmp_path, car, default):

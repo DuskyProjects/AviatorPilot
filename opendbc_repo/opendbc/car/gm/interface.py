@@ -20,7 +20,8 @@ from opendbc.car.gm.values import (volt_cc_pedal_profile, CAR, CarControllerPara
                                        VOLT_BSM_CAR, VOLT_CC_F1_WORD, BOLT_CC_WORDS, is_bolt_cc_profile, BOLT_PEDAL_REMOVED_WORDS,
                                    is_bolt_pedal_removed_profile, is_bolt_present_no_acc_pedal_profile)
 from opendbc.car.gm.values import (malibu_hybrid_profile, MALIBU_HYBRID_SOURCES,
-                                   is_volt_sdgm_accepted_envelope, volt_sdgm_accepted_accel_max)
+                                   is_volt_sdgm_accepted_envelope, volt_sdgm_accepted_accel_max,
+                                   GM_NEXTEER_T1XX_CARS)
 from opendbc.car.interfaces import CarInterfaceBase, TorqueFromLateralAccelCallbackType, LateralAccelFromTorqueCallbackType
 from opendbc.car.vin import VIN_UNKNOWN, is_valid_vin
 
@@ -42,6 +43,14 @@ class CarInterface(CarInterfaceBase):
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.sport, structs.CarState.GearShifter.low,
                     structs.CarState.GearShifter.eco, structs.CarState.GearShifter.manumatic)
+
+  @staticmethod
+  def get_lateral_body_dimensions(cp):
+    # Official exterior body dimensions (width excl. mirrors, length, height) in meters
+    # for verified Nexteer GM T1XX trucks (2020-21 Silverado 1500 / Sierra 1500).
+    if cp.carFingerprint in GM_NEXTEER_T1XX_CARS:
+      return 2.063, 5.885, 1.918
+    return None
 
   @classmethod
   def get_params(cls, candidate, fingerprint, car_fw, alpha_long, is_release, docs, *, auto_pedal=True, vin=VIN_UNKNOWN):

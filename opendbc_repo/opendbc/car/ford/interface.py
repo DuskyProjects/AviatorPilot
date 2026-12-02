@@ -24,11 +24,14 @@ class CarInterface(CarInterfaceBase):
   def get_lateral_body_dimensions(cp):
     # Official exterior body dimensions (width excl. mirrors, length, height) in meters
     # for road-edge clearance bounding in Lane Centering.
-    if cp.carFingerprint == CAR.LINCOLN_AVIATOR_MK2:
-      return 2.022, 5.062, 1.773
-    if cp.carFingerprint == CAR.FORD_EXPLORER_MK6:
-      return 2.004, 5.049, 1.778
-    return None
+    return {
+      CAR.LINCOLN_AVIATOR_MK2: (2.022, 5.062, 1.773),
+      CAR.FORD_EXPLORER_MK6: (2.004, 5.049, 1.778),
+      CAR.FORD_F_150_MK14: (2.029, 5.885, 1.961),
+      CAR.FORD_F_150_LIGHTNING_MK1: (2.032, 5.911, 1.989),
+      CAR.FORD_EXPEDITION_MK4: (2.029, 5.334, 1.946),
+      CAR.FORD_RANGER_MK2: (1.918, 5.350, 1.890),
+    }.get(cp.carFingerprint)
 
   @staticmethod
   def get_pid_accel_limits(CP, current_speed, cruise_speed, *, faster_takeoffs=False):

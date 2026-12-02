@@ -8,7 +8,7 @@ from opendbc.car.ford import fordcan
 from opendbc.car.ford.aol import qualified as qualified_aol
 from opendbc.car.ford.stock_cruise import FordStockCruiseButton, qualified as stock_switch_qualified
 from opendbc.car.ford.aol import profile_word
-from opendbc.car.ford.values import CarControllerParams, FordFlags, CAR, FORD_CD6_CARS
+from opendbc.car.ford.values import CarControllerParams, FordFlags, CAR, FORD_CD6_CARS, FORD_NEXTEER_T3T6_CD6_CARS
 from opendbc.car.interfaces import CarControllerBase, V_CRUISE_MAX
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -31,7 +31,7 @@ def anti_overshoot(apply_curvature, apply_curvature_last, v_ego):
 
 
 def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *, standstill: bool, stopping: bool) -> float:
-  if car_fingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 and not (standstill and stopping):
+  if car_fingerprint in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1) and not (standstill and stopping):
     return accel
   if car_fingerprint in FORD_CD6_CARS and not (stopping and (standstill or v_ego < 0.3)):
     # Drive 3-5 telemetry: CD6 10R60 rolling creep is ~0.20 m/s^2 below 4.5 mph (not 0.60 below 6.7 mph).
@@ -234,9 +234,9 @@ class CarController(CarControllerBase):
         accel_due_to_pitch = math.sin(CC.orientationNED[1]) * ACCELERATION_DUE_TO_GRAVITY
 
       accel_pitch_compensated = accel + accel_due_to_pitch
-      if self.CP.carFingerprint in FORD_CD6_CARS:
+      if self.CP.carFingerprint in FORD_NEXTEER_T3T6_CD6_CARS:
         # BluePilot 7.1 highway following smoother (50 mph engage / 45 mph release):
-        # Eliminates gas-brake rubber-banding behind highway traffic while preserving downhill braking.
+        # Eliminates gas-brake rubber-banding behind highway traffic while preserving immediate brake/throttle release.
         v_mph = CS.out.vEgo * 2.23694
         if v_mph > 50.0:
           self.bp_speed_allow = True
@@ -268,6 +268,7 @@ class CarController(CarControllerBase):
         else:
           self.bp_accel_last = accel
 
+      if self.CP.carFingerprint in FORD_CD6_CARS:
         # Split brake pre-charge (-0.18) vs brake decel (-0.22) and release (-0.08):
         # Lets the 3.0L TT V6 + 10R60 coast naturally through mild slowdowns without early hydraulic brake bite,
         # preserves PCM engine-braking modulation down to MIN_GAS (-0.50) instead of hard-cutting gas at -0.14,

@@ -1,12 +1,14 @@
 """StarPilot-owned Ford selection; BluePilot receives only its original mode values."""
 from enum import IntEnum
 
-from opendbc.car.ford.values import CAR
+from opendbc.car.ford.values import CAR, FORD_NEXTEER_T3T6_CD6_CARS
 from openpilot.starpilot.saved_source import read_saved
 
 KEY = "FordPrefLateralControl"
 CHOICES = ("BluePilot Curvature", "BluePilot Angle", "StarPilot Controller")
-TUNED_CARS = frozenset((CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_EXPLORER_MK6, CAR.LINCOLN_AVIATOR_MK2))
+# Verified Nexteer T3T6/CD6 platforms + Mach-E default to StarPilot Controller so
+# verified EPS protections and universal Lane Centering 2.0 work cleanly out of the box.
+TUNED_CARS = frozenset((CAR.FORD_MUSTANG_MACH_E_MK1,)) | FORD_NEXTEER_T3T6_CD6_CARS
 
 
 class FordController(IntEnum):

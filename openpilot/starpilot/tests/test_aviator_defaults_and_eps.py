@@ -302,6 +302,111 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       res_plain = c2.update_angle_strategy(cc_r, CS_plain, cc_r.actuators)
       self.assertAlmostEqual(res_stressed.path_angle, res_plain.path_angle, places=9, msg=str(unverified_car))
 
+  def test_verified_ford_t3t6_and_gm_t1xx_controller_upgrades(self):
+    from opendbc.car import structs
+    from opendbc.car.ford.carcontroller import CarController as FordCarController, apply_creep_compensation
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR as FORD_CAR, DBC as FORD_DBC, FORD_NEXTEER_T3T6_CD6_CARS
+    from opendbc.car.gm.interface import CarInterface as GMInterface
+    from opendbc.car.gm.values import CAR as GM_CAR, GM_NEXTEER_T1XX_CARS
+    from openpilot.starpilot.car.ford.controller_selection import FordController, default_controller
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+    from openpilot.starpilot.lateral.lane_clearance import interface_dimensions
+
+    # 1. Verified Ford T3T6/CD6 platforms default to StarPilot Controller; unverified C2 Fords keep BluePilot Angle
+    for car_fp in FORD_NEXTEER_T3T6_CD6_CARS:
+      self.assertEqual(default_controller(SimpleNamespace(brand="ford", carFingerprint=car_fp)), FordController.STARPILOT, str(car_fp))
+    for unverified_fp in (FORD_CAR.FORD_ESCAPE_MK4, FORD_CAR.FORD_BRONCO_SPORT_MK1, FORD_CAR.FORD_FOCUS_MK4, FORD_CAR.FORD_MAVERICK_MK1):
+      self.assertEqual(default_controller(SimpleNamespace(brand="ford", carFingerprint=unverified_fp)), FordController.BLUEPILOT_ANGLE, str(unverified_fp))
+
+    # 2. Official exterior body dimensions valid for all verified Ford T3T6/CD6 & GM T1XX vehicles, None for unverified
+    for car_fp in FORD_NEXTEER_T3T6_CD6_CARS:
+      body = interface_dimensions(FordInterface, SimpleNamespace(carFingerprint=car_fp))
+      self.assertIsNotNone(body, str(car_fp))
+      self.assertTrue(body.valid, str(car_fp))
+      self.assertGreaterEqual(body.width, 1.9)
+    self.assertIsNone(interface_dimensions(FordInterface, SimpleNamespace(carFingerprint=FORD_CAR.FORD_ESCAPE_MK4)))
+
+    for gm_fp in GM_NEXTEER_T1XX_CARS:
+      body = interface_dimensions(GMInterface, SimpleNamespace(carFingerprint=gm_fp))
+      self.assertIsNotNone(body, str(gm_fp))
+      self.assertTrue(body.valid, str(gm_fp))
+      self.assertAlmostEqual(body.width, 2.063, places=3)
+    self.assertIsNone(interface_dimensions(GMInterface, SimpleNamespace(carFingerprint=GM_CAR.CHEVROLET_EQUINOX)))
+
+    # 3. Dynamic LatCtlRampType_D_Rq (Medium=1 straight highway, Fast=2 curve, Immediate=3 recovery) on verified T3T6
+    fp = {b: {} for b in range(7)}
+
+    def make_ford_ctrl(car_fp):
+      cp = FordInterface.get_params(car_fp, fp, [], False, False, False)
+      inputs = SimpleNamespace(
+        model=SimpleNamespace(
+          meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
+          orientationRate=SimpleNamespace(z=[0.0] * 33),
+          position=SimpleNamespace(x=[float(i) for i in range(33)]),
+        ),
+        lp=SimpleNamespace(steeringAngleOffsetDeg=0.0),
+        lateral_delay=0.2,
+        get_current_curvature=lambda _cs: 0.0,
+      )
+      shared = SimpleNamespace(
+        path_angle_last=0.0,
+        precision_type=1,
+        bp_curvature_deviation_limited=False,
+        human_turn_detector=SimpleNamespace(update=lambda *a, **k: False, reset=lambda: None),
+      )
+      return StarPilotFordController(cp, inputs, shared)
+
+    cs_hwy_out = structs.CarState.new_message(canValid=True, vEgo=26.0, vEgoRaw=26.0, steeringTorque=0.0)
+    CS_hwy = SimpleNamespace(out=cs_hwy_out.as_reader(), eps_current_amps=5.0, lat_ctl_telemetry_seen=False,
+                             lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=0)
+    cc_straight = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_straight.actuators.curvature = 0.0
+    cc_curve = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_curve.actuators.curvature = 0.005
+
+    c_f150 = make_ford_ctrl(FORD_CAR.FORD_F_150_MK14)
+    self.assertEqual(c_f150.update_angle_strategy(cc_straight.as_reader(), CS_hwy, cc_straight.as_reader().actuators).ramp_type, 1)
+    self.assertEqual(c_f150.update_angle_strategy(cc_curve.as_reader(), CS_hwy, cc_curve.as_reader().actuators).ramp_type, 2)
+    c_f150.recovery_ramp_frames_left = 3
+    self.assertEqual(c_f150.update_angle_strategy(cc_straight.as_reader(), CS_hwy, cc_straight.as_reader().actuators).ramp_type, 3)
+
+    c_esc = make_ford_ctrl(FORD_CAR.FORD_ESCAPE_MK4)
+    self.assertEqual(c_esc.update_angle_strategy(cc_straight.as_reader(), CS_hwy, cc_straight.as_reader().actuators).ramp_type, 2)
+    c_esc.recovery_ramp_frames_left = 3
+    self.assertEqual(c_esc.update_angle_strategy(cc_straight.as_reader(), CS_hwy, cc_straight.as_reader().actuators).ramp_type, 2)
+
+    # 4. F-150 Lightning (EV) skips ICE rolling creep subtraction, keeps standstill hold
+    self.assertAlmostEqual(apply_creep_compensation(-0.2, 1.5, FORD_CAR.FORD_F_150_LIGHTNING_MK1, standstill=False, stopping=False), -0.2, places=4)
+    self.assertAlmostEqual(apply_creep_compensation(-0.2, 0.0, FORD_CAR.FORD_F_150_LIGHTNING_MK1, standstill=True, stopping=True), -0.8, places=4)
+    self.assertLess(apply_creep_compensation(-0.2, 1.5, FORD_CAR.FORD_F_150_MK14, standstill=False, stopping=False), -0.2)
+
+    # 5. Highway smoother runs on verified F-150 while keeping CD6-only split brake thresholds on CD6 only
+    cp_f150 = FordInterface.get_params(FORD_CAR.FORD_F_150_MK14, fp, [], True, False, False)
+    cc_f150 = FordCarController(FORD_DBC[FORD_CAR.FORD_F_150_MK14], cp_f150)
+    cc_f150.bluepilot_inputs = SimpleNamespace(update=lambda: None, lead_one=(50.0, 0.0, 28.0))
+    cc_f150.bp.update = lambda *a, **k: False
+    cc_msg = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_msg.actuators.accel = 0.6
+    cs_msg = structs.CarState.new_message(vEgo=28.0, vEgoRaw=28.0, canValid=True)
+    CS_f150 = SimpleNamespace(
+      out=cs_msg.as_reader(),
+      buttons_stock_values={"CcAslButtnCnclResPress": 0},
+      acc_tja_status_stock_values={"Tja_D_Stat": 0},
+      acc_tja_status_stock_values_valid=False,
+      ipma_lkas_status_stock_values={},
+    )
+    cc_f150.frame = 0
+    cc_f150.update(cc_msg.as_reader(), CS_f150, 0)
+    self.assertTrue(cc_f150.bp_speed_allow)
+    self.assertAlmostEqual(cc_f150.gas, 0.2, places=3)  # smoothed steady-speed highway cap behind matching-speed lead
+    # Mild negative accel (-0.12) triggers stock brake_request on F-150 (CD6 -0.22 split stays CD6-only)
+    cc_msg2 = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_msg2.actuators.accel = -0.12
+    cc_f150.frame = 2
+    cc_f150.update(cc_msg2.as_reader(), CS_f150, 20_000_000)
+    self.assertTrue(cc_f150.brake_request)
+
 
 if __name__ == "__main__":
   unittest.main()
