@@ -250,7 +250,7 @@ export const FeedbackPage = {
             <div>
               <p class="gx-feedback__eyebrow">DETECTED VEHICLE &amp; BUILD</p>
               <h3>{{ vehicleLabel }}</h3>
-              <p class="gx-note">
+              <p class="gx-note gx-feedback__vehicle-meta">
                 <code>{{ ctx.vehicle.fingerprint }}</code>
                 · {{ ctx.software.branch }} @ <code>{{ ctx.software.commit }}</code>
                 · Model <code>{{ ctx.software.activeModel }}</code>
@@ -279,13 +279,13 @@ export const FeedbackPage = {
             </div>
           </div>
           <div class="gx-feedback__actions">
-            <a class="gx-btn" :href="submitResult.issueUrl" target="_blank" rel="noopener noreferrer">
+            <a class="gx-btn gx-feedback__btn-wide" :href="submitResult.issueUrl" target="_blank" rel="noopener noreferrer">
               <i class="bi bi-box-arrow-up-right" aria-hidden="true"></i> View Issue #{{ submitResult.issueNumber }}
             </a>
-            <a class="gx-btn gx-btn--tonal" href="./api/feedback/bundle" download>
+            <a class="gx-btn gx-btn--tonal gx-feedback__btn-wide" href="./api/feedback/bundle" download>
               <i class="bi bi-file-earmark-zip" aria-hidden="true"></i> Download Full Log Archive (.json.gz)
             </a>
-            <button type="button" class="gx-btn gx-btn--tonal" @click="resetForm">Send another</button>
+            <button type="button" class="gx-btn gx-btn--tonal gx-feedback__btn-wide" @click="resetForm">Send another</button>
           </div>
         </section>
 
@@ -340,8 +340,8 @@ export const FeedbackPage = {
               placeholder="Optional — only included if you type or tap above" />
           </div>
 
-          <fieldset class="gx-feedback__attachments">
-            <legend class="gx-feedback__label">Automatically attached diagnostics &amp; logs</legend>
+          <div class="gx-feedback__attachments" role="group" aria-labelledby="fb-attach-title">
+            <div id="fb-attach-title" class="gx-feedback__attachments-title">Automatically attached diagnostics &amp; logs</div>
             <label class="gx-feedback__check">
               <input type="checkbox" v-model="includeDiagnostics" />
               <span><strong>Vehicle specs, active sliders &amp; mount calibration</strong> (CarParams, controller mode, model, learned camera/radar offsets)</span>
@@ -358,14 +358,14 @@ export const FeedbackPage = {
               <input type="checkbox" v-model="includeLogs" />
               <span><strong>Sanitized logs &amp; crash tracebacks</strong> ({{ logSummaryText }})</span>
             </label>
-          </fieldset>
+          </div>
 
           <div class="gx-feedback__actions">
-            <button v-if="relayConfigured" type="submit" class="gx-btn" :disabled="!canSubmit">
+            <button v-if="relayConfigured" type="submit" class="gx-btn gx-feedback__btn-wide" :disabled="!canSubmit">
               <i class="bi bi-send-fill" aria-hidden="true"></i>
               {{ submitting ? 'Sending feedback & logs…' : 'Send Feedback to GitHub' }}
             </button>
-            <button type="button" class="gx-btn" :class="{ 'gx-btn--tonal': relayConfigured }" :disabled="!canSubmit" @click="openOnGitHub">
+            <button type="button" class="gx-btn gx-feedback__btn-wide" :class="{ 'gx-btn--tonal': relayConfigured }" :disabled="!canSubmit" @click="openOnGitHub">
               <i class="bi bi-github" aria-hidden="true"></i> Open Pre-Filled on GitHub
             </button>
             <button type="button" class="gx-btn gx-btn--tonal" :disabled="!canSubmit" @click="copyReport">
@@ -376,7 +376,7 @@ export const FeedbackPage = {
               <i class="bi bi-eye" aria-hidden="true"></i>
               {{ previewLoading ? 'Building…' : previewOpen ? 'Hide Preview' : 'Preview Exact Report' }}
             </button>
-            <a class="gx-btn gx-btn--tonal" href="./api/feedback/bundle" download>
+            <a class="gx-btn gx-btn--tonal gx-feedback__btn-wide" href="./api/feedback/bundle" download>
               <i class="bi bi-file-earmark-zip" aria-hidden="true"></i> Download Full Log Archive
             </a>
           </div>

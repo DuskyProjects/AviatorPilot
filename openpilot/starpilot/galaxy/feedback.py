@@ -528,7 +528,7 @@ def _format_swaglog_line(raw_line: str, *, redactions: tuple[str, ...]) -> tuple
 def _collect_swaglog_tail(
   swaglog_root: Path,
   *,
-  max_files: int = 3,
+  max_files: int = 12,
   max_lines: int = 60,
   redactions: tuple[str, ...] = (),
 ) -> list[str]:
