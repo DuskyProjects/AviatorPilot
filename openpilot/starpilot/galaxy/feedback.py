@@ -50,8 +50,8 @@ from openpilot.starpilot.galaxy.aviator_review import (
 GITHUB_REPO = "DuskyProjects/AviatorPilot"
 GITHUB_NEW_ISSUE_BASE = f"https://github.com/{GITHUB_REPO}/issues/new"
 # Public Cloudflare Worker relay URL (holds zero secrets on-device; GitHub App key lives only in Cloudflare Secrets).
-# Set via AVIATOR_FEEDBACK_RELAY_URL or populated once the Cloudflare Worker is deployed.
-DEFAULT_RELAY_URL = ""
+# Override via AVIATOR_FEEDBACK_RELAY_URL for staging/testing.
+DEFAULT_RELAY_URL = "https://aviatorpilot-feedback-relay.duskyprojects.workers.dev/v1/feedback"
 
 CATEGORIES: dict[str, dict[str, str]] = {
   "steering": {"label": "Steering & Curves", "issueLabel": "category:steering"},

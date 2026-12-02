@@ -117,7 +117,7 @@ export async function createGitHubAppJwt(appId, privateKeyPem, nowSec = Math.flo
   const payload = base64UrlEncode(new TextEncoder().encode(JSON.stringify({
     iat: nowSec - 60,
     exp: nowSec + 540,
-    iss: String(appId),
+    iss: String(appId).trim(),
   })))
   const signingInput = `${header}.${payload}`
   const pkcs8 = pemToPkcs8Der(privateKeyPem)
@@ -141,7 +141,7 @@ async function mintInstallationToken(env, fetcher) {
   const repoFull = env.GITHUB_REPO || DEFAULT_REPO
   const repoName = repoFull.split("/")[1]
   const res = await fetcher(
-    `https://api.github.com/app/installations/${encodeURIComponent(env.GITHUB_INSTALLATION_ID)}/access_tokens`,
+    `https://api.github.com/app/installations/${encodeURIComponent(String(env.GITHUB_INSTALLATION_ID).trim())}/access_tokens`,
     {
       method: "POST",
       headers: {
@@ -236,6 +236,10 @@ export function resetRateLimitsForTests() {
   memGlobalHits.length = 0
 }
 
+function logEvent(event, fields = {}) {
+  console.log(JSON.stringify({ service: "aviatorpilot-feedback-relay", event, ...fields }))
+}
+
 function jsonResponse(status, data) {
   return new Response(JSON.stringify(data), {
     status,
@@ -287,12 +291,14 @@ export async function handleRequest(request, env, { fetcher = fetch, nowMs = Dat
 
   const validated = validateFeedbackPayload(parsed)
   if (validated.error) {
+    logEvent("feedback_rejected", { status: 400, reason: validated.error })
     return jsonResponse(400, { error: validated.error })
   }
 
   const ip = request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "unknown"
   const limit = await checkRateLimit(env, ip, nowMs)
   if (!limit.allowed) {
+    logEvent("feedback_rate_limited", { status: 429 })
     return jsonResponse(429, { error: limit.reason })
   }
 
@@ -314,15 +320,22 @@ export async function handleRequest(request, env, { fetcher = fetch, nowMs = Dat
       }),
     })
     if (!createRes.ok) {
+      logEvent("github_issue_failed", { status: 502, upstreamStatus: createRes.status })
       return jsonResponse(502, { error: `GitHub API refused issue creation (${createRes.status}).` })
     }
     const created = await createRes.json()
+    logEvent("feedback_created", {
+      status: 201,
+      issueNumber: created.number,
+      labels: validated.labels,
+    })
     return jsonResponse(201, {
       ok: true,
       issueNumber: created.number,
       issueUrl: created.html_url,
     })
   } catch (err) {
+    logEvent("feedback_error", { status: 502, message: err?.message || "unknown" })
     return jsonResponse(502, { error: err?.message || "Failed to publish feedback issue." })
   }
 }
