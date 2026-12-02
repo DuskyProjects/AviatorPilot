@@ -20,8 +20,10 @@ from openpilot.starpilot.car.ford.aviator_autotune import (
 from openpilot.starpilot.galaxy.aviator_review import (
   AVIATOR_BASELINES,
   AVIATOR_FINGERPRINT,
+  FORD_ANGLE_BASELINES,
   AviatorReviewError,
   AviatorReviewManager,
+  _detect_vehicle,
   analyze_route_segments,
 )
 
@@ -143,10 +145,82 @@ class TestAviatorReview(unittest.TestCase):
       )
       snap = mgr.snapshot(allow_auto_scan=False)
       self.assertTrue(snap["isAviator"])
+      self.assertTrue(snap["isCd6"])
       self.assertEqual(snap["vehicle"], "FORD_EXPLORER_MK6")
       self.assertEqual(snap["vehicleLabel"], "Ford Explorer MK6")
       self.assertEqual(snap["platform"], "CD6")
+      self.assertEqual(snap["controller"]["mode"], "StarPilot Angle (100 Hz)")
       self.assertEqual([s["key"] for s in snap["sliders"]], list(AUTOTUNE_KEYS))
+
+  def test_all_angle_fords_get_ford_baselines_and_transit_is_excluded(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      # 1. F-150 (CAN-FD verified Nexteer T3T6, defaults to StarPilot Controller 20 Hz + Ford baseline 1.0x / 80%)
+      f150_params = _FakeParams({
+        "IsOffroad": True,
+        KEY_LOW_SPEED: 1.08,
+        KEY_HIGH_SPEED: 1.0,
+        KEY_HIGH_DAMPENING: 1.0,
+        KEY_LANE_CHANGE: 1.0,
+        KEY_LANE_STRENGTH: 1.20,
+      })
+      mgr_f150 = AviatorReviewManager(
+        params=f150_params,
+        log_root=Path(tmp),
+        cache_path=Path(tmp) / "f150_cache.json",
+        history_path=Path(tmp) / "f150_history.jsonl",
+        vehicle_detector=lambda _p: (True, "FORD_F_150_MK14", True, None),
+      )
+      snap = mgr_f150.snapshot(allow_auto_scan=False)
+      self.assertTrue(snap["isAviator"])
+      self.assertFalse(snap["isCd6"])
+      self.assertEqual(snap["vehicleLabel"], "Ford F-150 MK14")
+      self.assertEqual(snap["platform"], "Ford CAN-FD")
+      self.assertEqual(snap["baselineLabel"], "Ford Baseline")
+      self.assertEqual(snap["controller"]["mode"], "StarPilot Controller (20 Hz)")
+      self.assertFalse(snap["controller"]["curvatureMode"])
+      self.assertTrue(snap["autoLearnEnabled"])
+      self.assertIn("Verified Nexteer EPS Guards", snap["controller"]["nextGenFeatures"])
+      self.assertNotIn("Filtered Smith Predictor", snap["controller"]["nextGenFeatures"])
+      self.assertFalse(snap["allAtBaseline"])
+
+      # Resetting baseline on non-CD6 Ford restores FORD_ANGLE_BASELINES (1.0x dampening, 80% = 1.20 lane centering)
+      reset = mgr_f150.reset_baseline()
+      self.assertTrue(reset["allAtBaseline"])
+      for key, expected in FORD_ANGLE_BASELINES.items():
+        self.assertAlmostEqual(float(f150_params.get(key)), expected, places=4)
+
+      # 2. Escape MK4 (C2 classic CAN, defaults to BluePilot Angle) & Curvature mode pauses Auto-Learn
+      esc_params = _FakeParams({"IsOffroad": True})
+      mgr_esc = AviatorReviewManager(
+        params=esc_params,
+        log_root=Path(tmp),
+        cache_path=Path(tmp) / "esc_cache.json",
+        history_path=Path(tmp) / "esc_history.jsonl",
+        vehicle_detector=lambda _p: (True, "FORD_ESCAPE_MK4", True, None),
+      )
+      snap_esc = mgr_esc.snapshot(allow_auto_scan=False)
+      self.assertTrue(snap_esc["isAviator"])
+      self.assertFalse(snap_esc["isCd6"])
+      self.assertEqual(snap_esc["platform"], "Ford CAN")
+      self.assertEqual(snap_esc["controller"]["mode"], "BluePilot Angle")
+      self.assertEqual(snap_esc["controller"]["nextGenFeatures"], ["Online Angle Auto-Tune"])
+      self.assertTrue(snap_esc["autoLearnEnabled"])
+
+      esc_params.put("FordPrefLateralControl", 2)
+      snap_curv = mgr_esc.snapshot(allow_auto_scan=False)
+      self.assertEqual(snap_curv["controller"]["mode"], "BluePilot Curvature")
+      self.assertTrue(snap_curv["controller"]["curvatureMode"])
+      self.assertFalse(snap_curv["autoLearnEnabled"])
+
+      # 3. Transit MK5 (LKA_STEERING) is strictly excluded by _detect_vehicle fallback and manager
+      transit_params = _FakeParams({"IsOffroad": True, "SelectedVehicle": "FORD_TRANSIT_MK5"})
+      is_angle, fp, _, _ = _detect_vehicle(transit_params)
+      self.assertFalse(is_angle)
+      self.assertEqual(fp, "FORD_TRANSIT_MK5")
+      f150_fallback = _FakeParams({"IsOffroad": True, "SelectedVehicle": "Ford F-150 Lightning"})
+      is_angle_l, fp_l, _, _ = _detect_vehicle(f150_fallback)
+      self.assertTrue(is_angle_l)
+      self.assertEqual(fp_l, "FORD_F_150_LIGHTNING_MK1")
 
   def test_slider_grid_snapping_and_reset_baseline(self):
     with tempfile.TemporaryDirectory() as tmp:

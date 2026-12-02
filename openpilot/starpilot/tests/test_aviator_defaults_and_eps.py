@@ -407,6 +407,119 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     cc_f150.update(cc_msg2.as_reader(), CS_f150, 20_000_000)
     self.assertTrue(cc_f150.brake_request)
 
+  def test_universal_ford_angle_live_autotune_and_ui_learning_toggle(self):
+    from unittest.mock import patch
+    from opendbc.can import CANPacker
+    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car.ford.fordcan import CanBus
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR as FORD_CAR, DBC as FORD_DBC, FORD_ANGLE_CARS
+    from opendbc.bluepilot_lateral.core.carcontroller_ext import InputTracker, SharedLateralState
+    from opendbc.bluepilot_lateral.hosts.starpilot.safety_param import bp_safety_param, init_ford_safety_param_starpilot
+    from opendbc.car.ford.tests.test_bluepilot_lateral import StraightRoadInputs, STARTUP, settings
+    from openpilot.starpilot.car.ford.aviator_autotune import KEY_LOW_SPEED
+    from openpilot.starpilot.car.ford.bluepilot import BluePilotInputs, FordBluePilotController, is_ford_angle_car
+    from openpilot.starpilot.car.ford.controller_selection import FordController
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+    from openpilot.starpilot.ui.controller_feature import ControllerFeature
+
+    # 1. FORD_ANGLE_CARS includes all 14 angle/curvature Fords and strictly excludes Transit MK5 (LKA_STEERING)
+    self.assertEqual(len(FORD_ANGLE_CARS), 14)
+    self.assertNotIn(FORD_CAR.FORD_TRANSIT_MK5, FORD_ANGLE_CARS)
+    for model in (FORD_CAR.FORD_F_150_MK14, FORD_CAR.FORD_ESCAPE_MK4, FORD_CAR.FORD_MUSTANG_MACH_E_MK1, FORD_CAR.LINCOLN_AVIATOR_MK2):
+      self.assertIn(model, FORD_ANGLE_CARS)
+
+    fp = gen_empty_fingerprint()
+
+    # 2. StarPilot Controller live auto-tuning adapts on non-CD6 Ford (Mach-E) and ignores non-Nexteer 0x082 current
+    cp_me = FordInterface.get_params(FORD_CAR.FORD_MUSTANG_MACH_E_MK1, fp, [], False, False, False)
+    init_ford_safety_param_starpilot(cp_me, STARTUP["on"])
+    inputs_me = InputTracker(cp_me, bp_safety_param(cp_me))
+    inputs_me.update(StraightRoadInputs(settings(STARTUP["on"], True)).update().lateralInputs)
+    ctrl_me = StarPilotFordController(cp_me, inputs_me, SharedLateralState())
+    ctrl_me.update_angle_params(None)
+    self.assertIsNotNone(ctrl_me.autotuner)
+    self.assertFalse(ctrl_me._is_nexteer_eps)
+    cc_me = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_me.actuators.curvature = 0.004
+    cs_me_out = structs.CarState.new_message(canValid=True, vEgo=14.0, vEgoRaw=14.0, yawRate=-0.0032 * 14.0)
+    CS_me = SimpleNamespace(
+      out=cs_me_out.as_reader(),
+      lat_ctl_lim_stat=0,
+      eps_current_amps=55.0,  # Must NOT block learning on non-Nexteer GE1 Mach-E!
+      chassis_drive_mode=0,
+    )
+    for _ in range(100):  # 5.0 s @ 20 Hz
+      ctrl_me.update_angle_strategy(cc_me.as_reader(), CS_me, cc_me.as_reader().actuators)
+    self.assertGreater(ctrl_me.autotuner.get_targets()[KEY_LOW_SPEED], 1.0)
+    ctrl_me.sync_autotuned_factors()
+    self.assertGreater(ctrl_me.low_speed_curv_factor, 1.0)
+
+    # 3. BluePilot Angle mode live auto-tuning adapts on C2 Ford (Escape MK4) and syncs directly to LateralAngleExt
+    cp_esc = FordInterface.get_params(FORD_CAR.FORD_ESCAPE_MK4, fp, [], False, False, False)
+    init_ford_safety_param_starpilot(cp_esc, STARTUP["on"])
+    packer_esc = CANPacker(FORD_DBC[FORD_CAR.FORD_ESCAPE_MK4]["pt"])
+    source_esc = SimpleNamespace(
+      controller_choice=FordController.BLUEPILOT_ANGLE,
+      current_inputs_valid=True,
+      auto_learn_enabled=True,
+      lane_centering_enabled=False,
+      lane_center_offset_m=0.0,
+      _latest_saved_factors={},
+      aviator_autotuner=None,
+    )
+    bp_esc = FordBluePilotController(cp_esc, packer_esc, CanBus(cp_esc), source_esc)
+    road_esc = StraightRoadInputs(settings(STARTUP["on"], True))
+    road_esc.curvature = 0.004
+    cs_esc_out = structs.CarState.new_message(canValid=True, vEgo=14.0, vEgoRaw=14.0, yawRate=-0.0032 * 14.0)
+    CS_esc = SimpleNamespace(out=cs_esc_out.as_reader(), lat_ctl_lim_stat=0, eps_current_amps=55.0)
+    cc_esc = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_esc.actuators.curvature = 0.004
+    for frame in range(0, 500, 5):  # 5.0 s @ 20 Hz
+      bp_esc.update(road_esc.update(), frame)
+      bp_esc.step_lateral(cc_esc.as_reader(), CS_esc, cc_esc.as_reader().actuators, 0.0)
+    bp_esc.update(road_esc.update(), 500)
+    self.assertIs(source_esc.aviator_autotuner, bp_esc._bp_angle_autotuner)
+    self.assertGreater(bp_esc._bp_angle_autotuner.get_targets()[KEY_LOW_SPEED], 1.0)
+    self.assertGreater(bp_esc.angle.low_speed_curv_factor, 1.0)
+
+    # 4. BluePilotInputs + ControllerFeature enable Auto Learn across all angle Fords, pause in Curvature, exclude Transit
+    with tempfile.TemporaryDirectory() as tmp:
+      params = Params(tmp)
+      cp_f150 = FordInterface.get_params(FORD_CAR.FORD_F_150_MK14, fp, [], False, False, False)
+      cp_transit = FordInterface.get_params(FORD_CAR.FORD_TRANSIT_MK5, fp, [], False, False, False)
+      self.assertTrue(is_ford_angle_car(cp_f150))
+      self.assertTrue(is_ford_angle_car(cp_esc))
+      self.assertFalse(is_ford_angle_car(cp_transit))
+
+      with patch("openpilot.starpilot.car.ford.bluepilot.messaging.SubMaster"):
+        inp_f150 = BluePilotInputs(params, cp_f150)
+        self.assertTrue(inp_f150.auto_learn_enabled)
+        inp_esc = BluePilotInputs(params, cp_esc)
+        self.assertTrue(inp_esc.auto_learn_enabled)
+        inp_transit = BluePilotInputs(params, cp_transit)
+        self.assertFalse(inp_transit.auto_learn_enabled)
+
+        # Switching to BluePilot Curvature (b"2") automatically pauses angle auto-learn
+        Path(params.get_param_path("FordPrefLateralControl")).write_bytes(b"2")
+        inp_esc.read_settings()
+        self.assertFalse(inp_esc.auto_learn_enabled)
+
+      # Settings UI Auto Learn toggle shown on F-150 / Mach-E / Escape and hidden on Transit MK5
+      for car_cp, expect_toggle in ((cp_f150, True), (cp_me, True), (cp_esc, True), (cp_transit, False)):
+        owner = SimpleNamespace(
+          params=params,
+          authority=lambda _g: True,
+          vehicle_fingerprint=lambda c=car_cp: str(c.carFingerprint),
+          vehicle_params=lambda c=car_cp: c,
+        )
+        row = ControllerFeature(owner).learning_row(car_cp)
+        if expect_toggle:
+          self.assertIsNotNone(row, str(car_cp.carFingerprint))
+          self.assertEqual(row.label, "Use StarPilot Auto Learn")
+        else:
+          self.assertIsNone(row, str(car_cp.carFingerprint))
+
 
 if __name__ == "__main__":
   unittest.main()

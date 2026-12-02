@@ -1,14 +1,16 @@
 """AviatorPilot Angle Auto-Tune & Drive Review backend for StarPilot Galaxy.
 
 Provides an O(1) cached drive review, live 5-slider tuning surface, and chronological
-auto-tune activity feed for Lincoln Aviator (CD6 / LINCOLN_AVIATOR_MK2).
+auto-tune activity feed for all angle-steering Ford & Lincoln platforms (excluding
+Transit MK5 LKA_STEERING), while preserving CD6-specific baselines and feature badges
+on Lincoln Aviator MK2 and Ford Explorer MK6.
 
 Design invariants:
 - GET /api/aviator/review NEVER blocks on rlog decoding; heavy parsing runs in a
   single background daemon thread only while parked and caches results atomically
   to `/data/starpilot/aviator-review-cache.json`.
-- Non-Aviator vehicles return `{version: 1, isAviator: False}` in <1 ms with zero
-  disk scanning, keeping Galaxy's original torque FLM experience untouched.
+- Non-Ford / Transit LKA vehicles return `{version: 1, isAviator: False}` in <1 ms
+  with zero disk scanning, keeping Galaxy's original torque FLM experience untouched.
 - Every slider write snaps to the exact Galaxy manifest grid via `aviator_autotune.SPECS`
   and `snap_to_step(..., clamp_auto=False)`.
 """
@@ -53,10 +55,76 @@ from openpilot.starpilot.car.ford.aviator_autotune import (
 AVIATOR_FINGERPRINT = "LINCOLN_AVIATOR_MK2"
 EXPLORER_FINGERPRINT = "FORD_EXPLORER_MK6"
 CD6_FINGERPRINTS = frozenset((AVIATOR_FINGERPRINT, EXPLORER_FINGERPRINT))
-CD6_VEHICLE_LABELS = {
-  AVIATOR_FINGERPRINT: "Lincoln Aviator MK2",
-  EXPLORER_FINGERPRINT: "Ford Explorer MK6",
+NEXTEER_T3T6_FINGERPRINTS = frozenset((
+  AVIATOR_FINGERPRINT,
+  EXPLORER_FINGERPRINT,
+  "FORD_F_150_MK14",
+  "FORD_F_150_LIGHTNING_MK1",
+  "FORD_EXPEDITION_MK4",
+  "FORD_RANGER_MK2",
+))
+FORD_CANFD_FINGERPRINTS = frozenset((
+  "FORD_ESCAPE_MK4_5",
+  "FORD_EXPEDITION_MK4",
+  "FORD_F_150_MK14",
+  "FORD_F_150_LIGHTNING_MK1",
+  "FORD_MONDEO_MK5",
+  "FORD_MUSTANG_MACH_E_MK1",
+  "FORD_RANGER_MK2",
+))
+FORD_VEHICLE_LABELS = {
+  "LINCOLN_AVIATOR_MK2": "Lincoln Aviator MK2",
+  "FORD_EXPLORER_MK6": "Ford Explorer MK6",
+  "FORD_F_150_MK14": "Ford F-150 MK14",
+  "FORD_F_150_LIGHTNING_MK1": "Ford F-150 Lightning",
+  "FORD_EXPEDITION_MK4": "Ford Expedition MK4",
+  "FORD_RANGER_MK2": "Ford Ranger MK2",
+  "FORD_MUSTANG_MACH_E_MK1": "Ford Mustang Mach-E",
+  "FORD_ESCAPE_MK4": "Ford Escape MK4",
+  "FORD_ESCAPE_MK4_5": "Ford Escape MK4.5",
+  "FORD_BRONCO_SPORT_MK1": "Ford Bronco Sport",
+  "FORD_FOCUS_MK4": "Ford Focus MK4",
+  "FORD_MAVERICK_MK1": "Ford Maverick",
+  "FORD_EDGE_MK2": "Ford Edge MK2",
+  "FORD_MONDEO_MK5": "Ford Mondeo MK5",
 }
+FORD_ANGLE_FINGERPRINTS = frozenset(FORD_VEHICLE_LABELS.keys())
+CD6_VEHICLE_LABELS = {fp: FORD_VEHICLE_LABELS[fp] for fp in CD6_FINGERPRINTS}
+_STARPILOT_DEFAULT_FINGERPRINTS = NEXTEER_T3T6_FINGERPRINTS | frozenset(("FORD_MUSTANG_MACH_E_MK1",))
+_FALLBACK_LABEL_MATCHES: tuple[tuple[str, str], ...] = (
+  ("LINCOLN_AVIATOR_MK2", "LINCOLN_AVIATOR_MK2"),
+  ("LINCOLN AVIATOR", "LINCOLN_AVIATOR_MK2"),
+  ("FORD_EXPLORER_MK6", "FORD_EXPLORER_MK6"),
+  ("FORD EXPLORER", "FORD_EXPLORER_MK6"),
+  ("FORD_F_150_LIGHTNING_MK1", "FORD_F_150_LIGHTNING_MK1"),
+  ("F-150 LIGHTNING", "FORD_F_150_LIGHTNING_MK1"),
+  ("F150 LIGHTNING", "FORD_F_150_LIGHTNING_MK1"),
+  ("FORD_F_150_MK14", "FORD_F_150_MK14"),
+  ("FORD F-150", "FORD_F_150_MK14"),
+  ("FORD F150", "FORD_F_150_MK14"),
+  ("FORD_EXPEDITION_MK4", "FORD_EXPEDITION_MK4"),
+  ("FORD EXPEDITION", "FORD_EXPEDITION_MK4"),
+  ("FORD_RANGER_MK2", "FORD_RANGER_MK2"),
+  ("FORD RANGER", "FORD_RANGER_MK2"),
+  ("FORD_MUSTANG_MACH_E_MK1", "FORD_MUSTANG_MACH_E_MK1"),
+  ("MUSTANG MACH-E", "FORD_MUSTANG_MACH_E_MK1"),
+  ("MACH-E", "FORD_MUSTANG_MACH_E_MK1"),
+  ("FORD_ESCAPE_MK4_5", "FORD_ESCAPE_MK4_5"),
+  ("ESCAPE MK4.5", "FORD_ESCAPE_MK4_5"),
+  ("FORD_ESCAPE_MK4", "FORD_ESCAPE_MK4"),
+  ("FORD ESCAPE", "FORD_ESCAPE_MK4"),
+  ("FORD KUGA", "FORD_ESCAPE_MK4"),
+  ("FORD_BRONCO_SPORT_MK1", "FORD_BRONCO_SPORT_MK1"),
+  ("BRONCO SPORT", "FORD_BRONCO_SPORT_MK1"),
+  ("FORD_FOCUS_MK4", "FORD_FOCUS_MK4"),
+  ("FORD FOCUS", "FORD_FOCUS_MK4"),
+  ("FORD_MAVERICK_MK1", "FORD_MAVERICK_MK1"),
+  ("FORD MAVERICK", "FORD_MAVERICK_MK1"),
+  ("FORD_EDGE_MK2", "FORD_EDGE_MK2"),
+  ("FORD EDGE", "FORD_EDGE_MK2"),
+  ("FORD_MONDEO_MK5", "FORD_MONDEO_MK5"),
+  ("FORD MONDEO", "FORD_MONDEO_MK5"),
+)
 CACHE_SCHEMA_VERSION = 2
 CACHE_FILENAME = "aviator-review-cache.json"
 HISTORY_FILENAME = "aviator-autotune-history.jsonl"
@@ -69,7 +137,7 @@ SERIES_MAX_GAP_MS = 1200  # strictly under plots.js 1500 ms polyline break limit
 SERIES_MIN_CONTIGUOUS_PTS = 16
 SERIES_PREFERRED_CLEAN_DUR_S = 20.0
 
-# AviatorPilot verified baseline values (README + Drive 1-3 System-ID).
+# AviatorPilot verified CD6 baseline values (README + Drive 1-3 System-ID).
 AVIATOR_BASELINES: dict[str, float] = {
   KEY_LOW_SPEED: 1.0,
   KEY_HIGH_SPEED: 1.0,
@@ -77,6 +145,29 @@ AVIATOR_BASELINES: dict[str, float] = {
   KEY_LANE_CHANGE: 1.0,
   KEY_LANE_STRENGTH: 1.05,  # 70% on StarPilot Galaxy Lane Centering Strength (Drive 3 converged sweet spot)
 }
+# Neutral baseline for all other angle-steering Ford models (1.0x feel + universal 80% Lane Centering Strength).
+FORD_ANGLE_BASELINES: dict[str, float] = {
+  KEY_LOW_SPEED: 1.0,
+  KEY_HIGH_SPEED: 1.0,
+  KEY_HIGH_DAMPENING: 1.0,
+  KEY_LANE_CHANGE: 1.0,
+  KEY_LANE_STRENGTH: 1.20,  # 80% on StarPilot Galaxy Lane Centering Strength
+}
+
+
+def _baselines_for_vehicle(vehicle_fp: str | None) -> dict[str, float]:
+  return AVIATOR_BASELINES if vehicle_fp in CD6_FINGERPRINTS else FORD_ANGLE_BASELINES
+
+
+def _baseline_summary(vehicle_fp: str | None) -> str:
+  b = _baselines_for_vehicle(vehicle_fp)
+  return (
+    f"Low-Speed {format_slider_value(KEY_LOW_SPEED, b[KEY_LOW_SPEED])}, "
+    f"High-Speed {format_slider_value(KEY_HIGH_SPEED, b[KEY_HIGH_SPEED])}, "
+    f"Dampening {format_slider_value(KEY_HIGH_DAMPENING, b[KEY_HIGH_DAMPENING])}, "
+    f"Lane Change {format_slider_value(KEY_LANE_CHANGE, b[KEY_LANE_CHANGE])}, "
+    f"and Lane Centering Strength to {format_slider_value(KEY_LANE_STRENGTH, b[KEY_LANE_STRENGTH])}"
+  )
 
 SLIDER_META: dict[str, dict[str, Any]] = {
   KEY_LOW_SPEED: {
@@ -229,7 +320,7 @@ def _detect_vehicle(params: Any) -> tuple[bool, str | None, bool | None, Any]:
         with car.CarParams.from_bytes(payload, traversal_limit_in_words=1024 * 1024 // 8) as cp:
           fp = str(cp.carFingerprint)
           if fp:
-            return fp in CD6_FINGERPRINTS, fp, parked, cp
+            return fp in FORD_ANGLE_FINGERPRINTS, fp, parked, cp
       except Exception:
         continue
   except Exception:
@@ -243,10 +334,11 @@ def _detect_vehicle(params: Any) -> tuple[bool, str | None, bool | None, Any]:
         text = raw.decode("utf-8", errors="ignore").strip() if isinstance(raw, bytes) else str(raw).strip()
         if text:
           upper = text.upper()
-          if AVIATOR_FINGERPRINT in upper or "LINCOLN AVIATOR" in upper:
-            return True, AVIATOR_FINGERPRINT, parked, None
-          if EXPLORER_FINGERPRINT in upper or "FORD EXPLORER" in upper:
-            return True, EXPLORER_FINGERPRINT, parked, None
+          if "TRANSIT" in upper:
+            return False, text, parked, None
+          for needle, fp in _FALLBACK_LABEL_MATCHES:
+            if needle in upper:
+              return True, fp, parked, None
           return False, text, parked, None
     except Exception:
       continue
@@ -254,8 +346,24 @@ def _detect_vehicle(params: Any) -> tuple[bool, str | None, bool | None, Any]:
   return False, None, parked, None
 
 
-def _read_auto_learn_status(params: Any, cp: Any) -> bool:
-  if _read_bool_param(params, "SafeMode", False):
+def _resolve_controller(params: Any, vehicle_fp: str) -> tuple[int, str, bool]:
+  """Return (effective_code, label, is_curvature) matching controller_selection.py encoding."""
+  raw = _read_float_param(params, "FordPrefLateralControl", 0.0)
+  code = int(round(raw))
+  if code == 0:
+    code = 3 if vehicle_fp in _STARPILOT_DEFAULT_FINGERPRINTS else 1
+  is_cd6 = vehicle_fp in CD6_FINGERPRINTS
+  if code == 2:
+    return 2, "BluePilot Curvature", True
+  if code == 1:
+    return 1, "BluePilot Angle", False
+  if code == 3:
+    return 3, ("StarPilot Angle (100 Hz)" if is_cd6 else "StarPilot Controller (20 Hz)"), False
+  return code, f"Ford Lateral ({code})", False
+
+
+def _read_auto_learn_status(params: Any, cp: Any, *, is_curvature: bool = False) -> bool:
+  if is_curvature or _read_bool_param(params, "SafeMode", False):
     return False
   if cp is not None:
     try:
@@ -268,14 +376,8 @@ def _read_auto_learn_status(params: Any, cp: Any) -> bool:
   return not _read_bool_param(params, "ForceAutoTuneOff", False)
 
 
-def _controller_mode_label(params: Any) -> str:
-  raw = _read_float_param(params, "FordPrefLateralControl", 3.0)
-  code = int(round(raw))
-  return {
-    0: "BluePilot Curvature",
-    1: "BluePilot Angle",
-    3: "StarPilot Angle (100 Hz)",
-  }.get(code, f"Ford Lateral ({code})")
+def _controller_mode_label(params: Any, vehicle_fp: str = AVIATOR_FINGERPRINT) -> str:
+  return _resolve_controller(params, vehicle_fp)[1]
 
 
 def _read_history_file(path: Path) -> list[dict[str, Any]]:
@@ -1094,13 +1196,14 @@ class AviatorReviewManager:
       if force or not cache_fresh:
         self._start_scan_locked(route_id, segments)
 
-  def _build_sliders(self, params: Any) -> list[dict[str, Any]]:
+  def _build_sliders(self, params: Any, vehicle_fp: str) -> list[dict[str, Any]]:
+    baselines = _baselines_for_vehicle(vehicle_fp)
     rows: list[dict[str, Any]] = []
     for key in AUTOTUNE_KEYS:
       spec = SPECS[key]
       meta = SLIDER_META[key]
       val = _read_float_param(params, key, spec.default)
-      baseline = AVIATOR_BASELINES[key]
+      baseline = baselines[key]
       rows.append({
         "key": key,
         "label": meta["label"],
@@ -1126,8 +1229,8 @@ class AviatorReviewManager:
 
   def snapshot(self, *, allow_auto_scan: bool = True) -> dict[str, Any]:
     params = self._get_params()
-    is_aviator, vehicle, parked, cp = self._vehicle_detector(params)
-    if not is_aviator:
+    is_angle_ford, vehicle, parked, cp = self._vehicle_detector(params)
+    if not is_angle_ford:
       return {
         "version": 1,
         "isAviator": False,
@@ -1152,8 +1255,13 @@ class AviatorReviewManager:
         "error": self._last_scan_error,
       }
 
-    sliders = self._build_sliders(params)
-    auto_learn = _read_auto_learn_status(params, cp)
+    vehicle_fp = vehicle if vehicle in FORD_ANGLE_FINGERPRINTS else AVIATOR_FINGERPRINT
+    is_cd6 = vehicle_fp in CD6_FINGERPRINTS
+    is_nexteer = vehicle_fp in NEXTEER_T3T6_FINGERPRINTS
+    platform = "CD6" if is_cd6 else ("Ford CAN-FD" if vehicle_fp in FORD_CANFD_FINGERPRINTS else "Ford CAN")
+    _, mode_label, is_curvature = _resolve_controller(params, vehicle_fp)
+    sliders = self._build_sliders(params, vehicle_fp)
+    auto_learn = _read_auto_learn_status(params, cp, is_curvature=is_curvature)
     disk_history = _read_history_file(self._get_history_path())
     route_history = list(review.get("routeAdaptations") or []) if review else []
     history = _merge_history(disk_history, route_history)
@@ -1162,28 +1270,44 @@ class AviatorReviewManager:
     if review is not None:
       review.pop("routeAdaptations", None)
 
-    vehicle_fp = vehicle if vehicle in CD6_FINGERPRINTS else AVIATOR_FINGERPRINT
+    if is_cd6:
+      nextgen_features = [
+        "Filtered Smith Predictor",
+        "Model Preview FF",
+        "0.20 Hz Anti-Hunt",
+        "c3 Clothoid FF",
+      ]
+    elif is_nexteer:
+      nextgen_features = [
+        "Verified Nexteer EPS Guards",
+        "Dynamic Ramp Shaping",
+        "Online Angle Auto-Tune",
+      ]
+    else:
+      nextgen_features = [
+        "Online Angle Auto-Tune",
+      ]
+
     return {
       "version": 1,
       "isAviator": True,
+      "isCd6": is_cd6,
       "vehicle": vehicle_fp,
-      "vehicleLabel": CD6_VEHICLE_LABELS.get(vehicle_fp, "Ford CD6"),
-      "platform": "CD6",
+      "vehicleLabel": FORD_VEHICLE_LABELS.get(vehicle_fp, vehicle_fp),
+      "platform": platform,
+      "baselineLabel": "CD6 Baseline" if is_cd6 else "Ford Baseline",
+      "baselineSummary": _baseline_summary(vehicle_fp),
       "parked": parked,
       "autoLearnEnabled": auto_learn,
       "controller": {
-        "mode": _controller_mode_label(params),
-        "steerAngleCurvature": _read_bool_param(params, "FordPrefSteerAngleCurvature", True),
+        "mode": mode_label,
+        "curvatureMode": is_curvature,
+        "steerAngleCurvature": _read_bool_param(params, "FordPrefSteerAngleCurvature", is_cd6),
         "laneCentering": _read_bool_param(params, "LaneCentering", False),
         "laneCenterOffsetCm": round(_read_float_param(params, "LaneCenterOffset", 0.0) * 100.0, 1),
         "alwaysOnLateral": _read_bool_param(params, "AlwaysOnLateral", False),
         "opLong": _read_bool_param(params, "AlphaLongitudinalEnabled", False),
-        "nextGenFeatures": [
-          "Filtered Smith Predictor",
-          "Model Preview FF",
-          "0.20 Hz Anti-Hunt",
-          "c3 Clothoid FF",
-        ],
+        "nextGenFeatures": nextgen_features,
       },
       "sliders": sliders,
       "allAtBaseline": all(row["atBaseline"] for row in sliders),
@@ -1194,15 +1318,15 @@ class AviatorReviewManager:
 
   def trigger_refresh(self) -> dict[str, Any]:
     params = self._get_params()
-    is_aviator, _, parked, _ = self._vehicle_detector(params)
-    if not is_aviator:
-      raise AviatorReviewError("AviatorPilot CD6 Angle Review is only available on Lincoln Aviator MK2 and Ford Explorer MK6.")
+    is_angle_ford, _, parked, _ = self._vehicle_detector(params)
+    if not is_angle_ford:
+      raise AviatorReviewError("Angle Drive Review is only available on supported angle-steering Ford & Lincoln vehicles.")
     self._maybe_schedule_scan(parked=parked, force=True)
     return self.snapshot(allow_auto_scan=False)
 
   def set_slider(self, key: str, value: float) -> dict[str, Any]:
     if key not in SPECS:
-      raise AviatorReviewError(f"Unknown Aviator parameter: {key}")
+      raise AviatorReviewError(f"Unknown Ford angle parameter: {key}")
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
       raise AviatorReviewError("Slider value must be a finite number.")
     params = self._get_params()
@@ -1218,14 +1342,18 @@ class AviatorReviewManager:
 
   def reset_baseline(self) -> dict[str, Any]:
     params = self._get_params()
+    _, vehicle, _, _ = self._vehicle_detector(params)
+    vehicle_fp = vehicle if vehicle in FORD_ANGLE_FINGERPRINTS else AVIATOR_FINGERPRINT
+    baselines = _baselines_for_vehicle(vehicle_fp)
+    reason = "reset_aviator_baseline" if vehicle_fp in CD6_FINGERPRINTS else "reset_ford_baseline"
     changed: list[str] = []
-    for key, target in AVIATOR_BASELINES.items():
+    for key, target in baselines.items():
       spec = SPECS[key]
       old_val = _read_float_param(params, key, spec.default)
       snapped = snap_to_step(target, spec, clamp_auto=False)
       _write_float_param(params, key, snapped)
       if abs(snapped - old_val) >= 1e-4:
-        _append_history_file(self._get_history_path(), key, old_val, snapped, "reset_aviator_baseline", source="reset")
+        _append_history_file(self._get_history_path(), key, old_val, snapped, reason, source="reset")
         changed.append(key)
     snap = self.snapshot(allow_auto_scan=False)
     snap["resetKeys"] = changed

@@ -17,7 +17,7 @@ No additional feedback loop, integral, torque field or wire authority is introdu
 import math
 
 from opendbc.car import DT_CTRL
-from opendbc.car.ford.values import CarControllerParams, FORD_NEXTEER_T3T6_CD6_CARS
+from opendbc.car.ford.values import CarControllerParams, FORD_ANGLE_CARS, FORD_NEXTEER_T3T6_CD6_CARS
 from opendbc.bluepilot_lateral.core.lateral_curv_ext import LateralResult
 from opendbc.bluepilot_lateral.core.values_ext import (
   ANGLE_GAIN_CAN, ANGLE_GAIN_CANFD_BOF, ANGLE_GAIN_CANFD_BOF_CARS, ANGLE_GAIN_CANFD_SUV, ANGLE_GAIN_CANFD_SUV_CARS,
@@ -271,6 +271,7 @@ class StarPilotFordController:
     fp = getattr(CP, 'carFingerprint', '')
     self._is_aviator = fp in ANGLE_GAIN_LINCOLN_AVIATOR_CARS
     self._is_nexteer_eps = fp in FORD_NEXTEER_T3T6_CD6_CARS
+    self._supports_autotune = fp in FORD_ANGLE_CARS
     self._steer_step = 1 if self._is_aviator else CarControllerParams.STEER_STEP
     self._steer_dt = self._steer_step * DT_CTRL
     self._cadence_scale = self._steer_dt / _STEER_DT
@@ -325,7 +326,7 @@ class StarPilotFordController:
     self._lane_center_offset_m = 0.0
     self._autotune_accum_dt = 0.0
     self._autotune_dirty = False
-    self.autotuner = AviatorAngleAutoTuner() if self._is_aviator else None
+    self.autotuner = AviatorAngleAutoTuner() if self._supports_autotune else None
 
   @property
   def nextgen_telemetry(self) -> dict[str, float]:
@@ -333,14 +334,14 @@ class StarPilotFordController:
 
   def sync_autotuned_factors(self) -> None:
     """Fast O(1) sync of live auto-tuned feel multipliers without reparsing static params."""
-    if self._is_aviator and self.autotuner is not None and self.autotuner.enabled:
+    if self._supports_autotune and self.autotuner is not None and self.autotuner.enabled:
       self.low_speed_curv_factor = self.autotuner.get_factor("FordLowSpeedFactor_ang")
       self.high_speed_curv_factor = self.autotuner.get_factor("FordHighSpeedFactor_ang")
       self.user_dampening_factor = self.autotuner.get_factor("FordHighSpeedDampening_ang")
       self.lane_change_factor_high_ang = self.autotuner.get_factor("lane_change_factor_high_ang")
 
   def update_angle_params(self, params):
-    """Keep platform gains; unlock angle feel factors on Lincoln Aviator while keeping StarPilot centering."""
+    """Keep platform gains; unlock angle feel factors across angle-capable Fords while keeping StarPilot centering."""
     fp = getattr(self.CP, 'carFingerprint', '')
     if fp in ANGLE_GAIN_CANFD_BOF_CARS:
       low, high = ANGLE_GAIN_CANFD_BOF
@@ -352,16 +353,16 @@ class StarPilotFordController:
       low, high = ANGLE_GAIN_CAN
     self.path_angle_gain_lowC_highV = low
     self.path_angle_gain_highC_highV = high
-    is_aviator = fp in ANGLE_GAIN_LINCOLN_AVIATOR_CARS
+    supports_autotune = fp in FORD_ANGLE_CARS
     saved_feel: dict[str, float] = {}
     for attr, key in ANGLE_SETTINGS:
-      if is_aviator and params is not None and key in _AVIATOR_FEEL_KEYS:
+      if supports_autotune and params is not None and key in _AVIATOR_FEEL_KEYS:
         val = float(value(params, key))
         saved_feel[key] = val
         setattr(self, attr, val)
       else:
         setattr(self, attr, default(key))
-    if is_aviator and self.autotuner is not None:
+    if supports_autotune and self.autotuner is not None:
       if saved_feel and not self._external_saved_sync:
         self.autotuner.sync_saved(saved_feel)
       if self.autotuner.enabled:
@@ -838,7 +839,8 @@ class StarPilotFordController:
     if self.autotuner is not None:
       # Decimate to 20 Hz on 100 Hz cars to keep card's 10 ms real-time loop lightweight while
       # latching any sub-frame override/saturation flag so anti-windup never misses a 10 ms event.
-      eps_amps_raw = float(getattr(CS, 'eps_current_amps', 0.0))
+      # Only read 0x082 EPS motor current on verified Nexteer T3T6/CD6 platforms.
+      eps_amps_raw = float(getattr(CS, 'eps_current_amps', 0.0)) if self._is_nexteer_eps else 0.0
       abs_amps = abs(eps_amps_raw)
       self._autotune_dirty |= (
         bool(CS.out.steeringPressed)

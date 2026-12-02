@@ -24,7 +24,7 @@ function formatTimestamp(ts) {
 
 function formatReason(reason, source) {
   if (source === "manual") return "Adjusted manually in Galaxy"
-  if (source === "reset") return "Reset to AviatorPilot verified baseline"
+  if (source === "reset") return reason === "reset_ford_baseline" ? "Reset to Ford baseline" : "Reset to AviatorPilot verified baseline"
   if (!reason) return "Automatic online curve/lane adaptation"
   return reason
     .replaceAll("_", " ")
@@ -87,11 +87,19 @@ export const AviatorReviewPanel = {
       if ((h.steerFaults || 0) > 0 || (h.pandaFaults || 0) > 0 || (h.lagAlerts || 0) > 0) return "review"
       return this.data?.autoLearnEnabled ? "saved" : "neutral"
     },
-    vehicleName() { return this.data?.vehicleLabel || "CD6" },
+    vehicleName() { return this.data?.vehicleLabel || "Ford" },
+    baselineLabel() { return this.data?.baselineLabel || (this.data?.isCd6 === false ? "Ford Baseline" : "CD6 Baseline") },
+    baselineSummary() {
+      return this.data?.baselineSummary ||
+        "Low-Speed 1.00×, High-Speed 1.00×, Dampening 1.00×, Lane Change 1.00×, and Lane Centering Strength to 80%"
+    },
     heroTitle() {
-      if (!this.data) return "Loading CD6 angle review…"
+      if (!this.data) return "Loading Ford angle review…"
       if (this.scan?.active && !this.review) return `Scanning your latest ${this.vehicleName} drive…`
-      if (!this.review) return this.data.autoLearnEnabled ? "Angle Auto-Tune active" : "Angle Auto-Tune ready"
+      if (!this.review) {
+        if (this.data.controller?.curvatureMode) return "BluePilot Curvature selected"
+        return this.data.autoLearnEnabled ? "Angle Auto-Tune active" : "Angle Auto-Tune ready"
+      }
       const h = this.review.health || {}
       const totalFaults = (h.steerFaults || 0) + (h.pandaFaults || 0)
       if (totalFaults > 0) return `Drive review · ${totalFaults} steering/Panda ${totalFaults === 1 ? "fault" : "faults"}`
@@ -101,9 +109,11 @@ export const AviatorReviewPanel = {
       return `Latest ${this.vehicleName} drive reviewed`
     },
     heroDescription() {
-      if (!this.data) return "Reading CD6 angle parameters and cached drive telemetry."
-      const mode = this.data.controller?.mode || "StarPilot Angle (100 Hz)"
-      const autoText = this.data.autoLearnEnabled ? "Continuous Angle Auto-Learn is on" : "Angle Auto-Learn is off"
+      if (!this.data) return "Reading Ford angle parameters and cached drive telemetry."
+      const mode = this.data.controller?.mode || "StarPilot Controller"
+      const autoText = this.data.controller?.curvatureMode
+        ? "Switch Ford Controller to StarPilot Controller or BluePilot Angle to enable live Angle Auto-Learn"
+        : (this.data.autoLearnEnabled ? "Continuous Angle Auto-Learn is on" : "Angle Auto-Learn is off")
       if (!this.review) {
         return `${mode}. ${autoText}. Complete a drive and park to analyze curve tracking and lane centering.`
       }
@@ -213,10 +223,10 @@ export const AviatorReviewPanel = {
         this.drafts = {}
         this.resetConfirm = false
         this.$emit("updated", result)
-        this.actionNotice = "Restored AviatorPilot baseline (1.00× / 1.00× / 0.95× / 1.00× · 80% lane centering)."
+        this.actionNotice = `Restored ${result.baselineLabel || this.baselineLabel} (${result.baselineSummary || this.baselineSummary}).`
       } catch (err) {
         if (err.status === 401) this.unauthorized()
-        else this.actionError = err.message || "Could not reset Aviator baseline."
+        else this.actionError = err.message || "Could not reset baseline."
       } finally {
         this.resetting = false
       }
@@ -235,7 +245,7 @@ export const AviatorReviewPanel = {
           },
         })
         this.$emit("updated", result)
-        this.actionNotice = "Started re-scanning your latest Aviator drive in the background."
+        this.actionNotice = `Started re-scanning your latest ${this.vehicleName} drive in the background.`
       } catch (err) {
         if (err.status === 401) this.unauthorized()
         else this.actionError = err.message || "Could not start drive scan."
@@ -246,8 +256,8 @@ export const AviatorReviewPanel = {
   },
   template: `<div class="gx-aviator">
     <GxDialog v-if="resetConfirm" labelledby="aviator-reset-title" @close="!resetting && (resetConfirm = false)">
-      <h3 id="aviator-reset-title">Reset to AviatorPilot baseline?</h3>
-      <p>This sets Low-Speed 1.00×, High-Speed 1.00×, Dampening 0.95×, Lane Change 1.00×, and Lane Centering Strength to 80%.</p>
+      <h3 id="aviator-reset-title">Reset to {{ baselineLabel }}?</h3>
+      <p>This sets {{ baselineSummary }}.</p>
       <div class="gx-dialog__actions">
         <button type="button" class="gx-btn gx-btn--tonal" :disabled="resetting" @click="resetConfirm = false">Cancel</button>
         <button type="button" class="gx-btn" :disabled="resetting || !parked" @click="confirmReset">{{ resetting ? 'Resetting…' : 'Reset baseline' }}</button>
@@ -256,9 +266,9 @@ export const AviatorReviewPanel = {
     <GxNotice v-if="error" tone="danger">{{ error }}</GxNotice>
     <GxNotice v-if="actionError" tone="danger">{{ actionError }}</GxNotice>
     <GxNotice v-if="actionNotice" tone="success">{{ actionNotice }}</GxNotice>
-    <section v-if="scan?.active" class="gx-card gx-tuner__analysis" aria-label="Aviator drive scan progress">
+    <section v-if="scan?.active" class="gx-card gx-tuner__analysis" aria-label="Drive scan progress">
       <div>
-        <h3>Scanning latest Aviator drive…</h3>
+        <h3>Scanning latest {{ vehicleName }} drive…</h3>
         <p>Route {{ scan.routeId }} · {{ scan.done }} / {{ scan.total }} segments analyzed</p>
       </div>
       <div class="gx-tuner__analysis-track" :class="{ 'is-indeterminate': scanPercent === null }" role="progressbar" :aria-valuenow="scanPercent ?? undefined" aria-valuemin="0" aria-valuemax="100">
@@ -267,7 +277,7 @@ export const AviatorReviewPanel = {
     </section>
 
     <template v-if="view === 'overview'">
-      <section class="gx-card gx-tuner__drive" :data-tone="heroTone" aria-label="Aviator Angle Auto-Tune overview">
+      <section class="gx-card gx-tuner__drive" :data-tone="heroTone" aria-label="Ford Angle Auto-Tune overview">
         <div class="gx-tuner__drive-mark" aria-hidden="true">
           <i class="bi" :class="heroTone === 'saved' ? 'bi-check2-circle' : heroTone === 'review' ? 'bi-exclamation-triangle' : 'bi-speedometer2'"></i>
         </div>
@@ -278,7 +288,7 @@ export const AviatorReviewPanel = {
           <p class="gx-tuner__summary">
             <template v-if="review">Drive {{ review.routeId }} · {{ review.segmentsScanned }}/{{ review.segmentsTotal }} segments · {{ history.length }} {{ history.length === 1 ? 'adaptation' : 'adaptations' }} logged</template>
             <template v-else-if="data">{{ data.vehicleLabel }} · Waiting for a closed drive recording</template>
-            <template v-else>Connecting to Aviator angle telemetry…</template>
+            <template v-else>Connecting to Ford angle telemetry…</template>
           </p>
           <div v-if="driveDeltaSummary" class="gx-tuner__area-tags" aria-label="Comparison to previous drive">
             <span>vs. {{ driveDeltaSummary.routeId }}</span>
@@ -337,7 +347,7 @@ export const AviatorReviewPanel = {
           <div v-else class="gx-tuner__empty">
             <i class="bi bi-activity" aria-hidden="true"></i>
             <h4>No curved window recorded yet</h4>
-            <p>Once a closed Aviator drive with active steering above 21 mph is scanned, your curve tracking plot appears here.</p>
+            <p>Once a closed {{ vehicleName }} drive with active steering above 21 mph is scanned, your curve tracking plot appears here.</p>
           </div>
         </section>
 
@@ -371,8 +381,8 @@ export const AviatorReviewPanel = {
       <section class="gx-card gx-tuner__saved-list" aria-labelledby="aviator-status-title">
         <div class="gx-tuner__section-heading">
           <div>
-            <h3 id="aviator-status-title">AviatorPilot angle setup</h3>
-            <p>{{ data?.controller?.mode || 'StarPilot Angle (100 Hz)' }} · {{ data?.autoLearnEnabled ? 'Online Angle Auto-Learn active' : 'Online Angle Auto-Learn paused' }}</p>
+            <h3 id="aviator-status-title">{{ vehicleName }} angle setup</h3>
+            <p>{{ data?.controller?.mode || 'StarPilot Controller' }} · {{ data?.controller?.curvatureMode ? 'Angle Auto-Learn paused in Curvature mode (switch to StarPilot Controller or BluePilot Angle)' : (data?.autoLearnEnabled ? 'Online Angle Auto-Learn active' : 'Online Angle Auto-Learn paused') }}</p>
           </div>
           <span class="gx-tuner__badge" :data-tone="data?.autoLearnEnabled ? 'saved' : 'neutral'">{{ data?.autoLearnEnabled ? 'Auto-Learn On' : 'Auto-Learn Off' }}</span>
         </div>
@@ -386,19 +396,19 @@ export const AviatorReviewPanel = {
         <div class="gx-aviator__reset-row">
           <p class="gx-tuner__caption">Manual edits pause Auto-Learn on that parameter for 60 s so your choice always sticks.</p>
           <button type="button" class="gx-btn gx-btn--tonal" :disabled="!parked || resetting || data?.allAtBaseline" @click="resetConfirm = true">
-            <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>Reset to CD6 Baseline
+            <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>Reset to {{ baselineLabel }}
           </button>
         </div>
       </section>
 
       <GxNotice v-if="data && !parked">Sliders are locked while driving. Park to edit your {{ vehicleName }} tune.</GxNotice>
 
-      <section class="gx-card gx-tuner__section" aria-label="Aviator angle tuning sliders">
+      <section class="gx-card gx-tuner__section" aria-label="Ford angle tuning sliders">
         <div class="gx-tuner__section-heading">
           <div>
             <p class="gx-tuner__eyebrow">LIVE ANGLE &amp; LANE SLIDERS</p>
             <h3>Auto-tuned parameters</h3>
-            <p>All five sliders stay synced with Galaxy Settings and the online Aviator Auto-Tuner.</p>
+            <p>All five sliders stay synced with Galaxy Settings and the online Angle Auto-Tuner.</p>
           </div>
         </div>
         <div class="gx-aviator__sliders">
@@ -483,7 +493,7 @@ export const AviatorReviewPanel = {
         <div v-else class="gx-tuner__empty">
           <i class="bi bi-clock-history" aria-hidden="true"></i>
           <h4>No adaptations recorded yet</h4>
-          <p>When AviatorAutoTune refines curve factors or dials back lane ping-pong during a drive, each adjustment is logged here.</p>
+          <p>When Angle Auto-Tune refines curve factors or dials back lane ping-pong during a drive, each adjustment is logged here.</p>
         </div>
         <button v-if="history.length > 10" type="button" class="gx-btn gx-btn--tonal" @click="showAllHistory = !showAllHistory">
           {{ showAllHistory ? 'Show recent activity' : 'Show all ' + history.length + ' adaptations' }}

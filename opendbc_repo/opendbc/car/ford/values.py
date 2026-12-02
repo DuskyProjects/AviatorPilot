@@ -383,3 +383,5 @@ FORD_NEXTEER_T3T6_CD6_CARS = frozenset({
   CAR.FORD_EXPEDITION_MK4,
   CAR.FORD_RANGER_MK2,
 })
+# All angle/curvature-steering Ford & Lincoln platforms (0x3D3 / 0x3D6), explicitly excluding LKA_STEERING (Transit MK5).
+FORD_ANGLE_CARS = frozenset(car for car in CAR if not (int(car.config.flags) & int(FordFlags.LKA_STEERING)))

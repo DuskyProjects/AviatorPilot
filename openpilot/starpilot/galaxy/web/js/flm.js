@@ -17,6 +17,9 @@ import { reviewModel, dialPercent, ideaStatus, ideaExplanation, ideaValue, ideaH
 import { parkedAnalysisProgress } from './flm-training-results.js'
 
 const VIEWS = ["overview", "tune", "activity", "plots"]
+function isFordAngleVehicle(vehicle) {
+  return typeof vehicle === "string" && (vehicle.startsWith("FORD_") || vehicle.startsWith("LINCOLN_")) && vehicle !== "FORD_TRANSIT_MK5"
+}
 const GROUP_DESCRIPTIONS = {
   balance: 'How steering response differs between left and right curves.',
   center: 'Small steering corrections while travelling straight.',
@@ -127,7 +130,10 @@ export const FlmPage = {
     connectionLabel() {
       if (this.loading && !this.report) return 'Connecting…'
       if (!this.choiceLive && !this.live) return this.state.key === 'offline' ? 'Connection interrupted' : 'Waiting for device'
-      if (this.isAviator) return 'Connected · Aviator Angle Auto-Learn ' + ((this.aviator ? this.aviator.autoLearnEnabled : this.preference?.enabled) ? 'on' : 'off')
+      if (this.isAviator) {
+        const label = this.aviator?.isCd6 === false ? 'Ford Angle Auto-Learn ' : 'Aviator Angle Auto-Learn '
+        return 'Connected · ' + label + ((this.aviator ? this.aviator.autoLearnEnabled : this.preference?.enabled) ? 'on' : 'off')
+      }
       if (this.preference?.controller !== undefined && this.preference.controller !== 'torque') return 'Connected'
       return this.preference?.valid ? 'Connected · Auto Learn ' + (this.preference.enabled ? 'on' : 'off') : 'Connected'
     },
@@ -137,7 +143,7 @@ export const FlmPage = {
       if (this.isAviator) return (this.aviator ? this.aviator.autoLearnEnabled : this.preference?.enabled) ? 'ready' : 'muted'
       return this.preference?.enabled ? 'ready' : 'muted'
     },
-    isAviator() { return ['LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6'].includes(this.preference?.vehicle) || this.aviator?.isAviator === true },
+    isAviator() { return isFordAngleVehicle(this.preference?.vehicle) || this.aviator?.isAviator === true },
     connectionState() {
       if (!this.choiceLive) return 'Waiting for vehicle status'
       if (this.preference.parked) return 'Parked'
@@ -395,7 +401,7 @@ export const FlmPage = {
         if (!validTrainingResults(value)) throw new Error("The device returned an unsupported training report.")
         if (this.report?.current?.details?.['Offroad assessment hash'] !== value.current?.details?.['Offroad assessment hash']) this.acceptedFindingNames = []
         this.report = value; this.error = ""; this.receivedAt = this.now = Date.now()
-        if (['LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6'].includes(value?.preference?.vehicle)) this.loadAviatorReview()
+        if (isFordAngleVehicle(value?.preference?.vehicle)) this.loadAviatorReview()
         clearTimeout(this.freshnessTimer)
         const age = value.current?.fresh ? value.current.ageSeconds * 1000 : 0
         this.freshnessTimer = setTimeout(() => { this.now = Date.now() }, Math.max(0, 2000 - age) + 1)
@@ -423,7 +429,7 @@ export const FlmPage = {
       } catch (error) {
         if (this.aviatorRequest !== controller || !this.activePage) return false
         if (error.status === 401 || ["access_unavailable", "setup_required"].includes(error.code)) this.unauthorized()
-        else this.aviatorError = connectionError(error, "Aviator angle review temporarily unavailable.")
+        else this.aviatorError = connectionError(error, "Ford angle review temporarily unavailable.")
         return false
       } finally {
         if (this.aviatorRequest === controller) { this.aviatorRequest = null; this.aviatorLoading = false }

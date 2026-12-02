@@ -34,6 +34,15 @@ SETUP_LIMITS = {**dict.fromkeys(SETUP_DEFAULTS, 128), LEARNING_PREFERENCES_KEY: 
                 LANE_CHANGE_KEY: LANE_CHANGE_LIMIT, DOCUMENT_KEY: MAX_DOCUMENT_BYTES}
 
 
+def _is_ford_angle_car(CP) -> bool:
+  if CP is None or str(getattr(CP, 'brand', '')) != 'ford':
+    return False
+  from opendbc.car.ford.values import FORD_ANGLE_CARS, FordFlags
+  if int(getattr(CP, 'flags', 0)) & int(FordFlags.LKA_STEERING):
+    return False
+  return str(getattr(CP, 'carFingerprint', '')) in FORD_ANGLE_CARS
+
+
 def steering_controller(CP) -> str | None:
   try:
     from opendbc.car.values import PLATFORMS
@@ -82,7 +91,7 @@ class ControllerFeature:
     CP = self.vehicle_params() if CP is None else CP
     try:
       kind = steering_controller(CP)
-      if kind == 'angle' and str(CP.brand) == 'ford' and str(CP.carFingerprint) in ('LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6'):
+      if kind == 'angle' and _is_ford_angle_car(CP):
         basis = (float(CP.steerRatio), float(CP.steerActuatorDelay), float(CP.steerLimitTimer))
         if not all(math.isfinite(value) for value in basis) or basis[0] <= 0 or any(value < 0 for value in basis[1:]):
           return None
@@ -219,9 +228,13 @@ class ControllerFeature:
     preference = read_preference(self.params, CP, legacy_snapshot=(legacy, legacy_readable))
     valid = preference.valid and legacy_readable and controller_readable and selection.source != 'invalid'
     value = ('On' if preference.enabled else 'Off') if valid else 'Invalid saved preference'
-    if steering_controller(CP) == 'angle' and str(CP.carFingerprint) in ('LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6'):
-      model_name = 'Lincoln Aviator' if str(CP.carFingerprint) == 'LINCOLN_AVIATOR_MK2' else 'Ford Explorer'
-      reason = f'Continuously adapts {model_name} (CD6) steering feel factors as you drive. Turn off to lock your manual sliders.'
+    if steering_controller(CP) == 'angle' and _is_ford_angle_car(CP):
+      fp = str(CP.carFingerprint)
+      if fp in ('LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6'):
+        model_name = 'Lincoln Aviator' if fp == 'LINCOLN_AVIATOR_MK2' else 'Ford Explorer'
+        reason = f'Continuously adapts {model_name} (CD6) steering feel factors as you drive. Turn off to lock your manual sliders.'
+      else:
+        reason = 'Continuously adapts Ford angle steering feel factors as you drive (StarPilot Controller / BluePilot Angle). Turn off to lock your manual sliders.'
     else:
       reason = 'StarPilot’s FLM tuning will attempt to automatically correct torque profiles as you drive.'
     return FeatureRow(LEARNING_OFF_KEY, 'Use StarPilot Auto Learn', value, preference.raw, ('Off', 'On') if valid else (),

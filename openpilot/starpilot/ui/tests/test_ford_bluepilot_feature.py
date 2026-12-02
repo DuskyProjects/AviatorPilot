@@ -259,14 +259,11 @@ def test_vehicle_defaults_and_explicit_controller_choices(tmp_path, car, default
     settings = reader.read_settings()
     assert reader.controller_choice == choice
     assert next(p.value for p in settings if p.key == MODE) == vendor_mode
-  if car in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_EXPLORER_MK6):
-    assert {k for k in rows(o) if k.endswith('_ang')} == {
-      'FordLowSpeedFactor_ang', 'FordHighSpeedFactor_ang',
-      'FordHighSpeedDampening_ang', 'lane_change_factor_high_ang',
-    }
-    assert not any(k.endswith('_curv') for k in rows(o))
-  else:
-    assert not any(k.endswith(('_curv', '_ang')) for k in rows(o))
+  assert {k for k in rows(o) if k.endswith('_ang')} == {
+    'FordLowSpeedFactor_ang', 'FordHighSpeedFactor_ang',
+    'FordHighSpeedDampening_ang', 'lane_change_factor_high_ang',
+  }
+  assert not any(k.endswith('_curv') for k in rows(o))
 
 
 @pytest.mark.parametrize('raw', [b'4', b'-1', b'1.0', b'bad', b'\xff'])

@@ -12,7 +12,12 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.swaglog import cloudlog
 from openpilot.starpilot.saved_document import commit_exact
 from openpilot.starpilot.saved_source import read_saved
-from openpilot.starpilot.car.ford.aviator_autotune import AUTOTUNE_KEYS, KEY_LANE_STRENGTH, format_param
+from openpilot.starpilot.car.ford.aviator_autotune import (
+  AUTOTUNE_KEYS,
+  KEY_LANE_STRENGTH,
+  AviatorAngleAutoTuner,
+  format_param,
+)
 from openpilot.starpilot.lateral.learning_preferences import read_preference as read_learning_preference
 
 from opendbc.bluepilot_lateral.core.values_ext import BP_LATERAL_PARAMS, FORD_CD6_CARS
@@ -22,9 +27,9 @@ from opendbc.bluepilot_lateral.core.values_ext import BP_ANGLE_LIMITS, BP_ANGLE_
 from opendbc.bluepilot_lateral.core.lateral_angle_ext import LateralAngleExt
 from opendbc.bluepilot_lateral.core.lateral_inputs import lateral_inputs_complete
 from opendbc.bluepilot_lateral.can.fordcan_ext import lat_ctl2_checksum, create_lat_ctl_msg, create_lat_ctl2_msg
-from opendbc.car.ford.values import CAR, CarControllerParams, FordFlags
+from opendbc.car.ford.values import CAR, CarControllerParams, FORD_ANGLE_CARS, FORD_NEXTEER_T3T6_CD6_CARS, FordFlags
 from openpilot.starpilot.car.ford.aol import qualified as qualified_aol
-from opendbc.car import structs
+from opendbc.car import DT_CTRL, structs
 from opendbc.car.vehicle_model import calc_slip_factor
 from opendbc.bluepilot_lateral.core.carcontroller_ext import pinion_vehicle_model
 from opendbc.car.lateral import ISO_LATERAL_ACCEL
@@ -121,6 +126,18 @@ def _append_aviator_history(key: str, old_val: float, new_val: float, reason: st
     pass
 
 
+def is_ford_angle_car(cp) -> bool:
+  """True for all Ford/Lincoln platforms that use path-angle/curvature steering (0x3D3/0x3D6), excluding Transit LKA."""
+  if cp is None:
+    return False
+  fp = str(getattr(cp, "carFingerprint", ""))
+  if fp == CAR.FORD_TRANSIT_MK5 or (int(getattr(cp, "flags", 0)) & int(FordFlags.LKA_STEERING)):
+    return False
+  if fp in FORD_ANGLE_CARS:
+    return True
+  return str(getattr(cp, "brand", "")) == "ford" and bool(fp)
+
+
 class BluePilotInputs:
   """Card-owned: this frame's model and vehicle-parameter inputs, and the per-frame settings (BP_LATERAL_PARAMS)."""
 
@@ -144,11 +161,15 @@ class BluePilotInputs:
     self.settings = self.read_settings()
     self.pending_settings = (self.controller_choice, self.settings)
 
-  def _is_aviator(self) -> bool:
-    return self.cp is not None and str(getattr(self.cp, "carFingerprint", "")) in FORD_CD6_CARS
+  def _is_ford_angle_car(self) -> bool:
+    return is_ford_angle_car(self.cp)
 
-  def _read_auto_learn_enabled(self) -> bool:
-    if not self._is_aviator():
+  def _read_auto_learn_enabled(self, choice=None) -> bool:
+    if not self._is_ford_angle_car():
+      return False
+    if choice is None:
+      choice = read_controller(self.cp, self.params)[0]
+    if choice not in (FordController.STARPILOT, FordController.BLUEPILOT_ANGLE):
       return False
     safe, safe_readable = read_saved(self.params, "SafeMode", 8)
     if not safe_readable or safe not in (None, b"0"):
@@ -158,7 +179,7 @@ class BluePilotInputs:
 
   def _persist_aviator_autotune(self) -> None:
     tuner = self.aviator_autotuner
-    if tuner is None or not self._is_aviator():
+    if tuner is None or not self._is_ford_angle_car():
       return
     if not self._read_auto_learn_enabled():
       tuner.set_enabled(False)
@@ -197,8 +218,8 @@ class BluePilotInputs:
   def _read_settings(self):
     entries = []
     choice = read_controller(self.cp, self.params)[0]
-    is_aviator = self._is_aviator()
-    auto_learn = self._read_auto_learn_enabled() if is_aviator else False
+    is_angle_ford = self._is_ford_angle_car()
+    auto_learn = self._read_auto_learn_enabled(choice=choice) if is_angle_ford else False
     self.auto_learn_enabled = auto_learn
     parsed_factors: dict[str, float] = {}
     for key in BP_LATERAL_PARAMS:
@@ -214,7 +235,7 @@ class BluePilotInputs:
           cloudlog.warning(f"BluePilot lateral param {key} not registered in params_keys.h; skipping")
           self.unknown_keys.add(key)
         continue
-      if is_aviator and key in AUTOTUNE_KEYS:
+      if is_angle_ford and key in AUTOTUNE_KEYS:
         raw, readable = read_saved(self.params, key, 16)
         if readable:
           self._last_raw_factors[key] = raw
@@ -225,7 +246,7 @@ class BluePilotInputs:
             pass
       if value is not None:
         entries.append(FrameInputs.Param(key, encode(value)))
-    if is_aviator:
+    if is_angle_ford:
       lc_raw, lc_ok = read_saved(self.params, "LaneCentering", 8)
       self.lane_centering_enabled = bool(lc_ok and lc_raw == b"1")
       off_raw, off_ok = read_saved(self.params, "LaneCenterOffset", 16)
@@ -241,9 +262,9 @@ class BluePilotInputs:
             parsed_factors[KEY_LANE_STRENGTH] = float(str_raw)
         except (TypeError, ValueError):
           pass
-    if is_aviator and parsed_factors:
+    if is_angle_ford and parsed_factors:
       self._latest_saved_factors = dict(parsed_factors)
-    if is_aviator and self.aviator_autotuner is not None:
+    if is_angle_ford and self.aviator_autotuner is not None:
       self.aviator_autotuner.set_enabled(auto_learn)
       if parsed_factors:
         self.aviator_autotuner.sync_saved(parsed_factors)
@@ -306,6 +327,12 @@ class FordBluePilotController(BluePilotLateral):
     self.starpilot_controller = None
     self.starpilot_selected = False
     self.starpilot_frame_valid = False
+    fp = str(getattr(CP, "carFingerprint", ""))
+    self._is_cd6 = fp in FORD_CD6_CARS
+    self._is_nexteer_eps = fp in FORD_NEXTEER_T3T6_CD6_CARS
+    self._bp_angle_autotuner = AviatorAngleAutoTuner() if is_ford_angle_car(CP) else None
+    self._bp_autotune_accum_dt = 0.0
+    self._bp_autotune_dirty = False
     self._cached_li_ref = None
     self._cached_li_complete = False
     self.lateral_active = False
@@ -372,7 +399,15 @@ class FordBluePilotController(BluePilotLateral):
       self.shared.human_turn_detector.reset()
       self.starpilot_controller = self.angle if selected else None
     if self.inputs_source is not None:
-      tuner = getattr(self.starpilot_controller, "autotuner", None) if selected else None
+      if selected:
+        tuner = getattr(self.starpilot_controller, "autotuner", None)
+      elif self.inputs_source.controller_choice == FordController.BLUEPILOT_ANGLE:
+        tuner = self._bp_angle_autotuner
+      else:
+        tuner = None
+        if self._bp_angle_autotuner is not None:
+          self._bp_angle_autotuner.set_enabled(False)
+          self._bp_angle_autotuner.reset_episode()
       if tuner is not None and getattr(self.inputs_source, "aviator_autotuner", None) is not tuner:
         tuner.load_initial(getattr(self.inputs_source, "_latest_saved_factors", {}))
       if self.starpilot_controller is not None:
@@ -388,7 +423,89 @@ class FordBluePilotController(BluePilotLateral):
       self._cached_li_ref = li
       self._cached_li_complete = bool(li.valid and lateral_inputs_complete(li))
     self.starpilot_frame_valid = bool(self._cached_li_complete and getattr(self.inputs_source, "current_inputs_valid", False))
-    return super().update(frame_inputs, frame)
+    active = super().update(frame_inputs, frame)
+    if (not self.starpilot_selected and self._bp_angle_autotuner is not None and
+        self._bp_angle_autotuner.enabled and self.curv.primary_lateral_control == PrimaryLateralControl.angle):
+      self.angle.low_speed_curv_factor = self._bp_angle_autotuner.get_factor("FordLowSpeedFactor_ang")
+      self.angle.high_speed_curv_factor = self._bp_angle_autotuner.get_factor("FordHighSpeedFactor_ang")
+      self.angle.user_dampening_factor = self._bp_angle_autotuner.get_factor("FordHighSpeedDampening_ang")
+      self.angle.lane_change_factor_high_ang = self._bp_angle_autotuner.get_factor("lane_change_factor_high_ang")
+    return active
+
+  def _observe_bp_angle_autotune(self, CC, CS) -> None:
+    tuner = self._bp_angle_autotuner
+    if tuner is None:
+      return
+    angle_mode = self.curv.primary_lateral_control == PrimaryLateralControl.angle
+    if (not angle_mode or not CC.latActive or
+        self.angle.angle_human_turn_active or self.angle.angle_stall_blip_active):
+      self._bp_autotune_accum_dt = 0.0
+      self._bp_autotune_dirty = False
+      tuner.reset_episode()
+      return
+    v_ego = float(CS.out.vEgoRaw)
+    kappa_cmd = float(self.angle.bp_kappa_cmd)
+    if not (math.isfinite(v_ego) and math.isfinite(kappa_cmd)):
+      self._bp_autotune_accum_dt = 0.0
+      self._bp_autotune_dirty = False
+      tuner.reset_episode()
+      return
+    steer_dt = (1 if self._is_cd6 else CarControllerParams.STEER_STEP) * DT_CTRL
+    pscm_lim = int(getattr(CS, "lat_ctl_lim_stat", 0))
+    hard_sat = pscm_lim >= 2 or abs(float(self.shared.path_angle_last)) >= 0.45
+    eps_amps_raw = float(getattr(CS, "eps_current_amps", 0.0)) if self._is_nexteer_eps else 0.0
+    abs_amps = abs(eps_amps_raw)
+    self._bp_autotune_dirty |= (
+      bool(CS.out.steeringPressed)
+      or pscm_lim != 0
+      or hard_sat
+      or bool(self.angle.bp_angle_rate_limited)
+      or bool(self.shared.bp_curvature_deviation_limited)
+      or abs(float(CS.out.steeringTorque)) >= 1.0
+      or (30.0 <= abs_amps < 135.0)
+      or abs(float(CS.out.aEgo)) >= 2.0
+    )
+    self._bp_autotune_accum_dt += steer_dt
+    if self._bp_autotune_accum_dt < 0.049:
+      return
+    obs_dt = self._bp_autotune_accum_dt
+    dirty = self._bp_autotune_dirty
+    self._bp_autotune_accum_dt = 0.0
+    self._bp_autotune_dirty = False
+    md = self.inputs.model
+    lane_change = bool(md is not None and md.meta.laneChangeState in (1, 2, 3))
+    lc_enabled = bool(getattr(self.inputs_source, "lane_centering_enabled", False))
+    lc_offset = float(getattr(self.inputs_source, "lane_center_offset_m", 0.0))
+    lane_error_m = None
+    if lc_enabled and md is not None:
+      if len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and md.laneLineProbs[1] >= 0.5 and md.laneLineProbs[2] >= 0.5:
+        left_y = float(md.laneLines[1].y[0])
+        right_y = float(md.laneLines[2].y[0])
+        width = right_y - left_y
+        if 2.6 <= width <= 4.8:
+          lane_error_m = (left_y + right_y) * 0.5 + lc_offset
+    tuner.observe(
+      dt=obs_dt,
+      lat_active=True,
+      v_ego=v_ego,
+      kappa_cmd=kappa_cmd,
+      measured_curvature=self.last_measured_curvature,
+      lateral_delay_s=float(getattr(self.inputs, "lateral_delay", 0.0)),
+      steering_pressed=bool(CS.out.steeringPressed),
+      steering_torque=float(CS.out.steeringTorque),
+      human_turn=False,
+      stall_blip=False,
+      pscm_lim=pscm_lim,
+      hard_sat=bool(hard_sat or dirty),
+      angle_rate_limited=bool(self.angle.bp_angle_rate_limited),
+      deviation_limited=bool(self.shared.bp_curvature_deviation_limited),
+      lane_change=lane_change,
+      eps_current_amps=eps_amps_raw,
+      chassis_drive_mode=int(getattr(CS, "chassis_drive_mode", 0)) if self._is_cd6 else 0,
+      a_ego=float(CS.out.aEgo),
+      lane_centering_enabled=lc_enabled,
+      lane_error_m=lane_error_m,
+    )
 
   def step_lateral(self, CC, CS, actuators, apply_curvature_last):
     measured = self.inputs.get_current_curvature(CS)
@@ -420,6 +537,8 @@ class FordBluePilotController(BluePilotLateral):
         if low <= high:
           angle.native_curvature_bounds = (low, high)
     packets, applied = super().step_lateral(CC, CS, actuators, apply_curvature_last)
+    if not self.starpilot_selected and self._bp_angle_autotuner is not None:
+      self._observe_bp_angle_autotune(CC, CS)
     return self._constrain_curvature(CC, CS, actuators, apply_curvature_last, packets, applied)
 
   def order_can_sends(self, frames):

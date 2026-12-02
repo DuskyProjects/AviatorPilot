@@ -183,11 +183,11 @@ def test_small_signal_filter_is_left_right_symmetric():
     assert left.update(target, 25.) == -right.update(-target, 25.)
 
 
-def test_candidate_uses_platform_defaults_not_hidden_bluepilot_tuning():
+def test_candidate_uses_angle_feel_factors_without_bluepilot_lane_positioning():
   from opendbc.bluepilot_lateral.params.param_store import ParamStore
   angle, _, _ = controller()
   angle.update_angle_params(ParamStore([('FordHighSpeedFactor_ang', b'1.5'), ('enable_lane_positioning_ang', b'1')]))
-  assert angle.high_speed_curv_factor == 1.
+  assert angle.high_speed_curv_factor == 1.5
   assert not angle.enable_lane_positioning_ang
 
 
