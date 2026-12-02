@@ -1535,10 +1535,12 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
       elif path == '/api/feedback/bundle':
         if not self.require_session():
           return
-        if urlsplit(self.path).query:
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        if set(query) - {'drive'}:
           self.json(400, {'error': 'Unexpected feedback bundle query'})
           return
-        filename, body = feedback_owner().download_bundle()
+        drive_param = query.get('drive', [''])[0].strip() if query.get('drive') else ''
+        filename, body = feedback_owner().download_bundle(selected_drive_id=drive_param)
         if self.require_session():
           self.attachment(filename, body, 'application/gzip')
       elif path.startswith('/api/flm/'):
@@ -1875,7 +1877,8 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                       '/api/navigation/search', '/api/navigation/action', '/api/navigation/offline', '/api/drive-state/action',
                       '/api/toyota-tools/action', '/api/vehicle-selection/preview', '/api/vehicle-selection/confirm',
                       '/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh',
-                      '/api/mount-calibration/reset', '/api/feedback/submit'):
+                      '/api/mount-calibration/reset', '/api/feedback/submit',
+                      '/api/feedback/outbox/flush', '/api/feedback/outbox/delete'):
         self.json(405, {'error': 'Method unavailable'})
         return
       if (path.startswith(('/api/companion/', '/api/replay/', '/api/recordings/', '/api/connect/', '/api/cameras/', '/api/settings/', '/api/maps/',
@@ -1923,6 +1926,36 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
           self.json(400, {'error': str(error)})
         except (OSError, RuntimeError, ValueError, TypeError):
           self.json(503, {'error': 'Feedback service is unavailable.'})
+        else:
+          if self.settings_session() == identity:
+            self.json(200, result)
+          else:
+            self.json(401, {'error': 'Sign in to Stratosphere'})
+        return
+      if path == '/api/feedback/outbox/flush':
+        identity = self.settings_session()
+        if identity is None:
+          self.json(401, {'error': 'Sign in to Stratosphere'})
+          return
+        result = feedback_owner().flush_outbox()
+        if self.settings_session() == identity:
+          self.json(200, result)
+        else:
+          self.json(401, {'error': 'Sign in to Stratosphere'})
+        return
+      if path == '/api/feedback/outbox/delete':
+        identity = self.settings_session()
+        if identity is None:
+          self.json(401, {'error': 'Sign in to Stratosphere'})
+          return
+        from openpilot.starpilot.galaxy.feedback import FeedbackError
+        if type(payload) is not dict:
+          self.json(400, {'error': 'Invalid outbox request'})
+          return
+        try:
+          result = feedback_owner().delete_outbox_item(payload.get('id'))
+        except FeedbackError as error:
+          self.json(400, {'error': str(error)})
         else:
           if self.settings_session() == identity:
             self.json(200, result)
@@ -3513,7 +3546,10 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
       from openpilot.starpilot.galaxy.starport_setup import remove_legacy_google_files
       remove_legacy_google_files()
   server.maintain_starport = maintain_starport
-  server.start_drive_history = lambda: statistics_owner().start()
+  def start_background_services():
+    statistics_owner().start()
+    feedback_owner().start_outbox_if_needed()
+  server.start_drive_history = start_background_services
   return server
 
 

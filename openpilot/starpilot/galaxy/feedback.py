@@ -10,6 +10,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+import base64
 from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -26,6 +28,7 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 from openpilot.starpilot.car.ford.aviator_autotune import (
   AUTOTUNE_KEYS,
@@ -40,10 +43,12 @@ from openpilot.starpilot.galaxy.aviator_review import (
   CACHE_FILENAME as REVIEW_CACHE_FILENAME,
   FORD_ANGLE_FINGERPRINTS,
   HISTORY_FILENAME as AUTOTUNE_HISTORY_FILENAME,
+  _SEGMENT_RE,
   _read_bool_param,
   _read_float_param,
   _read_history_file,
   _resolve_controller,
+  analyze_route_segments,
   format_slider_value,
 )
 
@@ -88,11 +93,19 @@ MAX_DESCRIPTION_LEN = 3000
 MAX_CONDITIONS_LEN = 400
 MAX_ROUTE_ID_LEN = 80
 MAX_MARKDOWN_LEN = 44_000
+MAX_COMMENT_LEN = 44_000
 MAX_URL_BODY_LEN = 5_500
+MAX_PHONE_RELAY_FRAGMENT_LEN = 26_000
 RELAY_COOLDOWN_S = 30.0
 RELAY_TIMEOUT_S = 20.0
 MAX_CRASH_FILE_BYTES = 256 * 1024
 MAX_SWAGLOG_READ_BYTES = 512 * 1024
+OUTBOX_FILENAME = "feedback-outbox.json"
+MAX_OUTBOX_QUEUED = 5
+MAX_OUTBOX_DELIVERED = 8
+OUTBOX_FLUSH_INTERVAL_S = 60.0
+MAX_RECENT_DRIVES = 12
+DRIVE_ANALYSIS_DEADLINE_S = 8.0
 
 _ROUTE_ID_RE = re.compile(r"^[A-Za-z0-9_|:-]{6,80}$")
 # 17-char standard VIN (no I/O/Q, must include both letters and digits so pure words/numbers don't falsely match)
@@ -112,6 +125,11 @@ _SWAGLOG_KEYWORDS = (
 
 
 class FeedbackError(ValueError):
+  pass
+
+
+class _RelayNetworkError(FeedbackError):
+  """Transient offline/connectivity error that should queue into the on-device outbox."""
   pass
 
 
@@ -387,6 +405,44 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
   return info
 
 
+def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest") -> dict[str, Any]:
+  health = raw.get("health") or {}
+  curves = raw.get("curves") or {}
+  lane = raw.get("laneCentering") or {}
+  duration_s = float(raw.get("durationS") or 0.0)
+  lat_active_s = float(raw.get("latActiveS") or 0.0)
+  buckets = [
+    {
+      "label": b.get("label"),
+      "trackingPct": b.get("trackingPct"),
+      "rmseMrad": b.get("rmseMrad"),
+      "samples": b.get("samples"),
+      "verdict": b.get("verdict"),
+    }
+    for b in (curves.get("buckets") or [])
+    if isinstance(b, dict)
+  ]
+  return {
+    "source": source,
+    "durationS": round(duration_s, 1),
+    "latActiveS": round(lat_active_s, 1),
+    "engagedPct": round((lat_active_s / duration_s) * 100.0, 1) if duration_s > 0.0 else None,
+    "maxSpeedMph": raw.get("maxSpeedMph"),
+    "segmentsScanned": raw.get("segmentsScanned"),
+    "curveTrackingPct": curves.get("trackingPct"),
+    "curveRmseMrad": curves.get("rmseMrad"),
+    "curveVerdict": curves.get("verdict"),
+    "curveBuckets": buckets,
+    "laneBiasCm": lane.get("biasCm"),
+    "laneStdCm": lane.get("stdCm"),
+    "pingPongEpisodes": lane.get("pingPongEpisodes"),
+    "steerFaults": health.get("steerFaults"),
+    "pandaFaults": health.get("pandaFaults"),
+    "lagAlerts": health.get("lagAlerts"),
+    "liveDelayS": health.get("liveDelayS"),
+  }
+
+
 def _collect_latest_drive(storage_root: Path) -> tuple[dict[str, Any] | None, str | None]:
   """Return (sanitized_drive_summary, suggested_route_id) from cached drive review."""
   cache_path = storage_root / REVIEW_CACHE_FILENAME
@@ -396,40 +452,125 @@ def _collect_latest_drive(storage_root: Path) -> tuple[dict[str, Any] | None, st
     raw = json.loads(cache_path.read_text(encoding="utf-8", errors="ignore"))
     if not isinstance(raw, dict):
       return None, None
-    health = raw.get("health") or {}
-    curves = raw.get("curves") or {}
-    lane = raw.get("laneCentering") or {}
-    buckets = [
-      {
-        "label": b.get("label"),
-        "trackingPct": b.get("trackingPct"),
-        "rmseMrad": b.get("rmseMrad"),
-        "samples": b.get("samples"),
-        "verdict": b.get("verdict"),
-      }
-      for b in (curves.get("buckets") or [])
-      if isinstance(b, dict)
-    ]
-    summary = {
-      "durationS": raw.get("durationS"),
-      "latActiveS": raw.get("latActiveS"),
-      "maxSpeedMph": raw.get("maxSpeedMph"),
-      "curveTrackingPct": curves.get("trackingPct"),
-      "curveRmseMrad": curves.get("rmseMrad"),
-      "curveVerdict": curves.get("verdict"),
-      "curveBuckets": buckets,
-      "laneBiasCm": lane.get("biasCm"),
-      "laneStdCm": lane.get("stdCm"),
-      "pingPongEpisodes": lane.get("pingPongEpisodes"),
-      "steerFaults": health.get("steerFaults"),
-      "pandaFaults": health.get("pandaFaults"),
-      "lagAlerts": health.get("lagAlerts"),
-      "liveDelayS": health.get("liveDelayS"),
-    }
     route_id = raw.get("routeId") if isinstance(raw.get("routeId"), str) else None
-    return summary, route_id
+    return _summarize_review_dict(raw, source="cached_latest"), route_id
   except Exception:
     return None, None
+
+
+def _scan_route_segments(log_root: Path) -> dict[str, list[tuple[int, Path, float]]]:
+  """Scan closed route segments in log_root, preferring rlog.* and falling back to qlog.*."""
+  routes: dict[str, list[tuple[int, Path, float]]] = {}
+  if not log_root.is_dir():
+    return routes
+  try:
+    with os.scandir(log_root) as entries:
+      for entry in entries:
+        if not entry.is_dir(follow_symlinks=False):
+          continue
+        match = _SEGMENT_RE.match(entry.name)
+        if not match:
+          continue
+        seg_dir = Path(entry.path)
+        locked = False
+        rlog_path: Path | None = None
+        rlog_mtime = 0.0
+        qlog_path: Path | None = None
+        qlog_mtime = 0.0
+        try:
+          with os.scandir(seg_dir) as files:
+            for item in files:
+              if item.name.endswith(".lock"):
+                locked = True
+                break
+              if not item.is_file(follow_symlinks=False):
+                continue
+              if item.name in ("rlog.zst", "rlog.bz2"):
+                rlog_path = Path(item.path)
+                rlog_mtime = item.stat(follow_symlinks=False).st_mtime
+              elif item.name in ("qlog.zst", "qlog.bz2"):
+                qlog_path = Path(item.path)
+                qlog_mtime = item.stat(follow_symlinks=False).st_mtime
+        except OSError:
+          continue
+        chosen = rlog_path or qlog_path
+        chosen_mtime = rlog_mtime if rlog_path is not None else qlog_mtime
+        if locked or chosen is None:
+          continue
+        route_id = match.group("route")
+        seg_num = int(match.group("num"))
+        routes.setdefault(route_id, []).append((seg_num, chosen, chosen_mtime))
+  except OSError:
+    return {}
+  return routes
+
+
+def _list_recent_drives(
+  log_root: Path,
+  *,
+  cached_route_id: str | None = None,
+  limit: int = MAX_RECENT_DRIVES,
+) -> list[dict[str, Any]]:
+  """List recent closed drives on-device without GPS or identifying metadata."""
+  routes = _scan_route_segments(log_root)
+  ranked = sorted(
+    routes.items(),
+    key=lambda kv: (max(row[2] for row in kv[1]), len(kv[1])),
+    reverse=True,
+  )
+  drives: list[dict[str, Any]] = []
+  for route_id, seg_rows in ranked[:limit]:
+    segs = len(seg_rows)
+    newest_ts = max(row[2] for row in seg_rows)
+    ended_at = datetime.fromtimestamp(newest_ts, tz=UTC).strftime("%b %d · %H:%M UTC")
+    unit = "min" if segs == 1 else "mins"
+    drives.append({
+      "routeId": route_id,
+      "segments": segs,
+      "approxMinutes": segs,
+      "endedAt": ended_at,
+      "isCachedLatest": bool(cached_route_id and route_id == cached_route_id),
+      "label": f"{ended_at} (~{segs} {unit}) · {route_id}",
+    })
+  return drives
+
+
+def _analyze_route_for_feedback(
+  log_root: Path,
+  route_id: str,
+  *,
+  events_loader: Any = None,
+  deadline_s: float = DRIVE_ANALYSIS_DEADLINE_S,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+  """Run bounded on-device steering/curve/lane/fault telemetry analysis on one selected route."""
+  routes = _scan_route_segments(log_root)
+  seg_rows = routes.get(route_id)
+  if not seg_rows:
+    return None, []
+  seg_rows.sort(key=lambda row: row[0])
+  segments = [(num, path) for num, path, _ in seg_rows]
+  kwargs: dict[str, Any] = {"deadline_s": deadline_s}
+  if events_loader is not None:
+    kwargs["events_loader"] = events_loader
+  try:
+    analyzed = analyze_route_segments(route_id, segments, **kwargs)
+  except Exception:
+    return None, []
+  summary = _summarize_review_dict(analyzed, source="selected_route_analysis")
+  route_events = analyzed.get("autotuneEvents") or []
+  clean_events = [
+    {
+      "ts": ev.get("ts"),
+      "key": ev.get("key"),
+      "old": ev.get("oldText"),
+      "new": ev.get("newText"),
+      "reason": ev.get("reason"),
+      "source": ev.get("source"),
+    }
+    for ev in route_events[:25]
+    if isinstance(ev, dict)
+  ]
+  return summary, clean_events
 
 
 def _collect_crash_logs(
@@ -619,6 +760,17 @@ def _validate_submission(payload: Any) -> dict[str, Any]:
   if route_id and (len(route_id) > MAX_ROUTE_ID_LEN or not _ROUTE_ID_RE.match(route_id)):
     raise FeedbackError("Route ID contains unexpected characters.")
 
+  selected_drive_id = payload.get("selectedDriveId", "")
+  if selected_drive_id is None:
+    selected_drive_id = ""
+  if not isinstance(selected_drive_id, str):
+    raise FeedbackError("Selected drive ID must be a string.")
+  selected_drive_id = selected_drive_id.strip()
+  if selected_drive_id not in ("", "latest", "none") and (
+    len(selected_drive_id) > MAX_ROUTE_ID_LEN or not _ROUTE_ID_RE.match(selected_drive_id)
+  ):
+    raise FeedbackError("Selected drive ID contains unexpected characters.")
+
   mode = payload.get("mode", "relay")
   if mode not in ("relay", "preview"):
     raise FeedbackError("Invalid submission mode.")
@@ -630,6 +782,7 @@ def _validate_submission(payload: Any) -> dict[str, Any]:
     "description": description.strip(),
     "conditions": conditions.strip(),
     "routeId": route_id,
+    "selectedDriveId": selected_drive_id,
     "includeDiagnostics": bool(payload.get("includeDiagnostics", True)),
     "includeFirmware": bool(payload.get("includeFirmware", True)),
     "includeDriveSummary": bool(payload.get("includeDriveSummary", True)),
@@ -773,6 +926,89 @@ def _render_issue_markdown(
   return issue_title, body, labels
 
 
+def _render_extended_logs_comment(
+  *,
+  swaglog_tail: list[str],
+  crash_logs: list[dict[str, Any]],
+  autotune_history: list[dict[str, Any]],
+  route_autotune_events: list[dict[str, Any]],
+  selected_drive_summary: dict[str, Any] | None,
+  base_swaglog_count: int,
+  base_crash_count: int,
+  base_autotune_count: int,
+) -> str | None:
+  """Build an automatic bot follow-up comment with deeper sanitized logs & drive events."""
+  has_extra_swag = len(swaglog_tail) > base_swaglog_count
+  has_extra_crashes = len(crash_logs) > base_crash_count
+  has_extra_autotune = len(autotune_history) > base_autotune_count
+  has_route_events = bool(route_autotune_events)
+  has_selected_drive = bool(
+    selected_drive_summary and selected_drive_summary.get("source") == "selected_route_analysis"
+  )
+  if not (has_extra_swag or has_extra_crashes or has_extra_autotune or has_route_events or has_selected_drive):
+    return None
+
+  lines: list[str] = [
+    "### Extended Sanitized Logs & Drive Diagnostics (Auto-Attached)",
+    "",
+  ]
+  if has_route_events:
+    lines.extend([
+      "<details>",
+      f"<summary><strong>Selected Drive Auto-Tune Events ({len(route_autotune_events)} entries)</strong></summary>",
+      "",
+      "```json",
+      json.dumps(route_autotune_events, indent=2),
+      "```",
+      "</details>",
+      "",
+    ])
+  if has_extra_autotune:
+    lines.extend([
+      "<details>",
+      f"<summary><strong>Extended Auto-Tune History ({len(autotune_history)} entries)</strong></summary>",
+      "",
+      "```json",
+      json.dumps(autotune_history, indent=2),
+      "```",
+      "</details>",
+      "",
+    ])
+  if has_extra_crashes:
+    lines.extend([
+      "<details>",
+      f"<summary><strong>Extended Crash Logs ({len(crash_logs)} files, PII scrubbed)</strong></summary>",
+      "",
+    ])
+    for crash in crash_logs:
+      lines.extend([
+        f"#### `{crash['name']}` ({crash['mtime']})",
+        "```text",
+        crash["excerpt"],
+        "```",
+      ])
+    lines.extend(["</details>", ""])
+  if has_extra_swag:
+    lines.extend([
+      "<details>",
+      f"<summary><strong>Extended System &amp; Control Log Tail ({len(swaglog_tail)} lines)</strong></summary>",
+      "",
+      "```text",
+      "\n".join(swaglog_tail),
+      "```",
+      "</details>",
+      "",
+    ])
+
+  if len(lines) <= 2:
+    return None
+  lines.append("_Attached automatically via Stratosphere (no SSH/ADB required; PII scrubbed on-device)._")
+  comment = "\n".join(lines)
+  if len(comment) > MAX_COMMENT_LEN:
+    comment = comment[:MAX_COMMENT_LEN - 80] + "\n\n```\n</details>\n\n_[Truncated to stay within GitHub comment size limit.]_"
+  return comment
+
+
 def _build_github_new_issue_url(title: str, body: str, labels: list[str]) -> str:
   short_body = body if len(body) <= MAX_URL_BODY_LEN else (
     body[:MAX_URL_BODY_LEN - 120] + "\n\n_(Full logs truncated for URL length — paste copied report or attach the downloaded .json.gz bundle.)_"
@@ -785,8 +1021,34 @@ def _build_github_new_issue_url(title: str, body: str, labels: list[str]) -> str
   return f"{GITHUB_NEW_ISSUE_BASE}?{query}"
 
 
+def _build_phone_relay_url(relay_url: str, relay_payload: dict[str, Any]) -> str:
+  """Build a fragment-encoded Cloudflare Worker /submit URL for phone-cellular delivery when comma is offline."""
+  if not relay_url.startswith("https://"):
+    return ""
+  parsed = urllib.parse.urlsplit(relay_url)
+  submit_url = f"{parsed.scheme}://{parsed.netloc}/submit"
+
+  def _encode(obj: dict[str, Any]) -> str:
+    raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    compressed = zlib.compress(raw, level=9)
+    return base64.urlsafe_b64encode(compressed).rstrip(b"=").decode("ascii")
+
+  candidate = dict(relay_payload)
+  encoded = _encode(candidate)
+  if len(encoded) > MAX_PHONE_RELAY_FRAGMENT_LEN and candidate.get("extraComments"):
+    candidate.pop("extraComments", None)
+    encoded = _encode(candidate)
+  if len(encoded) > MAX_PHONE_RELAY_FRAGMENT_LEN:
+    body = str(candidate.get("body") or "")
+    candidate["body"] = body[:22_000] + "\n\n_[Truncated for phone relay link.]_"
+    encoded = _encode(candidate)
+  if len(encoded) > MAX_PHONE_RELAY_FRAGMENT_LEN:
+    return ""
+  return f"{submit_url}#p={encoded}"
+
+
 class FeedbackManager:
-  """Owner for Stratosphere's Give Feedback diagnostic collector and secure Issue relay."""
+  """Owner for Stratosphere's Give Feedback diagnostic collector, offline outbox, and secure Issue relay."""
 
   def __init__(
     self,
@@ -798,6 +1060,8 @@ class FeedbackManager:
     repo_root: Path | None = None,
     relay_url: str | None = None,
     http_post: Any = None,
+    events_loader: Any = None,
+    flush_interval_s: float = OUTBOX_FLUSH_INTERVAL_S,
   ):
     self._params = params
     self._storage_root = storage_root
@@ -806,8 +1070,14 @@ class FeedbackManager:
     self._repo_root = repo_root
     self._relay_url_override = relay_url
     self._http_post = http_post
+    self._events_loader = events_loader
+    self._flush_interval_s = max(0.5, float(flush_interval_s))
     self._lock = threading.Lock()
+    self._outbox_lock = threading.Lock()
     self._last_relay_submit_t = 0.0
+    self._route_cache: dict[str, tuple[dict[str, Any] | None, list[dict[str, Any]]]] = {}
+    self._stop_event = threading.Event()
+    self._flush_thread: threading.Thread | None = None
 
   def _get_params(self) -> Any:
     if self._params is None:
@@ -833,7 +1103,284 @@ class FeedbackManager:
     env = os.environ.get("AVIATOR_FEEDBACK_RELAY_URL", "").strip()
     return env or DEFAULT_RELAY_URL
 
-  def _gather_all(self, *, full_logs: bool = False) -> dict[str, Any]:
+  def _outbox_path(self) -> Path:
+    return self._get_storage_root() / OUTBOX_FILENAME
+
+  def _load_outbox_locked(self) -> dict[str, list[dict[str, Any]]]:
+    path = self._outbox_path()
+    if not path.is_file():
+      return {"queued": [], "delivered": []}
+    try:
+      raw = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+      if isinstance(raw, dict):
+        queued = [x for x in (raw.get("queued") or []) if isinstance(x, dict) and x.get("id")]
+        delivered = [x for x in (raw.get("delivered") or []) if isinstance(x, dict) and x.get("id")]
+        return {"queued": queued[:MAX_OUTBOX_QUEUED], "delivered": delivered[:MAX_OUTBOX_DELIVERED]}
+    except Exception:
+      pass
+    return {"queued": [], "delivered": []}
+
+  def _save_outbox_locked(self, data: dict[str, list[dict[str, Any]]]) -> None:
+    path = self._outbox_path()
+    try:
+      path.parent.mkdir(parents=True, exist_ok=True)
+      tmp = path.with_suffix(".json.tmp")
+      payload = {
+        "version": 1,
+        "queued": (data.get("queued") or [])[:MAX_OUTBOX_QUEUED],
+        "delivered": (data.get("delivered") or [])[:MAX_OUTBOX_DELIVERED],
+      }
+      tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+      os.replace(tmp, path)
+    except OSError:
+      pass
+
+  def _outbox_summary(self) -> dict[str, Any]:
+    with self._outbox_lock:
+      data = self._load_outbox_locked()
+    queued = [
+      {
+        "id": item.get("id"),
+        "createdAt": item.get("createdAt"),
+        "title": item.get("title"),
+        "category": item.get("category"),
+        "severity": item.get("severity"),
+        "byteSize": item.get("byteSize", 0),
+        "attempts": item.get("attempts", 0),
+        "lastError": item.get("lastError", ""),
+        "phoneRelayUrl": item.get("phoneRelayUrl", ""),
+      }
+      for item in data["queued"]
+    ]
+    delivered = [
+      {
+        "id": item.get("id"),
+        "createdAt": item.get("createdAt"),
+        "deliveredAt": item.get("deliveredAt"),
+        "title": item.get("title"),
+        "issueNumber": item.get("issueNumber"),
+        "issueUrl": item.get("issueUrl"),
+        "commentsPosted": item.get("commentsPosted", 0),
+      }
+      for item in data["delivered"]
+    ]
+    return {"queued": queued, "delivered": delivered}
+
+  def _record_delivered(
+    self,
+    *,
+    item_id: str,
+    title: str,
+    issue_number: Any,
+    issue_url: str,
+    comments_posted: int = 0,
+    created_at: str | None = None,
+  ) -> None:
+    now_iso = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with self._outbox_lock:
+      data = self._load_outbox_locked()
+      data["queued"] = [item for item in data["queued"] if item.get("id") != item_id]
+      existing = [item for item in data["delivered"] if item.get("id") != item_id]
+      existing.insert(0, {
+        "id": item_id,
+        "createdAt": created_at or now_iso,
+        "deliveredAt": now_iso,
+        "title": title,
+        "issueNumber": issue_number,
+        "issueUrl": issue_url,
+        "commentsPosted": comments_posted,
+      })
+      data["delivered"] = existing[:MAX_OUTBOX_DELIVERED]
+      self._save_outbox_locked(data)
+
+  def _enqueue_offline(
+    self,
+    *,
+    item_id: str,
+    form: dict[str, Any],
+    title: str,
+    byte_size: int,
+    relay_payload: dict[str, Any],
+    phone_relay_url: str,
+    error_msg: str,
+  ) -> None:
+    now_iso = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with self._outbox_lock:
+      data = self._load_outbox_locked()
+      queued = [item for item in data["queued"] if item.get("id") != item_id]
+      if len(queued) >= MAX_OUTBOX_QUEUED:
+        queued = queued[-(MAX_OUTBOX_QUEUED - 1):]
+      queued.append({
+        "id": item_id,
+        "createdAt": now_iso,
+        "title": title,
+        "category": form["category"],
+        "severity": form["severity"],
+        "byteSize": byte_size,
+        "attempts": 1,
+        "lastError": error_msg,
+        "relayPayload": relay_payload,
+        "phoneRelayUrl": phone_relay_url,
+      })
+      data["queued"] = queued
+      self._save_outbox_locked(data)
+    self._ensure_flush_thread()
+
+  def start_outbox_if_needed(self) -> None:
+    """Start the background Wi-Fi retry thread only when offline reports are queued."""
+    with self._outbox_lock:
+      has_queued = bool(self._load_outbox_locked()["queued"])
+    if has_queued:
+      self._ensure_flush_thread()
+
+  def _ensure_flush_thread(self) -> None:
+    if self._stop_event.is_set():
+      return
+    with self._lock:
+      if self._flush_thread is not None and self._flush_thread.is_alive():
+        return
+      self._flush_thread = threading.Thread(
+        target=self._flush_loop,
+        name="feedback-outbox",
+        daemon=True,
+      )
+      self._flush_thread.start()
+
+  def _flush_loop(self) -> None:
+    while not self._stop_event.wait(self._flush_interval_s):
+      res = self.flush_outbox()
+      if not res["outbox"]["queued"]:
+        break
+
+  def close(self) -> None:
+    self._stop_event.set()
+    with self._lock:
+      thread = self._flush_thread
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+      thread.join(timeout=1.5)
+
+  def flush_outbox(self) -> dict[str, Any]:
+    """Attempt immediate upload of all queued offline feedback reports."""
+    relay = self.relay_url()
+    delivered_now: list[dict[str, Any]] = []
+    if not relay.startswith("https://"):
+      return {"ok": False, "deliveredCount": 0, "deliveredNow": [], "outbox": self._outbox_summary()}
+
+    with self._outbox_lock:
+      data = self._load_outbox_locked()
+      pending = list(data["queued"])
+
+    if not pending:
+      return {"ok": True, "deliveredCount": 0, "deliveredNow": [], "outbox": self._outbox_summary()}
+
+    remaining: list[dict[str, Any]] = []
+    stop_trying = False
+    for item in pending:
+      if stop_trying:
+        remaining.append(item)
+        continue
+      payload = item.get("relayPayload")
+      if not isinstance(payload, dict):
+        continue
+      try:
+        resp = self._post_to_relay(relay, payload)
+      except _RelayNetworkError as err:
+        item["attempts"] = int(item.get("attempts") or 0) + 1
+        item["lastError"] = str(err)
+        remaining.append(item)
+        stop_trying = True  # still offline — wait for next Wi-Fi check
+        continue
+      except FeedbackError as err:
+        item["attempts"] = int(item.get("attempts") or 0) + 1
+        item["lastError"] = str(err)
+        remaining.append(item)
+        if "rate limit" in str(err).lower():
+          stop_trying = True
+        continue
+
+      issue_url = str(resp.get("issueUrl") or "")
+      issue_num = resp.get("issueNumber")
+      comments_posted = int(resp.get("commentsPosted") or 0)
+      if issue_url.startswith(f"https://github.com/{GITHUB_REPO}/issues/"):
+        delivered_now.append({
+          "id": item["id"],
+          "title": item.get("title", ""),
+          "issueNumber": issue_num,
+          "issueUrl": issue_url,
+          "commentsPosted": comments_posted,
+        })
+        self._record_delivered(
+          item_id=str(item["id"]),
+          title=str(item.get("title") or ""),
+          issue_number=issue_num,
+          issue_url=issue_url,
+          comments_posted=comments_posted,
+          created_at=item.get("createdAt"),
+        )
+      else:
+        item["attempts"] = int(item.get("attempts") or 0) + 1
+        item["lastError"] = "Unexpected relay response."
+        remaining.append(item)
+
+    with self._outbox_lock:
+      latest = self._load_outbox_locked()
+      delivered_ids = {d["id"] for d in delivered_now}
+      # Preserve any item queued concurrently while flushing
+      rem_by_id = {it["id"]: it for it in remaining}
+      new_queued = []
+      for it in latest["queued"]:
+        iid = it.get("id")
+        if iid in delivered_ids:
+          continue
+        new_queued.append(rem_by_id.get(iid, it))
+      latest["queued"] = new_queued[:MAX_OUTBOX_QUEUED]
+      self._save_outbox_locked(latest)
+
+    outbox = self._outbox_summary()
+    if outbox["queued"]:
+      self._ensure_flush_thread()
+    return {
+      "ok": True,
+      "deliveredCount": len(delivered_now),
+      "deliveredNow": delivered_now,
+      "outbox": outbox,
+    }
+
+  def delete_outbox_item(self, item_id: Any) -> dict[str, Any]:
+    if not isinstance(item_id, str) or not item_id.strip():
+      raise FeedbackError("Invalid outbox item ID.")
+    target = item_id.strip()
+    with self._outbox_lock:
+      data = self._load_outbox_locked()
+      data["queued"] = [item for item in data["queued"] if item.get("id") != target]
+      self._save_outbox_locked(data)
+    return {"ok": True, "outbox": self._outbox_summary()}
+
+  def _resolve_drive_telemetry(
+    self,
+    selected_drive_id: str,
+    cached_drive: dict[str, Any] | None,
+    cached_route_id: str | None,
+  ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    if selected_drive_id == "none":
+      return None, []
+    if not selected_drive_id or selected_drive_id == "latest" or selected_drive_id == cached_route_id:
+      return cached_drive, []
+    with self._lock:
+      if selected_drive_id in self._route_cache:
+        return self._route_cache[selected_drive_id]
+    summary, route_events = _analyze_route_for_feedback(
+      self._get_log_root(),
+      selected_drive_id,
+      events_loader=self._events_loader,
+    )
+    with self._lock:
+      if len(self._route_cache) >= 4:
+        self._route_cache.pop(next(iter(self._route_cache)))
+      self._route_cache[selected_drive_id] = (summary, route_events)
+    return summary, route_events
+
+  def _gather_all(self, *, full_logs: bool = False, selected_drive_id: str = "") -> dict[str, Any]:
     params = self._get_params()
     storage_root = self._get_storage_root()
     log_root = self._get_log_root()
@@ -843,7 +1390,10 @@ class FeedbackManager:
     vehicle, ecu_fw, redactions = _collect_vehicle_info(params)
     software = _collect_software_info(params, repo_root)
     tuning = _collect_tuning_info(params, vehicle, storage_root)
-    latest_drive, suggested_route = _collect_latest_drive(storage_root)
+    cached_drive, suggested_route = _collect_latest_drive(storage_root)
+    drive_summary, route_autotune_events = self._resolve_drive_telemetry(
+      selected_drive_id, cached_drive, suggested_route,
+    )
     autotune_history = _collect_autotune_history(storage_root, max_items=60 if full_logs else 20)
     crash_logs = _collect_crash_logs(
       log_root,
@@ -853,8 +1403,8 @@ class FeedbackManager:
     )
     swaglog_tail = _collect_swaglog_tail(
       swaglog_root,
-      max_files=5 if full_logs else 3,
-      max_lines=250 if full_logs else 60,
+      max_files=16 if full_logs else 12,
+      max_lines=160 if full_logs else 60,
       redactions=redactions,
     )
     return {
@@ -862,8 +1412,9 @@ class FeedbackManager:
       "ecuFirmware": ecu_fw,
       "software": software,
       "tuning": tuning,
-      "latestDrive": latest_drive,
+      "latestDrive": drive_summary,
       "suggestedRouteId": suggested_route,
+      "routeAutotuneEvents": route_autotune_events,
       "autotuneHistory": autotune_history,
       "crashLogs": crash_logs,
       "swaglogTail": swaglog_tail,
@@ -873,6 +1424,13 @@ class FeedbackManager:
   def context(self) -> dict[str, Any]:
     bundle = self._gather_all(full_logs=False)
     relay = self.relay_url()
+    recent_drives = _list_recent_drives(
+      self._get_log_root(),
+      cached_route_id=bundle["suggestedRouteId"],
+    )
+    outbox = self._outbox_summary()
+    if outbox["queued"]:
+      self._ensure_flush_thread()
     return {
       "version": 1,
       "repo": GITHUB_REPO,
@@ -887,6 +1445,8 @@ class FeedbackManager:
       "ecuFirmwareCount": len(bundle["ecuFirmware"]),
       "hasLatestDrive": bundle["latestDrive"] is not None,
       "suggestedRouteId": bundle["suggestedRouteId"],
+      "recentDrives": recent_drives,
+      "outbox": outbox,
       "logStats": {
         "crashCount": len(bundle["crashLogs"]),
         "swaglogLines": len(bundle["swaglogTail"]),
@@ -894,9 +1454,9 @@ class FeedbackManager:
       },
     }
 
-  def download_bundle(self) -> tuple[str, bytes]:
+  def download_bundle(self, *, selected_drive_id: str = "") -> tuple[str, bytes]:
     """Return (filename, gzipped_json_bytes) for optional manual drag-and-drop onto a GitHub Issue."""
-    bundle = self._gather_all(full_logs=True)
+    bundle = self._gather_all(full_logs=True, selected_drive_id=selected_drive_id)
     bundle.pop("_redactions", None)
     bundle["generatedAt"] = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     bundle["privacyNotice"] = list(PRIVACY_REDACTED)
@@ -911,7 +1471,10 @@ class FeedbackManager:
       raise FeedbackError("Feedback relay URL must use HTTPS.")
     encoded = json.dumps(body, separators=(",", ":")).encode("utf-8")
     if self._http_post is not None:
-      return self._http_post(url, encoded)
+      try:
+        return self._http_post(url, encoded)
+      except (urllib.error.URLError, TimeoutError, OSError):
+        raise _RelayNetworkError("Device appears offline — saved to Outbox for automatic Wi-Fi upload.") from None
     req = urllib.request.Request(
       url,
       data=encoded,
@@ -937,30 +1500,73 @@ class FeedbackManager:
         raise FeedbackError(detail or "Rate limit reached — please wait a bit before sending another report.") from None
       raise FeedbackError(detail or f"Feedback relay rejected the request (HTTP {err.code}).") from None
     except (urllib.error.URLError, TimeoutError, OSError):
-      raise FeedbackError("Could not reach the feedback relay (check device internet connection, or use Copy / Open on GitHub below).") from None
+      raise _RelayNetworkError("Device appears offline — saved to Outbox for automatic Wi-Fi upload.") from None
 
   def submit(self, payload: Any) -> dict[str, Any]:
     form = _validate_submission(payload)
-    bundle = self._gather_all(full_logs=False)
+    selected_drive_id = form["selectedDriveId"]
+    bundle = self._gather_all(full_logs=True, selected_drive_id=selected_drive_id)
     redactions: tuple[str, ...] = bundle["_redactions"]
+
+    base_crashes = bundle["crashLogs"][:2]
+    base_swaglog = bundle["swaglogTail"][-35:]
+    base_autotune = bundle["autotuneHistory"][:15]
+    drive_for_body = bundle["latestDrive"] if form["includeDriveSummary"] else None
+
     title, markdown, labels = _render_issue_markdown(
       form,
       vehicle=bundle["vehicle"],
       software=bundle["software"],
       tuning=bundle["tuning"],
       ecu_fw=bundle["ecuFirmware"],
-      latest_drive=bundle["latestDrive"],
-      autotune_history=bundle["autotuneHistory"],
-      crash_logs=bundle["crashLogs"],
-      swaglog_tail=bundle["swaglogTail"],
+      latest_drive=drive_for_body,
+      autotune_history=base_autotune,
+      crash_logs=base_crashes,
+      swaglog_tail=base_swaglog,
       redactions=redactions,
     )
+
+    extra_comments: list[str] = []
+    if form["includeLogs"]:
+      extended = _render_extended_logs_comment(
+        swaglog_tail=bundle["swaglogTail"],
+        crash_logs=bundle["crashLogs"][:4],
+        autotune_history=bundle["autotuneHistory"][:50],
+        route_autotune_events=bundle["routeAutotuneEvents"],
+        selected_drive_summary=drive_for_body,
+        base_swaglog_count=len(base_swaglog),
+        base_crash_count=len(base_crashes),
+        base_autotune_count=len(base_autotune),
+      )
+      if extended:
+        extra_comments.append(extended)
+
+    client_req_id = f"apfb_{secrets.token_hex(12)}"
+    relay = self.relay_url()
+    relay_payload: dict[str, Any] = {
+      "version": 1,
+      "clientRequestId": client_req_id,
+      "category": form["category"],
+      "severity": form["severity"],
+      "vehicle": str(bundle["vehicle"].get("fingerprint") or "UNKNOWN"),
+      "brand": str(bundle["vehicle"].get("brand") or "unknown"),
+      "title": title,
+      "body": markdown,
+      "labels": labels,
+    }
+    if extra_comments:
+      relay_payload["extraComments"] = extra_comments
+
     github_url = _build_github_new_issue_url(title, markdown, labels)
+    phone_relay_url = _build_phone_relay_url(relay, relay_payload) if relay.startswith("https://") else ""
+    total_bytes = len(markdown.encode("utf-8")) + sum(len(c.encode("utf-8")) for c in extra_comments)
     log_stats = {
-      "crashCount": len(bundle["crashLogs"]) if form["includeLogs"] else 0,
+      "crashCount": len(bundle["crashLogs"][:4]) if form["includeLogs"] else 0,
       "swaglogLines": len(bundle["swaglogTail"]) if form["includeLogs"] else 0,
-      "autotuneEvents": len(bundle["autotuneHistory"]) if form["includeLogs"] else 0,
+      "autotuneEvents": len(bundle["autotuneHistory"][:50]) if form["includeLogs"] else 0,
       "ecuFirmwareCount": len(bundle["ecuFirmware"]) if form["includeFirmware"] else 0,
+      "extraComments": len(extra_comments),
+      "analyzedDrive": selected_drive_id or ("latest" if drive_for_body else ""),
     }
     base_result: dict[str, Any] = {
       "ok": True,
@@ -968,14 +1574,15 @@ class FeedbackManager:
       "title": title,
       "labels": labels,
       "markdown": markdown,
-      "byteSize": len(markdown.encode("utf-8")),
+      "extraComments": extra_comments,
+      "byteSize": total_bytes,
       "githubNewIssueUrl": github_url,
+      "phoneRelayUrl": phone_relay_url,
       "logStats": log_stats,
     }
     if form["mode"] == "preview":
       return base_result
 
-    relay = self.relay_url()
     if not relay:
       return {
         **base_result,
@@ -991,18 +1598,29 @@ class FeedbackManager:
         raise FeedbackError(f"Please wait {math.ceil(remaining)}s before sending another feedback report.")
       self._last_relay_submit_t = now
 
-    relay_payload = {
-      "version": 1,
-      "category": form["category"],
-      "severity": form["severity"],
-      "vehicle": str(bundle["vehicle"].get("fingerprint") or "UNKNOWN"),
-      "brand": str(bundle["vehicle"].get("brand") or "unknown"),
-      "title": title,
-      "body": markdown,
-      "labels": labels,
-    }
     try:
       resp = self._post_to_relay(relay, relay_payload)
+    except _RelayNetworkError as err:
+      with self._lock:
+        self._last_relay_submit_t = 0.0
+      self._enqueue_offline(
+        item_id=client_req_id,
+        form=form,
+        title=title,
+        byte_size=total_bytes,
+        relay_payload=relay_payload,
+        phone_relay_url=phone_relay_url,
+        error_msg=str(err),
+      )
+      return {
+        **base_result,
+        "ok": True,
+        "queued": True,
+        "queueId": client_req_id,
+        "relayConfigured": True,
+        "outbox": self._outbox_summary(),
+        "notice": "Your comma device is offline — saved to Outbox and will upload automatically when Wi-Fi/LTE reconnects, or tap Send from Phone (Cellular) now.",
+      }
     except FeedbackError as err:
       with self._lock:
         self._last_relay_submit_t = 0.0  # don't lock out retry after transient failure
@@ -1015,6 +1633,7 @@ class FeedbackManager:
 
     issue_url = str(resp.get("issueUrl") or "")
     issue_num = resp.get("issueNumber")
+    comments_posted = int(resp.get("commentsPosted") or 0)
     if not issue_url.startswith(f"https://github.com/{GITHUB_REPO}/issues/"):
       return {
         **base_result,
@@ -1022,10 +1641,19 @@ class FeedbackManager:
         "relayConfigured": True,
         "error": "Feedback relay returned an unexpected issue link.",
       }
+    self._record_delivered(
+      item_id=client_req_id,
+      title=title,
+      issue_number=issue_num,
+      issue_url=issue_url,
+      comments_posted=comments_posted,
+    )
     return {
       **base_result,
       "ok": True,
       "relayConfigured": True,
       "issueNumber": issue_num,
       "issueUrl": issue_url,
+      "commentsPosted": comments_posted,
+      "outbox": self._outbox_summary(),
     }

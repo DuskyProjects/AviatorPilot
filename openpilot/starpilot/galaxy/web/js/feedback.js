@@ -37,6 +37,7 @@ export const FeedbackPage = {
     title: "",
     conditions: "",
     description: "",
+    selectedDriveId: "latest",
     routeId: "",
     includeDiagnostics: true,
     includeFirmware: true,
@@ -47,6 +48,8 @@ export const FeedbackPage = {
     previewData: null,
     submitting: false,
     submitResult: null,
+    queuedResult: null,
+    flushingOutbox: false,
     actionError: "",
     actionNotice: "",
     copied: false,
@@ -62,16 +65,39 @@ export const FeedbackPage = {
     severities() {
       return this.ctx?.severities || DEFAULT_SEVERITIES
     },
+    recentDrives() {
+      return Array.isArray(this.ctx?.recentDrives) ? this.ctx.recentDrives : []
+    },
+    outbox() {
+      return this.ctx?.outbox || { queued: [], delivered: [] }
+    },
+    hasOutboxItems() {
+      return (this.outbox.queued?.length || 0) > 0 || (this.outbox.delivered?.length || 0) > 0
+    },
     vehicleLabel() {
       const fp = this.ctx?.vehicle?.fingerprint
       if (!fp || fp === "Unknown") return "Vehicle not yet detected"
       return fp.replaceAll("_", " ").toLowerCase().replace(/\b\w/g, c => c.toUpperCase())
+    },
+    suggestedRouteForButton() {
+      if (this.selectedDriveId && !["latest", "none"].includes(this.selectedDriveId)) return this.selectedDriveId
+      return this.ctx?.suggestedRouteId || this.recentDrives[0]?.routeId || ""
+    },
+    bundleDownloadHref() {
+      if (this.selectedDriveId && !["latest", "none"].includes(this.selectedDriveId)) {
+        return `./api/feedback/bundle?drive=${encodeURIComponent(this.selectedDriveId)}`
+      }
+      return "./api/feedback/bundle"
     },
     canSubmit() {
       return !this.submitting && this.title.trim().length >= 5 && this.description.trim().length >= 10
     },
     relayConfigured() {
       return this.ctx?.relayConfigured === true
+    },
+    driveCheckboxEnabled() {
+      if (this.selectedDriveId === "none") return false
+      return this.ctx?.hasLatestDrive || this.recentDrives.length > 0
     },
     logSummaryText() {
       const stats = this.ctx?.logStats
@@ -81,6 +107,11 @@ export const FeedbackPage = {
       parts.push(`${stats.crashCount} crash ${stats.crashCount === 1 ? "log" : "logs"}`)
       if (stats.autotuneEvents > 0) parts.push(`${stats.autotuneEvents} auto-tune ${stats.autotuneEvents === 1 ? "event" : "events"}`)
       return parts.join(" · ")
+    },
+    previewCombinedText() {
+      if (!this.previewData) return ""
+      const extras = Array.isArray(this.previewData.extraComments) ? this.previewData.extraComments : []
+      return [this.previewData.markdown, ...extras].filter(Boolean).join("\n\n---\n\n")
     },
   },
   methods: {
@@ -103,16 +134,20 @@ export const FeedbackPage = {
         title: this.title.trim(),
         conditions: this.conditions.trim(),
         description: this.description.trim(),
+        selectedDriveId: this.includeDriveSummary ? this.selectedDriveId : "none",
         routeId: this.routeId.trim(),
         includeDiagnostics: this.includeDiagnostics,
         includeFirmware: this.includeFirmware,
-        includeDriveSummary: this.includeDriveSummary,
+        includeDriveSummary: this.includeDriveSummary && this.selectedDriveId !== "none",
         includeLogs: this.includeLogs,
         mode,
       }
     },
     useSuggestedRoute() {
-      if (this.ctx?.suggestedRouteId) this.routeId = this.ctx.suggestedRouteId
+      if (this.suggestedRouteForButton) this.routeId = this.suggestedRouteForButton
+    },
+    applyOutbox(outbox) {
+      if (outbox && this.ctx) this.ctx = { ...this.ctx, outbox }
     },
     async togglePreview() {
       if (this.previewOpen) {
@@ -147,6 +182,7 @@ export const FeedbackPage = {
       this.actionError = ""
       this.actionNotice = ""
       this.submitResult = null
+      this.queuedResult = null
       try {
         const result = await requestJson("./api/feedback/submit", {
           request: {
@@ -156,7 +192,11 @@ export const FeedbackPage = {
           },
         })
         this.previewData = result
-        if (result.ok && result.issueUrl) {
+        if (result.outbox) this.applyOutbox(result.outbox)
+        if (result.ok && result.queued) {
+          this.queuedResult = result
+          this.actionNotice = result.notice || "Device is offline — saved to Outbox for automatic upload."
+        } else if (result.ok && result.issueUrl) {
           this.submitResult = result
           this.actionNotice = `Feedback submitted as GitHub Issue #${result.issueNumber}. Thank you!`
         } else {
@@ -167,6 +207,54 @@ export const FeedbackPage = {
         else this.actionError = err.message || "Could not submit feedback."
       } finally {
         this.submitting = false
+      }
+    },
+    async flushOutbox() {
+      if (this.flushingOutbox) return
+      this.flushingOutbox = true
+      this.actionError = ""
+      this.actionNotice = ""
+      try {
+        const res = await requestJson("./api/feedback/outbox/flush", {
+          request: {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          },
+        })
+        if (res.outbox) this.applyOutbox(res.outbox)
+        if (res.deliveredCount > 0) {
+          const latest = res.deliveredNow?.[0]
+          if (latest && this.queuedResult?.queueId === latest.id) {
+            this.queuedResult = null
+            this.submitResult = latest
+          }
+          this.actionNotice = `Uploaded ${res.deliveredCount} queued ${res.deliveredCount === 1 ? "report" : "reports"} to GitHub!`
+        } else if (res.outbox?.queued?.length) {
+          this.actionError = res.outbox.queued[0].lastError || "Device is still offline — queued reports will upload automatically once Wi-Fi reconnects."
+        }
+      } catch (err) {
+        if (err.status === 401) this.unauthorized()
+        else this.actionError = err.message || "Could not retry queued feedback."
+      } finally {
+        this.flushingOutbox = false
+      }
+    },
+    async removeQueuedItem(id) {
+      this.actionError = ""
+      try {
+        const res = await requestJson("./api/feedback/outbox/delete", {
+          request: {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id }),
+          },
+        })
+        if (res.outbox) this.applyOutbox(res.outbox)
+        if (this.queuedResult?.queueId === id) this.queuedResult = null
+      } catch (err) {
+        if (err.status === 401) this.unauthorized()
+        else this.actionError = err.message || "Could not remove queued item."
       }
     },
     async copyReport() {
@@ -184,8 +272,9 @@ export const FeedbackPage = {
           },
         })
         this.previewData = data
+        const fullText = [data.markdown, ...(data.extraComments || [])].filter(Boolean).join("\n\n---\n\n")
         if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(data.markdown)
+          await navigator.clipboard.writeText(fullText)
           this.copied = true
           this.actionNotice = "Copied sanitized report & logs to clipboard."
           setTimeout(() => { this.copied = false }, 2500)
@@ -225,6 +314,7 @@ export const FeedbackPage = {
       this.description = ""
       this.routeId = ""
       this.submitResult = null
+      this.queuedResult = null
       this.previewData = null
       this.previewOpen = false
       this.actionError = ""
@@ -236,7 +326,7 @@ export const FeedbackPage = {
       <header class="gx-page-header gx-settings__header">
         <div>
           <h2>Give Feedback</h2>
-          <p class="gx-note">Share car-specific driving feedback &amp; sanitized logs directly with AviatorPilot.</p>
+          <p class="gx-note">Share car-specific driving feedback &amp; sanitized logs directly with AviatorPilot — no SSH, ADB, or GitHub login required.</p>
         </div>
       </header>
 
@@ -275,17 +365,47 @@ export const FeedbackPage = {
             <i class="bi bi-check-circle-fill" aria-hidden="true"></i>
             <div>
               <h3>Feedback posted to GitHub (#{{ submitResult.issueNumber }})</h3>
-              <p class="gx-note">Your vehicle diagnostics and sanitized logs are attached so AviatorPilot can be tuned for your car.</p>
+              <p class="gx-note">
+                Your vehicle diagnostics, drive telemetry, and sanitized logs
+                <template v-if="submitResult.commentsPosted > 0">(+ extended log comment)</template>
+                are attached so AviatorPilot can be tuned for your car.
+              </p>
             </div>
           </div>
           <div class="gx-feedback__actions">
             <a class="gx-btn gx-feedback__btn-wide" :href="submitResult.issueUrl" target="_blank" rel="noopener noreferrer">
               <i class="bi bi-box-arrow-up-right" aria-hidden="true"></i> View Issue #{{ submitResult.issueNumber }}
             </a>
-            <a class="gx-btn gx-btn--tonal gx-feedback__btn-wide" href="./api/feedback/bundle" download>
+            <a class="gx-btn gx-btn--tonal gx-feedback__btn-wide" :href="bundleDownloadHref" download>
               <i class="bi bi-file-earmark-zip" aria-hidden="true"></i> Download Full Log Archive (.json.gz)
             </a>
             <button type="button" class="gx-btn gx-btn--tonal gx-feedback__btn-wide" @click="resetForm">Send another</button>
+          </div>
+        </section>
+
+        <section v-else-if="queuedResult" class="gx-card gx-feedback__queued" role="status">
+          <div class="gx-feedback__queued-head">
+            <i class="bi bi-cloud-arrow-up-fill" aria-hidden="true"></i>
+            <div>
+              <h3>Saved to Outbox — Waiting for Wi-Fi</h3>
+              <p class="gx-note">
+                Your comma device appears offline right now. Your scrubbed report and logs are safely queued on-device and will upload automatically the next time Wi-Fi/LTE connects — or send right now using your phone's cellular data (no duplicate issue will be created).
+              </p>
+            </div>
+          </div>
+          <div class="gx-feedback__actions">
+            <a v-if="queuedResult.phoneRelayUrl" class="gx-btn gx-feedback__btn-wide"
+              :href="queuedResult.phoneRelayUrl" target="_blank" rel="noopener noreferrer">
+              <i class="bi bi-phone-fill" aria-hidden="true"></i> Send Now from Phone (Cellular)
+            </a>
+            <button type="button" class="gx-btn gx-btn--tonal gx-feedback__btn-wide" :disabled="flushingOutbox" @click="flushOutbox">
+              <i class="bi bi-arrow-repeat" aria-hidden="true"></i>
+              {{ flushingOutbox ? 'Retrying…' : 'Retry from Comma Now' }}
+            </button>
+            <a class="gx-btn gx-btn--tonal" :href="bundleDownloadHref" download>
+              <i class="bi bi-file-earmark-zip" aria-hidden="true"></i> Log Archive
+            </a>
+            <button type="button" class="gx-btn gx-btn--tonal" @click="resetForm">New Report</button>
           </div>
         </section>
 
@@ -329,11 +449,23 @@ export const FeedbackPage = {
               placeholder="Describe the steering, braking, lane-centering, or UI behavior in as much detail as possible."></textarea>
           </div>
 
+          <div v-if="recentDrives.length > 0 || ctx.hasLatestDrive" class="gx-feedback__field">
+            <label class="gx-feedback__label" for="fb-drive">Drive to analyze &amp; attach telemetry from</label>
+            <select id="fb-drive" v-model="selectedDriveId" class="gx-field">
+              <option value="latest">Latest analyzed drive{{ ctx.suggestedRouteId ? ' (' + ctx.suggestedRouteId + ')' : '' }}</option>
+              <option v-for="drv in recentDrives" :key="drv.routeId" :value="drv.routeId">
+                {{ drv.label }}
+              </option>
+              <option value="none">None (skip drive telemetry)</option>
+            </select>
+          </div>
+
           <div class="gx-feedback__field">
             <div class="gx-feedback__label-row">
               <label class="gx-feedback__label" for="fb-route">Comma Connect route ID (optional)</label>
-              <button v-if="ctx.suggestedRouteId && !routeId" type="button" class="gx-btn gx-btn--tonal gx-feedback__mini-btn" @click="useSuggestedRoute">
-                Use latest ({{ ctx.suggestedRouteId }})
+              <button v-if="suggestedRouteForButton && routeId !== suggestedRouteForButton" type="button"
+                class="gx-btn gx-btn--tonal gx-feedback__mini-btn" @click="useSuggestedRoute">
+                Use {{ selectedDriveId && !['latest', 'none'].includes(selectedDriveId) ? 'selected' : 'latest' }} ({{ suggestedRouteForButton }})
               </button>
             </div>
             <input id="fb-route" v-model="routeId" class="gx-field" type="text" maxlength="80"
@@ -351,19 +483,19 @@ export const FeedbackPage = {
               <span><strong>Sanitized ECU firmware versions</strong> ({{ ctx.ecuFirmwareCount }} modules: EPS/PSCM, radar, camera, ABS — no VIN)</span>
             </label>
             <label class="gx-feedback__check">
-              <input type="checkbox" v-model="includeDriveSummary" :disabled="!ctx.hasLatestDrive" />
-              <span><strong>Latest drive telemetry summary</strong> ({{ ctx.hasLatestDrive ? 'curve match %, lane bias/spread, steering lag, fault counts — no GPS' : 'no cached drive review yet' }})</span>
+              <input type="checkbox" v-model="includeDriveSummary" :disabled="!driveCheckboxEnabled" />
+              <span><strong>Drive telemetry analysis</strong> ({{ driveCheckboxEnabled ? 'curve match %, lane bias/spread, steering lag, fault counts &amp; route auto-tune events — no GPS' : 'no saved drive selected' }})</span>
             </label>
             <label class="gx-feedback__check">
               <input type="checkbox" v-model="includeLogs" />
-              <span><strong>Sanitized logs &amp; crash tracebacks</strong> ({{ logSummaryText }})</span>
+              <span><strong>Sanitized logs &amp; crash tracebacks</strong> ({{ logSummaryText }} + automatic extended log comment)</span>
             </label>
           </div>
 
           <div class="gx-feedback__actions">
             <button v-if="relayConfigured" type="submit" class="gx-btn gx-feedback__btn-wide" :disabled="!canSubmit">
               <i class="bi bi-send-fill" aria-hidden="true"></i>
-              {{ submitting ? 'Sending feedback & logs…' : 'Send Feedback to GitHub' }}
+              {{ submitting ? 'Analyzing drive & sending…' : 'Send Feedback to GitHub' }}
             </button>
             <button type="button" class="gx-btn gx-feedback__btn-wide" :class="{ 'gx-btn--tonal': relayConfigured }" :disabled="!canSubmit" @click="openOnGitHub">
               <i class="bi bi-github" aria-hidden="true"></i> Open Pre-Filled on GitHub
@@ -376,7 +508,7 @@ export const FeedbackPage = {
               <i class="bi bi-eye" aria-hidden="true"></i>
               {{ previewLoading ? 'Building…' : previewOpen ? 'Hide Preview' : 'Preview Exact Report' }}
             </button>
-            <a class="gx-btn gx-btn--tonal gx-feedback__btn-wide" href="./api/feedback/bundle" download>
+            <a class="gx-btn gx-btn--tonal gx-feedback__btn-wide" :href="bundleDownloadHref" download>
               <i class="bi bi-file-earmark-zip" aria-hidden="true"></i> Download Full Log Archive
             </a>
           </div>
@@ -386,16 +518,67 @@ export const FeedbackPage = {
           </p>
         </form>
 
+        <section v-if="hasOutboxItems" class="gx-card gx-feedback__outbox" aria-label="Queued and recent feedback">
+          <div class="gx-feedback__vehicle-head">
+            <div>
+              <p class="gx-feedback__eyebrow">OUTBOX &amp; RECENT SUBMISSIONS</p>
+              <h3>{{ outbox.queued.length ? outbox.queued.length + ' waiting for Wi-Fi' : 'Recently sent from this device' }}</h3>
+            </div>
+            <button v-if="outbox.queued.length" type="button" class="gx-btn gx-btn--tonal gx-feedback__mini-btn"
+              :disabled="flushingOutbox" @click="flushOutbox">
+              <i class="bi bi-arrow-repeat" aria-hidden="true"></i>
+              {{ flushingOutbox ? 'Sending…' : 'Retry All Now' }}
+            </button>
+          </div>
+
+          <div v-if="outbox.queued.length" class="gx-feedback__outbox-list">
+            <div v-for="item in outbox.queued" :key="item.id" class="gx-feedback__outbox-row gx-feedback__outbox-row--queued">
+              <div class="gx-feedback__outbox-copy">
+                <strong>{{ item.title }}</strong>
+                <span class="gx-note">Queued · {{ (item.byteSize / 1024).toFixed(1) }} KB · auto-sends on Wi-Fi</span>
+              </div>
+              <div class="gx-feedback__outbox-btns">
+                <a v-if="item.phoneRelayUrl" class="gx-btn gx-feedback__mini-btn" :href="item.phoneRelayUrl" target="_blank" rel="noopener noreferrer">
+                  <i class="bi bi-phone" aria-hidden="true"></i> Phone Relay
+                </a>
+                <button type="button" class="gx-btn gx-btn--tonal gx-feedback__mini-btn" @click="removeQueuedItem(item.id)">Remove</button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="outbox.delivered.length" class="gx-feedback__outbox-list">
+            <div v-for="item in outbox.delivered.slice(0, 5)" :key="item.id" class="gx-feedback__outbox-row">
+              <div class="gx-feedback__outbox-copy">
+                <strong>{{ item.title }}</strong>
+                <span class="gx-note">Sent · Issue #{{ item.issueNumber }}<template v-if="item.commentsPosted"> · +extended logs</template></span>
+              </div>
+              <a class="gx-btn gx-btn--tonal gx-feedback__mini-btn" :href="item.issueUrl" target="_blank" rel="noopener noreferrer">
+                View #{{ item.issueNumber }}
+              </a>
+            </div>
+          </div>
+        </section>
+
         <section v-if="previewOpen && previewData" class="gx-card gx-feedback__preview" aria-label="Feedback report preview">
           <div class="gx-feedback__vehicle-head">
             <div>
               <p class="gx-feedback__eyebrow">EXACT REPORT PREVIEW</p>
               <h3>{{ previewData.title }}</h3>
-              <p class="gx-note">{{ (previewData.byteSize / 1024).toFixed(1) }} KB · Labels: {{ previewData.labels.join(", ") }}</p>
+              <p class="gx-note">
+                {{ (previewData.byteSize / 1024).toFixed(1) }} KB
+                <template v-if="previewData.extraComments?.length"> · +{{ previewData.extraComments.length }} extended log comment</template>
+                · Labels: {{ previewData.labels.join(", ") }}
+              </p>
             </div>
-            <button type="button" class="gx-btn gx-btn--tonal" @click="previewOpen = false">Close</button>
+            <div class="gx-feedback__outbox-btns">
+              <a v-if="previewData.phoneRelayUrl" class="gx-btn gx-btn--tonal gx-feedback__mini-btn"
+                :href="previewData.phoneRelayUrl" target="_blank" rel="noopener noreferrer">
+                <i class="bi bi-phone" aria-hidden="true"></i> Send via Phone
+              </a>
+              <button type="button" class="gx-btn gx-btn--tonal gx-feedback__mini-btn" @click="previewOpen = false">Close</button>
+            </div>
           </div>
-          <pre class="gx-feedback__pre">{{ previewData.markdown }}</pre>
+          <pre class="gx-feedback__pre">{{ previewCombinedText }}</pre>
         </section>
       </template>
     </div>

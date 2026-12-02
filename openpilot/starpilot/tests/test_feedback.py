@@ -1,11 +1,13 @@
-"""Unit tests for Stratosphere Give Feedback diagnostic collector, PII scrubber, and log packager."""
+"""Unit tests for Stratosphere Give Feedback diagnostic collector, drive picker, deep logs, PII scrubber, and offline outbox."""
 from __future__ import annotations
 
+import base64
 import gzip
 import json
 from pathlib import Path
 import tempfile
 import unittest
+import zlib
 
 from openpilot.starpilot.galaxy.feedback import (
   FeedbackError,
@@ -54,21 +56,37 @@ class TestStratosphereFeedback(unittest.TestCase):
       storage.mkdir(parents=True)
       swag_root.mkdir(parents=True)
 
-      # 1. Valid text crash log + binary core dump (core dump MUST be skipped!)
-      (log_root / "crash" / "2026-12-02--00-53-38.log").write_text(
-        "Traceback (most recent call last):\n  ValueError: bad reading for VIN 5LM5J7XC0LGL00001 at 10.0.0.154\n",
-        encoding="utf-8",
-      )
+      # 1. Valid text crash logs (3 files -> 2 in issue body, 3 in extended comment) + binary core dump (skipped)
+      for i in range(3):
+        (log_root / "crash" / f"2026-12-02--00-5{i}-38.log").write_text(
+          f"Traceback #{i}\n  ValueError: bad reading for VIN 5LM5J7XC0LGL00001 at 10.0.0.154\n",
+          encoding="utf-8",
+        )
       (log_root / "crash" / "2026-12-02--00-53-38__usr_bin_python312").write_bytes(b"\x7fELF" + b"\x00" * 4096)
 
-      # 2. Rotated JSON swaglog with both noise and interesting warning/autotune lines
-      (swag_root / "swaglog.0000000001").write_text("\n".join([
+      # 2. Rotated JSON swaglog with >35 interesting lines so extended comment triggers cleanly
+      swag_lines = [
         json.dumps({"created": 1764600000.0, "levelname": "INFO", "levelno": 20, "filename": "heartbeat.py", "msg": "routine ok"}),
-        json.dumps({"created": 1764600005.0, "levelname": "WARNING", "levelno": 30, "filename": "card.py", "msg": "AviatorAutoTune persisted FordLowSpeedFactor_ang: 1 -> 1.02 (gain_ratio=0.92)"}),
-        json.dumps({"created": 1764600010.0, "levelname": "ERROR", "levelno": 40, "filename": "pandad.py", "msg": "CAN fault near 192.168.1.55 for 5LM5J7XC0LGL00001"}),
-      ]) + "\n", encoding="utf-8")
+      ]
+      for i in range(45):
+        swag_lines.append(json.dumps({
+          "created": 1764600005.0 + i,
+          "levelname": "WARNING" if i % 2 == 0 else "ERROR",
+          "levelno": 30 if i % 2 == 0 else 40,
+          "filename": "card.py",
+          "msg": f"AviatorAutoTune event #{i} near 192.168.1.55 for 5LM5J7XC0LGL00001",
+        }))
+      (swag_root / "swaglog.0000000001").write_text("\n".join(swag_lines) + "\n", encoding="utf-8")
 
-      # 3. Cached drive review + mount geometry (with VIN that MUST be stripped) + autotune history
+      # 3. Closed route segment directories for Drive Picker (one rlog.zst, one qlog.zst)
+      seg1 = log_root / "0000000b--aabbccdd11--0"
+      seg1.mkdir(parents=True)
+      (seg1 / "rlog.zst").write_bytes(b"fake")
+      seg2 = log_root / "0000000a--6cceebcf41--0"
+      seg2.mkdir(parents=True)
+      (seg2 / "qlog.zst").write_bytes(b"fake")
+
+      # 4. Cached drive review + mount geometry (with VIN that MUST be stripped) + autotune history
       (storage / "aviator-review-cache.json").write_text(json.dumps({
         "schemaVersion": 2,
         "routeId": "0000000a--6cceebcf41",
@@ -109,7 +127,12 @@ class TestStratosphereFeedback(unittest.TestCase):
       posted = []
       def fake_post(url, body_bytes):
         posted.append((url, json.loads(body_bytes.decode("utf-8"))))
-        return {"ok": True, "issueNumber": 7, "issueUrl": "https://github.com/DuskyProjects/AviatorPilot/issues/7"}
+        return {
+          "ok": True,
+          "issueNumber": 7,
+          "issueUrl": "https://github.com/DuskyProjects/AviatorPilot/issues/7",
+          "commentsPosted": 1,
+        }
 
       mgr = FeedbackManager(
         params=params,
@@ -119,71 +142,187 @@ class TestStratosphereFeedback(unittest.TestCase):
         repo_root=root,
         relay_url="https://aviatorpilot-feedback.example.workers.dev/v1/feedback",
         http_post=fake_post,
+        events_loader=lambda _path: [],
       )
+      try:
+        # Context includes log stats, recent drives picker, and outbox
+        ctx = mgr.context()
+        self.assertTrue(ctx["relayConfigured"])
+        self.assertEqual(ctx["logStats"]["crashCount"], 2)
+        self.assertEqual(ctx["logStats"]["swaglogLines"], 45)
+        self.assertEqual(ctx["logStats"]["autotuneEvents"], 1)
+        self.assertEqual(ctx["suggestedRouteId"], "0000000a--6cceebcf41")
+        self.assertEqual(len(ctx["recentDrives"]), 2)
+        self.assertEqual(ctx["outbox"]["queued"], [])
 
-      # Context includes log stats and detects relay configured
-      ctx = mgr.context()
-      self.assertTrue(ctx["relayConfigured"])
-      self.assertEqual(ctx["logStats"]["crashCount"], 1)
-      self.assertEqual(ctx["logStats"]["swaglogLines"], 2)
-      self.assertEqual(ctx["logStats"]["autotuneEvents"], 1)
-      self.assertEqual(ctx["suggestedRouteId"], "0000000a--6cceebcf41")
-
-      # Preview builds full Markdown with logs attached and ZERO PII
-      prev = mgr.submit({
-        "category": "steering",
-        "severity": "minor",
-        "title": "Slight understeer on tight highway ramp",
-        "conditions": "45 mph cloverleaf, dry road",
-        "description": "Car drifted 6 inches wide on a 45 mph cloverleaf. Ping @randomuser.",
-        "includeDiagnostics": True,
-        "includeFirmware": True,
-        "includeDriveSummary": True,
-        "includeLogs": True,
-        "mode": "preview",
-      })
-      self.assertTrue(prev["ok"])
-      md = prev["markdown"]
-      self.assertIn("Recent Crash Logs", md)
-      self.assertIn("Sanitized System &amp; Control Log Tail", md)
-      self.assertIn("Recent Auto-Tune History", md)
-      self.assertIn("Latest Drive Telemetry Summary", md)
-      self.assertIn("`@randomuser`", md)
-      self.assertNotIn("5LM5J7XC0LGL00001", md)
-      self.assertNotIn("10.0.0.154", md)
-      self.assertNotIn("192.168.1.55", md)
-      self.assertNotIn("deadbeef12345678", md)
-      self.assertTrue(prev["githubNewIssueUrl"].startswith("https://github.com/DuskyProjects/AviatorPilot/issues/new?"))
-
-      # Downloadable .json.gz archive is valid gzip JSON with zero PII
-      fname, gz_bytes = mgr.download_bundle()
-      self.assertTrue(fname.endswith(".json.gz"))
-      bundle_text = gzip.decompress(gz_bytes).decode("utf-8")
-      bundle_obj = json.loads(bundle_text)
-      self.assertEqual(len(bundle_obj["crashLogs"]), 1)
-      self.assertEqual(len(bundle_obj["swaglogTail"]), 2)
-      self.assertNotIn("5LM5J7XC0LGL00001", bundle_text)
-      self.assertNotIn("deadbeef12345678", bundle_text)
-
-      # Relay submission posts sanitized payload and enforces 30 s cooldown
-      res = mgr.submit({
-        "category": "steering",
-        "severity": "minor",
-        "title": "Slight understeer on tight highway ramp",
-        "description": "Car drifted 6 inches wide on a 45 mph cloverleaf.",
-        "mode": "relay",
-      })
-      self.assertTrue(res["ok"])
-      self.assertEqual(res["issueNumber"], 7)
-      self.assertEqual(len(posted), 1)
-      with self.assertRaises(FeedbackError):
-        mgr.submit({
+        # Preview builds full Markdown + extended log comment + phone relay URL with ZERO PII
+        prev = mgr.submit({
           "category": "steering",
           "severity": "minor",
-          "title": "Immediate duplicate submit",
-          "description": "Should be blocked by 30 second cooldown.",
+          "title": "Slight understeer on tight highway ramp",
+          "conditions": "45 mph cloverleaf, dry road",
+          "description": "Car drifted 6 inches wide on a 45 mph cloverleaf. Ping @randomuser.",
+          "selectedDriveId": "0000000b--aabbccdd11",
+          "includeDiagnostics": True,
+          "includeFirmware": True,
+          "includeDriveSummary": True,
+          "includeLogs": True,
+          "mode": "preview",
+        })
+        self.assertTrue(prev["ok"])
+        md = prev["markdown"]
+        self.assertIn("Recent Crash Logs", md)
+        self.assertIn("Sanitized System &amp; Control Log Tail", md)
+        self.assertIn("Recent Auto-Tune History", md)
+        self.assertIn("Latest Drive Telemetry Summary", md)
+        self.assertIn("`@randomuser`", md)
+        self.assertNotIn("5LM5J7XC0LGL00001", md)
+        self.assertNotIn("10.0.0.154", md)
+        self.assertNotIn("192.168.1.55", md)
+        self.assertNotIn("deadbeef12345678", md)
+        self.assertEqual(len(prev["extraComments"]), 1)
+        self.assertIn("Extended System &amp; Control Log Tail", prev["extraComments"][0])
+        self.assertNotIn("5LM5J7XC0LGL00001", prev["extraComments"][0])
+        self.assertTrue(prev["githubNewIssueUrl"].startswith("https://github.com/DuskyProjects/AviatorPilot/issues/new?"))
+
+        # Verify phone cellular relay URL decodes cleanly with deflate
+        self.assertTrue(prev["phoneRelayUrl"].startswith("https://aviatorpilot-feedback.example.workers.dev/submit#p="))
+        frag = prev["phoneRelayUrl"].split("#p=", 1)[1]
+        padded = frag + "=" * ((4 - len(frag) % 4) % 4)
+        decoded_phone = json.loads(zlib.decompress(base64.urlsafe_b64decode(padded)).decode("utf-8"))
+        self.assertEqual(decoded_phone["version"], 1)
+        self.assertTrue(decoded_phone["clientRequestId"].startswith("apfb_"))
+        self.assertNotIn("5LM5J7XC0LGL00001", json.dumps(decoded_phone))
+
+        # Downloadable .json.gz archive is valid gzip JSON with zero PII
+        fname, gz_bytes = mgr.download_bundle(selected_drive_id="0000000b--aabbccdd11")
+        self.assertTrue(fname.endswith(".json.gz"))
+        bundle_text = gzip.decompress(gz_bytes).decode("utf-8")
+        bundle_obj = json.loads(bundle_text)
+        self.assertEqual(len(bundle_obj["crashLogs"]), 3)
+        self.assertEqual(len(bundle_obj["swaglogTail"]), 45)
+        self.assertNotIn("5LM5J7XC0LGL00001", bundle_text)
+        self.assertNotIn("deadbeef12345678", bundle_text)
+
+        # Relay submission posts sanitized payload + extraComments + clientRequestId and records delivered outbox
+        res = mgr.submit({
+          "category": "steering",
+          "severity": "minor",
+          "title": "Slight understeer on tight highway ramp",
+          "description": "Car drifted 6 inches wide on a 45 mph cloverleaf.",
           "mode": "relay",
         })
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["issueNumber"], 7)
+        self.assertEqual(res["commentsPosted"], 1)
+        self.assertEqual(len(posted), 1)
+        self.assertTrue(posted[0][1]["clientRequestId"].startswith("apfb_"))
+        self.assertEqual(len(posted[0][1]["extraComments"]), 1)
+        self.assertEqual(len(res["outbox"]["delivered"]), 1)
+
+        # 30s cooldown enforced after successful submit
+        with self.assertRaises(FeedbackError):
+          mgr.submit({
+            "category": "steering",
+            "severity": "minor",
+            "title": "Immediate duplicate submit",
+            "description": "Should be blocked by 30 second cooldown.",
+            "mode": "relay",
+          })
+      finally:
+        mgr.close()
+
+  def test_offline_outbox_queues_persists_flushes_and_deletes(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      storage = root / "starpilot"
+      log_root = root / "realdata"
+      swag_root = root / "log"
+      storage.mkdir(parents=True)
+      log_root.mkdir(parents=True)
+      swag_root.mkdir(parents=True)
+
+      params = _FakeParams({"SelectedVehicle": "LINCOLN_AVIATOR_MK2", "GitBranch": "stable"})
+      state = {"online": False, "sent": []}
+
+      def flaky_post(url, body_bytes):
+        if not state["online"]:
+          raise OSError("Network is unreachable")
+        data = json.loads(body_bytes.decode("utf-8"))
+        state["sent"].append(data)
+        return {
+          "ok": True,
+          "issueNumber": 99,
+          "issueUrl": "https://github.com/DuskyProjects/AviatorPilot/issues/99",
+          "commentsPosted": 0,
+        }
+
+      mgr = FeedbackManager(
+        params=params,
+        storage_root=storage,
+        log_root=log_root,
+        swaglog_root=swag_root,
+        repo_root=root,
+        relay_url="https://aviatorpilot-feedback.example.workers.dev/v1/feedback",
+        http_post=flaky_post,
+        flush_interval_s=300.0,
+      )
+      try:
+        # Submit while offline -> automatically queued with phoneRelayUrl!
+        queued_res = mgr.submit({
+          "category": "braking",
+          "severity": "major",
+          "title": "Braking started late approaching stopped traffic",
+          "description": "Approaching a red light at 45 mph, braking engaged slightly later than expected.",
+          "mode": "relay",
+        })
+        self.assertTrue(queued_res["ok"])
+        self.assertTrue(queued_res["queued"])
+        self.assertTrue(queued_res["phoneRelayUrl"].startswith("https://aviatorpilot-feedback.example.workers.dev/submit#p="))
+        self.assertEqual(len(queued_res["outbox"]["queued"]), 1)
+
+        # Persists across restart (fresh FeedbackManager instance reads same feedback-outbox.json)
+        mgr2 = FeedbackManager(
+          params=params,
+          storage_root=storage,
+          log_root=log_root,
+          swaglog_root=swag_root,
+          repo_root=root,
+          relay_url="https://aviatorpilot-feedback.example.workers.dev/v1/feedback",
+          http_post=flaky_post,
+          flush_interval_s=300.0,
+        )
+        try:
+          self.assertEqual(len(mgr2.context()["outbox"]["queued"]), 1)
+          # Still offline -> flush keeps item queued
+          still_off = mgr2.flush_outbox()
+          self.assertEqual(still_off["deliveredCount"], 0)
+          self.assertEqual(len(still_off["outbox"]["queued"]), 1)
+
+          # Reconnect Wi-Fi -> flush delivers cleanly and moves to delivered history!
+          state["online"] = True
+          flushed = mgr2.flush_outbox()
+          self.assertEqual(flushed["deliveredCount"], 1)
+          self.assertEqual(flushed["outbox"]["queued"], [])
+          self.assertEqual(flushed["outbox"]["delivered"][0]["issueNumber"], 99)
+          self.assertEqual(len(state["sent"]), 1)
+
+          # Delete queued item API works cleanly
+          state["online"] = False
+          q2 = mgr2.submit({
+            "category": "model",
+            "severity": "minor",
+            "title": "Test queued item to delete cleanly",
+            "description": "Verify removing a queued item from the outbox clears it from disk.",
+            "mode": "relay",
+          })
+          self.assertEqual(len(q2["outbox"]["queued"]), 1)
+          after_del = mgr2.delete_outbox_item(q2["queueId"])
+          self.assertEqual(after_del["outbox"]["queued"], [])
+        finally:
+          mgr2.close()
+      finally:
+        mgr.close()
 
 
 if __name__ == "__main__":

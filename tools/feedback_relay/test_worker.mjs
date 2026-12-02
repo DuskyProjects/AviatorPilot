@@ -44,7 +44,7 @@ for (const pem of [pkcs1Pem, pkcs8Pem]) {
   assert.equal(verifier.verify(publicKey, Buffer.from(s, "base64url")), true)
 }
 
-// 3. End-to-end Worker request handling, Issues-only token scope, and per-IP rate limiting
+// 3. End-to-end Worker request handling, Issues-only token scope, extraComments, dedup, phone relay, and rate limiting
 resetRateLimitsForTests()
 const env = {
   GITHUB_APP_ID: "123456",
@@ -55,9 +55,22 @@ const env = {
 
 const health = await handleRequest(new Request("https://relay.example/health"), env)
 assert.equal(health.status, 200)
-assert.equal((await health.json()).configured, true)
+const healthJson = await health.json()
+assert.equal(healthJson.configured, true)
+assert.equal(healthJson.supportsExtraComments, true)
+assert.equal(healthJson.supportsPhoneRelay, true)
+assert.equal(healthJson.supportsDedup, true)
+
+// Phone cellular relay HTML page serves cleanly with strict CSP
+const submitPage = await handleRequest(new Request("https://relay.example/submit"), env)
+assert.equal(submitPage.status, 200)
+assert.match(submitPage.headers.get("content-type"), /text\/html/)
+assert.match(submitPage.headers.get("content-security-policy"), /connect-src 'self'/)
+const submitHtml = await submitPage.text()
+assert.match(submitHtml, /Send AviatorPilot Feedback/)
 
 const calls = []
+let nextIssue = 42
 const mockFetch = async (url, opts) => {
   calls.push({ url, opts })
   if (url.includes("/access_tokens")) {
@@ -72,12 +85,19 @@ const mockFetch = async (url, opts) => {
     assert.ok(reqBody.labels.includes("feedback"))
     assert.ok(reqBody.labels.includes("category:steering"))
     assert.ok(reqBody.labels.includes("brand:ford"))
-    return new Response(JSON.stringify({ number: 42, html_url: "https://github.com/DuskyProjects/AviatorPilot/issues/42" }), { status: 201 })
+    const num = nextIssue++
+    return new Response(JSON.stringify({ number: num, html_url: `https://github.com/DuskyProjects/AviatorPilot/issues/${num}` }), { status: 201 })
+  }
+  if (/\/repos\/DuskyProjects\/AviatorPilot\/issues\/\d+\/comments$/.test(url)) {
+    const reqBody = JSON.parse(opts.body)
+    assert.doesNotMatch(reqBody.body, /5LM5J7XC0LGL00001/)
+    assert.match(reqBody.body, /`@pingme`/)
+    return new Response(JSON.stringify({ id: 9001 }), { status: 201 })
   }
   throw new Error(`Unexpected fetch: ${url}`)
 }
 
-const makeReq = (ip = "203.0.113.10") => new Request("https://relay.example/v1/feedback", {
+const makeReq = (ip = "203.0.113.10", overrides = {}) => new Request("https://relay.example/v1/feedback", {
   method: "POST",
   headers: { "Content-Type": "application/json", "cf-connecting-ip": ip },
   body: JSON.stringify({
@@ -88,20 +108,52 @@ const makeReq = (ip = "203.0.113.10") => new Request("https://relay.example/v1/f
     brand: "ford",
     title: "[FORD_F_150_MK14] Mild understeer on 45 mph ramp",
     body: "Tested on ramp, accidentally pasted VIN 5LM5J7XC0LGL00001 and @someone.",
+    ...overrides,
   }),
 })
 
-for (let i = 0; i < 3; i++) {
-  const res = await handleRequest(makeReq(), env, { fetcher: mockFetch, nowMs: 1_764_600_000_000 + i * 1000 })
+// Submission with extraComments + clientRequestId creates issue + comment
+const firstRes = await handleRequest(
+  makeReq("203.0.113.10", {
+    clientRequestId: "apfb_0123456789abcdef01234567",
+    extraComments: ["Extended logs with VIN 5LM5J7XC0LGL00001 and @pingme"],
+  }),
+  env,
+  { fetcher: mockFetch, nowMs: 1_764_600_000_000 },
+)
+assert.equal(firstRes.status, 201)
+const firstJson = await firstRes.json()
+assert.equal(firstJson.issueNumber, 42)
+assert.equal(firstJson.commentsPosted, 1)
+
+// Re-sending the SAME clientRequestId (e.g., comma outbox flushing after phone already sent) deduplicates cleanly!
+const callsBeforeDedup = calls.length
+const dedupRes = await handleRequest(
+  makeReq("203.0.113.99", {
+    clientRequestId: "apfb_0123456789abcdef01234567",
+  }),
+  env,
+  { fetcher: mockFetch, nowMs: 1_764_600_000_500 },
+)
+assert.equal(dedupRes.status, 200)
+const dedupJson = await dedupRes.json()
+assert.equal(dedupJson.duplicate, true)
+assert.equal(dedupJson.issueNumber, 42)
+assert.equal(calls.length, callsBeforeDedup)
+
+// 2 more distinct submits hit 3/hr per-IP cap
+for (let i = 1; i < 3; i++) {
+  const res = await handleRequest(makeReq("203.0.113.10"), env, { fetcher: mockFetch, nowMs: 1_764_600_000_000 + i * 1000 })
   assert.equal(res.status, 201)
-  const json = await res.json()
-  assert.equal(json.issueNumber, 42)
-  assert.equal(json.issueUrl, "https://github.com/DuskyProjects/AviatorPilot/issues/42")
 }
 
 // 4th submission within 1 hour from same IP is rate-limited (429)
-const blocked = await handleRequest(makeReq(), env, { fetcher: mockFetch, nowMs: 1_764_600_005_000 })
+const blocked = await handleRequest(makeReq("203.0.113.10"), env, { fetcher: mockFetch, nowMs: 1_764_600_005_000 })
 assert.equal(blocked.status, 429)
+
+// Invalid clientRequestId rejected (400)
+const badCid = await handleRequest(makeReq("203.0.113.77", { clientRequestId: "../hack" }), env, { fetcher: mockFetch })
+assert.equal(badCid.status, 400)
 
 // Invalid category rejected (400)
 const badCat = await handleRequest(new Request("https://relay.example/v1/feedback", {
