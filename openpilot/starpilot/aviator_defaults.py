@@ -226,12 +226,15 @@ def enroll_cd6_ford_defaults(params, cp, storage) -> bool:
 
 def enroll_cd6_ford_defaults_from_persistent_cp(params, storage) -> bool:
   """Offroad helper for manager_init() when CarParamsPersistent already identifies a CD6 car."""
-  raw = params.get("CarParamsPersistent")
-  if not raw:
-    return False
   try:
+    from openpilot.cereal import messaging
     from opendbc.car.structs import car
-    with car.CarParams.from_bytes(raw) as cp:
-      return enroll_cd6_ford_defaults(params, cp, storage)
+    from openpilot.starpilot.schema_cache import get_cache
+
+    cp_bytes = get_cache(params, "CarParamsPersistent")
+    if cp_bytes is None:
+      return False
+    cp = messaging.log_from_bytes(cp_bytes, car.CarParams)
+    return enroll_cd6_ford_defaults(params, cp, storage)
   except Exception:
     return False

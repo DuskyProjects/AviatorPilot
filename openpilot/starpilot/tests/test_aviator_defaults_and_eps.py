@@ -11,6 +11,7 @@ from openpilot.starpilot.aviator_defaults import (
   UNIVERSAL_SCALAR_DEFAULTS,
   enroll_aviator_defaults,
   enroll_cd6_ford_defaults,
+  enroll_cd6_ford_defaults_from_persistent_cp,
 )
 from openpilot.starpilot.lateral import lane_change_preferences as lc_prefs
 from openpilot.starpilot.sentry_mode import preferences as sentry_prefs
@@ -114,6 +115,22 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       params.put_bool("FordPrefSteerAngleCurvature", False, block=True)
       self.assertFalse(enroll_cd6_ford_defaults(params, SimpleNamespace(carFingerprint="LINCOLN_AVIATOR_MK2"), storage_dir))
       self.assertFalse(params.get_bool("FordPrefSteerAngleCurvature"))
+
+    # Also verify CarParamsPersistent offroad cache path enrolls CD6 cleanly
+    with tempfile.TemporaryDirectory() as root_str:
+      from opendbc.car import structs
+      from openpilot.starpilot.schema_cache import put_cache
+
+      root = Path(root_str)
+      params_dir = root / "params"
+      storage_dir = root / "storage"
+      params_dir.mkdir()
+      params = Params(str(params_dir))
+      cp = structs.CarParams.new_message(carFingerprint="FORD_EXPLORER_MK6")
+      put_cache(params, "CarParamsPersistent", cp, block=True)
+      self.assertTrue(enroll_cd6_ford_defaults_from_persistent_cp(params, storage_dir))
+      self.assertEqual(params.get("FordPrefLateralControl"), 3)
+      self.assertTrue(params.get_bool("FordPrefSteerAngleCurvature"))
 
   def test_gm_t1xx_g2kca_eps_slew_limit_tmp_limit_recovery_and_actuator_delay(self):
     from opendbc.car import structs
