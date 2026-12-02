@@ -514,6 +514,7 @@ class CarInterface(CarInterfaceBase):
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     elif candidate in (CAR.BUICK_LACROSSE, CAR.BUICK_LACROSSE_ASCM, CAR.BUICK_LACROSSE_ASCM_19US):
+      ret.steerActuatorDelay = 0.2
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
       if candidate == CAR.BUICK_LACROSSE_ASCM_19US:
         ret.minSteerSpeed = 28 * CV.MPH_TO_MS
@@ -521,6 +522,7 @@ class CarInterface(CarInterfaceBase):
     elif candidate in (CAR.CADILLAC_ESCALADE, CAR.CADILLAC_ESCALADE_ASCM):
       if candidate == CAR.CADILLAC_ESCALADE:
         ret.minEnableSpeed = -1.  # engage speed is decided by pcm
+      ret.steerActuatorDelay = 0.2
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     elif candidate in (CAR.CADILLAC_ESCALADE_ESV, CAR.CADILLAC_ESCALADE_ESV_2019, CAR.CADILLAC_ESCALADE_ESV_2019_ASCM):
@@ -544,9 +546,11 @@ class CarInterface(CarInterfaceBase):
       # TODO: check if this is split by EV/ICE with more platforms in the future
       if ret.openpilotLongitudinalControl:
         ret.minEnableSpeed = -1.
+      ret.steerActuatorDelay = 0.2
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     elif candidate == CAR.CHEVROLET_EQUINOX:
+      ret.steerActuatorDelay = 0.2
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     elif candidate == CAR.CHEVROLET_TRAILBLAZER:
@@ -596,7 +600,7 @@ class CarInterface(CarInterfaceBase):
     elif candidate in CC_GATEWAY_STOCK_CAR:
       if candidate == CAR.CADILLAC_XT4_CC:
         ret.minSteerSpeed = 30 * CV.MPH_TO_MS
-      if candidate not in (CAR.CADILLAC_CT6_CC, CAR.CHEVROLET_EQUINOX_CC, CAR.CHEVROLET_SILVERADO_CC):
+      if candidate != CAR.CADILLAC_CT6_CC:
         ret.steerActuatorDelay = 0.2
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
       ret.dashcamOnly = candidate not in ORDINARY_CC_CAR

@@ -52,6 +52,14 @@ def manager_init() -> None:
     enroll_default_sounds(params, starpilot_storage_root())
   except (OSError, ValueError):
     cloudlog.warning('Sound default enrollment interrupted; retrying at next startup')
+  from openpilot.starpilot.aviator_defaults import (
+    enroll_aviator_defaults, enroll_cd6_ford_defaults_from_persistent_cp,
+  )
+  try:
+    enroll_aviator_defaults(params, starpilot_storage_root())
+    enroll_cd6_ford_defaults_from_persistent_cp(params, starpilot_storage_root())
+  except (OSError, ValueError):
+    cloudlog.warning('AviatorPilot default enrollment interrupted; retrying at next startup')
   from openpilot.starpilot.connect.provider import activate_at_boot
   try:
     activate_at_boot(params)

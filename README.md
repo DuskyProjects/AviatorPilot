@@ -29,12 +29,14 @@ AviatorPilot fixes those real-world pain points directly.
 - **Learns Your Mount & Radar Automatically (+ Stratosphere Dashboard):** No need to peel off and reposition your comma mount. AviatorPilot quietly learns your camera's lateral mount offset (even with Always-On Lateral enabled, preserving warmup progress across short drives), radar alignment (offset + angle), and hood length — with a live **Auto Mount & Radar Calibration** card and one-tap reset right in **Stratosphere**.
 - **Weight-Aware Curve Slowdown:** Automatically adjusts gentle curve slowdown based on your vehicle's actual curb weight — nimble sedans keep brisk curve speeds while heavier SUVs and trucks ease comfortably into tight turns.
 - **Faster `comma four` & Working Blind-Spot Vision (`V-ASM`):** Moves slow power/thermal reads off the main loop and fixes `vasm_monitor` single-core CPU bottlenecks (cutting inference time by ~40% and ending endless camera-disconnect reconnect loops that starved the UI).
+- **Ready Out of the Box (Curated Universal Defaults):** Ships pre-configured with Lane Centering (`80%` strength, `35%` model path), Automatic Lane Changes (requiring cruise, with gap closing), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic updates, and sensible Speed Limit Controller presets — while keeping Standard following distance and never overwriting your own later edits.
 - **AviatorPilot Device Branding & Stratosphere Companion UI:** Features a custom glowing `comma AVIATOR` winged boot splash, **AviatorPilot** on-device Home & settings screens, and **Stratosphere** — a bright sunlit-clouds Day theme and deep thunderstorm Night theme web companion.
 
-### Extra Upgrades for Ford & Lincoln Drivers
+### Extra Upgrades for Ford, Lincoln & GM Drivers
 
-- **2× Faster Delphi MRR Radar:** Uses all four radar scan modes instead of discarding half of them, doubling radar refresh from `8.3 Hz` to **`16.7 Hz`** and cutting detection delay in half for quicker reactions to cut-ins and slowing traffic.
-- **No More False *"Take Control Immediately"* Alarms:** Extends StarPilot's Ford late-input reconciliation (previously limited only to the Mustang Mach-E) to **all** qualified Ford and Lincoln models, eliminating brief 2-second *"Communication Issue"* takeover chimes caused by normal millisecond CAN jitter.
+- **2× Faster Delphi MRR Radar (Ford/Lincoln):** Uses all four radar scan modes instead of discarding half of them, doubling radar refresh from `8.3 Hz` to **`16.7 Hz`** and cutting detection delay in half for quicker reactions to cut-ins and slowing traffic.
+- **No More False *"Take Control Immediately"* Alarms (Ford/Lincoln):** Extends StarPilot's Ford late-input reconciliation (previously limited only to the Mustang Mach-E) to **all** qualified Ford and Lincoln models, eliminating brief 2-second *"Communication Issue"* takeover chimes caused by normal millisecond CAN jitter.
+- **EPS-Aware Steering Protections (All Ford T3T6 & GM T1XX/G2KCA Vehicles):** Built directly from Nexteer RH850 EPS firmware behavior — adds steering overrun-wall protection, EPS current-load tapering, and fast `RampOut` recovery across Ford vehicles, plus **3× faster** temporary lockout recovery, high-speed slew-wall shaping, and accurate steering delay calibration on GM T1XX & G2KCA vehicles (Silverado, Sierra, Equinox, Escalade, LaCrosse, and siblings).
 - **Smoother Mild Braking Across All Fords:** Extends gentle brake-onset rate limiting during mild highway and suburban slowdowns from Mach-E/CD6 to the entire Ford & Lincoln lineup while keeping full hard-braking authority for stops and FCW.
 - **BluePilot `7.1` Refinements:** Includes radar unfreeze protection when shifting from Reverse to Drive, smoother highway following above 50 mph, audible FCW alerts, clean cluster lane rendering, and cleared factory TJA nags.
 
@@ -62,17 +64,13 @@ Measured from back-to-back daily driving logs on the same vehicle vs. stock Star
 
 ---
 
-## Quick Setup (Recommended Stratosphere Settings)
+## Quick Setup (Pre-Configured Out of the Box)
 
-Everything works great right out of the box. For the best experience in **Stratosphere** (your device's web companion at `http://<comma-ip>:8082`):
+AviatorPilot automatically sets up its recommended settings on first boot (without ever overwriting your own later tweaks):
 
-- **Driving Model:** **Polaris Vega 2** *(fastest and smoothest in on-device testing)*
-- **Ford Lateral Controller:** **StarPilot Controller** *(runs the 100 Hz CD6 stack)*
-- **Use Pinion Angle Curvature:** **ON** *(eliminates factory yaw-sensor drift)*
-- **Use StarPilot Auto Learn:** **ON** *(enables live mount/radar learning + steering auto-tune)*
-- **Lane Centering:** **ON** *(Strength `80%`, E2E Authority `35%`, Offset `0.0`)*
-- **Openpilot Longitudinal & Force Stops:** **ON** *(Offset `0 ft`, tweak `±2–6 ft` to personal taste)*
-- **Always On Lateral & Curve Speed:** **ON** *(optional, recommended for everyday comfort)*
+- **Pre-enabled for every vehicle:** Lane Centering (`80%` strength, `35%` model path), Automatic Lane Changes (requiring cruise, with gap closing), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Force Stops, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic updates, and Standard (`1.45 s`) following distance.
+- **Auto-enabled on 2020–24 Aviator & Explorer (CD6):** **StarPilot Controller** (`100 Hz`) and **Use Pinion Yaw Sensor** turn on automatically on your very first drive.
+- **Optional upgrade in Stratosphere (`http://<comma-ip>:8082` → Models):** Download **Polaris Vega 2** over Wi-Fi *(our smoothest tested driving model)*.
 
 ---
 

@@ -206,7 +206,20 @@ class Car:
           cached_params = _cached_params
 
       def pre_create_hook(cp, candidate, fingerprints, car_fw):
+        nonlocal startup_preferences
         initialize_aol_preference(cp)
+        from dataclasses import replace as dc_replace
+        from openpilot.starpilot.aviator_defaults import enroll_cd6_ford_defaults
+        from openpilot.starpilot.car.ford.bluepilot import startup_params as ford_bluepilot_startup_params
+        from openpilot.starpilot.storage import starpilot_storage_root
+        try:
+          if enroll_cd6_ford_defaults(self.params, cp, starpilot_storage_root()):
+            startup_preferences = dc_replace(
+              startup_preferences,
+              ford_bluepilot=tuple(ford_bluepilot_startup_params(self.params, enabled=openpilot_enabled_toggle).items()),
+            )
+        except (OSError, ValueError):
+          cloudlog.warning('AviatorPilot CD6 default enrollment skipped')
         if candidate == HYUNDAI_CAR.HYUNDAI_IONIQ_6:
           # Verify the opt-in before constructing the interface and publishing CarParams.
           eligible = alpha_long_allowed and IONIQ6_LONG_PREARM_ENABLED and not is_release and openpilot_enabled_toggle and not self.params.get_bool("IsOffroad")

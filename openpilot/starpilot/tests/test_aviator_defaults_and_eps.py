@@ -1,0 +1,242 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from openpilot.common.params import Params
+from openpilot.starpilot.aviator_defaults import (
+  CD6_FORD_DEFAULTS,
+  SHIPPED_LANE_CHANGE_POLICY,
+  SHIPPED_SENTRY_PREFERENCES,
+  UNIVERSAL_SCALAR_DEFAULTS,
+  enroll_aviator_defaults,
+  enroll_cd6_ford_defaults,
+)
+from openpilot.starpilot.lateral import lane_change_preferences as lc_prefs
+from openpilot.starpilot.sentry_mode import preferences as sentry_prefs
+from openpilot.starpilot.software.auto_install import InstallSettings
+from openpilot.starpilot.speed_limits import offset_document as slc_offsets
+
+
+class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
+  def test_universal_defaults_enroll_once_and_preserve_later_user_edits(self):
+    with tempfile.TemporaryDirectory() as root_str:
+      root = Path(root_str)
+      params_dir = root / "params"
+      storage_dir = root / "storage"
+      params_dir.mkdir()
+      params = Params(str(params_dir))
+
+      self.assertTrue(enroll_aviator_defaults(params, storage_dir))
+      for key, target, _ in UNIVERSAL_SCALAR_DEFAULTS:
+        self.assertEqual(Path(params.get_param_path(key)).read_bytes(), target, key)
+
+      # Standard personality stays untouched (not forced to Aggressive)
+      self.assertFalse(Path(params.get_param_path("LongitudinalPersonality")).exists())
+      # Car-specific / personal settings are never enrolled universally
+      for excluded in (
+        "FordPrefLateralControl", "FordPrefSteerAngleCurvature",
+        "FordLowSpeedFactor_ang", "FordHighSpeedDampening_ang",
+        "lane_change_factor_high_ang", "AlphaLongitudinalEnabled", "VASMPreferences",
+      ):
+        self.assertFalse(Path(params.get_param_path(excluded)).exists(), excluded)
+
+      # JSON preferences decode cleanly to expected values
+      lc_saved = lc_prefs.read_saved(params)
+      self.assertTrue(lc_saved.valid)
+      self.assertEqual(lc_saved.policy, SHIPPED_LANE_CHANGE_POLICY)
+
+      sentry_saved = sentry_prefs.read_preferences(params)
+      self.assertTrue(sentry_saved.valid)
+      self.assertEqual(sentry_saved.preferences, SHIPPED_SENTRY_PREFERENCES)
+
+      slc_doc = slc_offsets.decode(Path(params.get_param_path("SLCOffsetSchedule")).read_bytes())
+      self.assertEqual(slc_doc.bounds_mps, slc_offsets.IMPERIAL_BOUNDS)
+      self.assertAlmostEqual(slc_doc.offsets_mps[0], 5.0 * slc_offsets.MPH_TO_MPS, places=5)
+      self.assertAlmostEqual(slc_doc.offsets_mps[1], 6.0 * slc_offsets.MPH_TO_MPS, places=5)
+
+      auto_install = InstallSettings(storage_dir / "software" / "auto-install").read()
+      self.assertTrue(auto_install["enabled"])
+      self.assertEqual(auto_install["cron"], "0 0 * * *")
+
+      # User turns settings back off -> second startup must NEVER overwrite them
+      params.put_bool("LaneCentering", False, block=True)
+      params.put_bool("LoudBlindspotAlert", False, block=True)
+      self.assertFalse(enroll_aviator_defaults(params, storage_dir))
+      self.assertFalse(params.get_bool("LaneCentering"))
+      self.assertFalse(params.get_bool("LoudBlindspotAlert"))
+
+  def test_universal_defaults_upgrade_stock_values_but_preserve_custom_and_metric(self):
+    with tempfile.TemporaryDirectory() as root_str:
+      root = Path(root_str)
+      params_dir = root / "params"
+      storage_dir = root / "storage"
+      params_dir.mkdir()
+      params = Params(str(params_dir))
+
+      # Simulate existing StarPilot install with untouched stock LaneCentering=0, custom Strength=0.9, and Metric=1
+      params.put_bool("LaneCentering", False, block=True)
+      params.put("LaneCenteringStrength", 0.9, block=True)
+      params.put_bool("IsMetric", True, block=True)
+
+      self.assertTrue(enroll_aviator_defaults(params, storage_dir))
+      self.assertTrue(params.get_bool("LaneCentering"))  # untouched stock b"0" upgraded
+      self.assertAlmostEqual(params.get("LaneCenteringStrength"), 0.9, places=4)  # custom value preserved!
+
+      slc_doc = slc_offsets.decode(Path(params.get_param_path("SLCOffsetSchedule")).read_bytes())
+      self.assertEqual(slc_doc.bounds_mps, slc_offsets.METRIC_BOUNDS)
+      self.assertAlmostEqual(slc_doc.offsets_mps[0], 8.0 * slc_offsets.KPH_TO_MPS, places=5)
+      self.assertAlmostEqual(slc_doc.offsets_mps[1], 10.0 * slc_offsets.KPH_TO_MPS, places=5)
+
+  def test_cd6_ford_defaults_enroll_only_on_aviator_and_explorer(self):
+    with tempfile.TemporaryDirectory() as root_str:
+      root = Path(root_str)
+      params_dir = root / "params"
+      storage_dir = root / "storage"
+      params_dir.mkdir()
+      params = Params(str(params_dir))
+
+      # Non-CD6 vehicles must not enroll Ford CD6 settings or write CD6 marker
+      for other_fp in ("FORD_F_150_MK14", "FORD_MUSTANG_MACH_E_MK1", "CHEVROLET_SILVERADO"):
+        self.assertFalse(enroll_cd6_ford_defaults(params, SimpleNamespace(carFingerprint=other_fp), storage_dir))
+        self.assertFalse(Path(params.get_param_path("FordPrefLateralControl")).exists())
+        self.assertFalse(Path(params.get_param_path("FordPrefSteerAngleCurvature")).exists())
+
+      # Lincoln Aviator / Ford Explorer CD6 enrolls StarPilot Controller (3) + Pinion Curvature (1) once
+      self.assertTrue(enroll_cd6_ford_defaults(params, SimpleNamespace(carFingerprint="LINCOLN_AVIATOR_MK2"), storage_dir))
+      for key, target, _ in CD6_FORD_DEFAULTS:
+        self.assertEqual(Path(params.get_param_path(key)).read_bytes(), target, key)
+      # Personal Aviator feel factors remain untouched
+      self.assertFalse(Path(params.get_param_path("FordLowSpeedFactor_ang")).exists())
+      self.assertFalse(Path(params.get_param_path("FordHighSpeedDampening_ang")).exists())
+
+      # User opts back out of pinion yaw sensor -> never clobbered on future drives
+      params.put_bool("FordPrefSteerAngleCurvature", False, block=True)
+      self.assertFalse(enroll_cd6_ford_defaults(params, SimpleNamespace(carFingerprint="LINCOLN_AVIATOR_MK2"), storage_dir))
+      self.assertFalse(params.get_bool("FordPrefSteerAngleCurvature"))
+
+  def test_gm_t1xx_g2kca_eps_slew_limit_tmp_limit_recovery_and_actuator_delay(self):
+    from opendbc.car import structs
+    from opendbc.car.gm.carcontroller import CarController, gm_eps_slew_limit
+    from opendbc.car.gm.interface import CarInterface
+    from opendbc.car.gm.values import CAR, DBC
+
+    # 1. Nexteer GM CF010A GmTqArbn.c RampVal speed-dependent slew ceiling
+    self.assertGreaterEqual(gm_eps_slew_limit(25.0, 3), 15)  # 90 kph -> 24 counts/step (> STEER_DELTA_DOWN=15)
+    self.assertEqual(gm_eps_slew_limit(50.0, 3), 9)          # 180 kph -> 3.0 Nm/s -> 9 counts/step
+    self.assertLess(gm_eps_slew_limit(45.0, 3), 15)          # 162 kph -> tighter than STEER_DELTA_DOWN=15
+
+    # 2. T1XX & G2KCA RH850 steerActuatorDelay fixed from unmeasured 0.1 placeholder to 0.2
+    fp = {b: {} for b in range(7)}
+    for model in (CAR.CHEVROLET_SILVERADO, CAR.CHEVROLET_EQUINOX, CAR.CADILLAC_ESCALADE, CAR.BUICK_LACROSSE):
+      cp = CarInterface.get_params(model, fp, [], False, False, False)
+      self.assertAlmostEqual(cp.steerActuatorDelay, 0.2, places=4, msg=str(model))
+
+    # 3. Nexteer GM CF009A GmOvrlStMgr.c LkaStTran: LKASTTMPLIMD (lkas_status==2) clears at active STEER_STEP (30ms)
+    cp_silv = CarInterface.get_params(CAR.CHEVROLET_SILVERADO, fp, [], False, False, False)
+    cc_ctrl = CarController(DBC[CAR.CHEVROLET_SILVERADO], cp_silv)
+    cc_ctrl.frame = 3
+    cc_ctrl.last_steer_frame = 0
+
+    CC = structs.CarControl.new_message()
+    CC.enabled = False
+    CC.latActive = False
+    cs_out = structs.CarState.new_message()
+    cs_out.vEgo = 25.0
+    cs_out.canValid = True
+    CS = SimpleNamespace(
+      out=cs_out.as_reader(),
+      lkas_status=2,
+      steering_authority=SimpleNamespace(latched=False, command=lambda *a: None),
+      loopback_lka_steering_cmd_ts_nanos=1_000_000_000,
+      loopback_lka_steering_cmd_updated=True,
+      pt_lka_steering_cmd_counter=0,
+      cam_lka_steering_cmd_counter=0,
+      bolt_steering_pending=None,
+      pscm_status={},
+    )
+    _, sends_tmp = cc_ctrl.update(CC.as_reader(), CS, 1_030_000_000)
+    self.assertTrue(any(addr == 0x180 for addr, _, _ in sends_tmp), "Expected 30ms clearing frame during LKASTTMPLIMD")
+
+    # Normal inactive (lkas_status==0) keeps 100ms INACTIVE_STEER_STEP cadence
+    cc_ctrl2 = CarController(DBC[CAR.CHEVROLET_SILVERADO], cp_silv)
+    cc_ctrl2.frame = 3
+    cc_ctrl2.last_steer_frame = 0
+    CS.lkas_status = 0
+    CS.cam_lka_steering_cmd_counter = 3  # in sync with counter=0
+    _, sends_idle = cc_ctrl2.update(CC.as_reader(), CS, 1_030_000_000)
+    self.assertFalse(any(addr == 0x180 for addr, _, _ in sends_idle))
+
+  def test_ford_t3t6_eps_overrun_wall_and_current_guard_apply_to_non_cd6_fords(self):
+    from opendbc.car import structs
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+
+    fp = {b: {} for b in range(7)}
+    cp_esc = CarInterface.get_params(CAR.FORD_ESCAPE_MK4, fp, [], False, False, False)
+
+    def make_ctrl():
+      inputs = SimpleNamespace(
+        model=SimpleNamespace(
+          meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
+          orientationRate=SimpleNamespace(z=[0.0] * 33),
+          position=SimpleNamespace(x=[float(i) for i in range(33)]),
+        ),
+        lp=SimpleNamespace(steeringAngleOffsetDeg=0.0),
+        lateral_delay=0.2,
+        get_current_curvature=lambda _cs: 0.0,
+      )
+      shared = SimpleNamespace(
+        path_angle_last=0.0,
+        precision_type=1,
+        bp_curvature_deviation_limited=False,
+        human_turn_detector=SimpleNamespace(update=lambda *a, **k: False, reset=lambda: None),
+      )
+      return StarPilotFordController(cp_esc, inputs, shared)
+
+    ctrl = make_ctrl()
+    self.assertFalse(ctrl._is_aviator)
+
+    CC = structs.CarControl.new_message()
+    CC.enabled = True
+    CC.latActive = True
+    CC.actuators.curvature = 0.015
+    cs_out = structs.CarState.new_message()
+    cs_out.canValid = True
+    cs_out.vEgo = 28.0
+    cs_out.vEgoRaw = 28.0
+    cs_out.steeringTorque = -3.0  # Opposing right turn
+    CS = SimpleNamespace(
+      out=cs_out.as_reader(),
+      eps_current_amps=55.0,
+      lat_ctl_telemetry_seen=True,
+      lat_ctl_ste_stat=3,
+      lat_ctl_lim_stat=0,
+      chassis_drive_mode=0,
+    )
+    cc_r = CC.as_reader()
+    res_guarded = ctrl.update_angle_strategy(cc_r, CS, cc_r.actuators)
+
+    # Compare against zero opposing torque & normal current -> guarded step must be strictly gentler
+    ctrl2 = make_ctrl()
+    cs_out2 = structs.CarState.new_message()
+    cs_out2.canValid = True
+    cs_out2.vEgo = 28.0
+    cs_out2.vEgoRaw = 28.0
+    cs_out2.steeringTorque = 0.0
+    CS2 = SimpleNamespace(
+      out=cs_out2.as_reader(),
+      eps_current_amps=10.0,
+      lat_ctl_telemetry_seen=False,
+      lat_ctl_ste_stat=0,
+      lat_ctl_lim_stat=0,
+      chassis_drive_mode=0,
+    )
+    res_plain = ctrl2.update_angle_strategy(cc_r, CS2, cc_r.actuators)
+    self.assertGreater(abs(res_plain.path_angle), 0.0)
+    self.assertLess(abs(res_guarded.path_angle), abs(res_plain.path_angle))
+
+
+if __name__ == "__main__":
+  unittest.main()
