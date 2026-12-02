@@ -255,10 +255,14 @@ class CarController(CarControllerBase):
               gas = 0.0
             elif -0.1 <= v_rel <= 0.1 and gas > 0.0:
               gas = min(gas, 0.2 + max(0.0, accel_due_to_pitch))
-            if ttc_s > 8.0 and headway_s > 0.5 and accel < self.bp_accel_last - 0.002:
-              accel = max(accel, self.bp_accel_last - 0.002)
-              if gas != CarControllerParams.INACTIVE_GAS:
-                gas = min(gas, accel)
+            if ttc_s > 10.0 and headway_s > 1.2 and -0.8 < actuators.accel < 0.0 and accel < 0.0:
+              # Feather mild unhurried highway brake onset (-0.8 m/s^3 @ 50 Hz) without ever
+              # delaying throttle release from positive accel or starving strong braking requests.
+              floor = min(self.bp_accel_last, 0.0) - 0.016
+              if accel < floor:
+                accel = floor
+                if gas != CarControllerParams.INACTIVE_GAS:
+                  gas = min(gas, accel)
             accel_pitch_compensated = accel + accel_due_to_pitch
           self.bp_accel_last = accel
         else:

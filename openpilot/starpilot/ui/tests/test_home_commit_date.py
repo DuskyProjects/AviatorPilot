@@ -25,7 +25,7 @@ class TestHomeCommitDate(unittest.TestCase):
 
   def test_installed_date_keeps_existing_labels_and_icons(self):
     drawn = self.render(self.state)
-    self.assertIn("StarPilot", drawn)
+    self.assertIn("AviatorPilot", drawn)
     self.assertIn("6.7.7  Dom", drawn)
     self.assertIn(self.state.model_label, drawn)
     date = drawn["Sep 15"]
@@ -68,7 +68,7 @@ class TestHomeCommitDate(unittest.TestCase):
   def test_missing_date_preserves_full_version_row(self):
     state = replace(self.state, commit_date="", branch="a" * 28)
     drawn = self.render(state)
-    self.assertEqual(set(drawn), {"StarPilot", f"{state.version}  {state.branch}", state.model_label})
+    self.assertEqual(set(drawn), {"AviatorPilot", f"{state.version}  {state.branch}", state.model_label})
     self.assertEqual(drawn[f"{state.version}  {state.branch}"][3:5], (6, 98))
 
   def test_long_branch_cannot_truncate_or_overlap_date(self):

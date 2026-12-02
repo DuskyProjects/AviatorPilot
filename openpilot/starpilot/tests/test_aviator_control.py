@@ -492,6 +492,117 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     )
     self.assertAlmostEqual(accel_hard, -0.07, places=3)
 
+  def test_pid_tracks_shrinking_pos_limit_and_ford_takeoff_limit_tapers_with_speed(self):
+    from types import SimpleNamespace
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR, CarControllerParams
+    from openpilot.common.pid import PIDController
+
+    # 1. Ford faster_takeoffs ceiling stays 3.5 below 5 m/s, tapers to 2.0 by 10 m/s, and holds 0.2 near set speed
+    cp = SimpleNamespace(carFingerprint=CAR.LINCOLN_AVIATOR_MK2)
+    self.assertEqual(CarInterface.get_pid_accel_limits(cp, 0.0, 20.0, faster_takeoffs=True)[1], 3.5)
+    self.assertEqual(CarInterface.get_pid_accel_limits(cp, 5.0, 20.0, faster_takeoffs=True)[1], 3.5)
+    self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp, 10.0, 20.0, faster_takeoffs=True)[1],
+                           CarControllerParams.ACCEL_MAX, places=4)
+    self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp, 19.6, 20.0, faster_takeoffs=True)[1], 0.2, places=4)
+
+    # 2. PIDController must never trap stale positive integrator above a dynamically lowered pos_limit
+    pid = PIDController(0.0, ([22.0, 32.0], [0.35, 0.48]), pos_limit=3.5, neg_limit=-3.5, rate=100)
+    for _ in range(500):
+      pid.update(error=1.5, speed=15.0, feedforward=0.5)
+    self.assertGreater(pid.i, 1.5)
+    # Approach cruise speed -> pos_limit drops to 0.20; integrator tracks down cleanly without staying trapped
+    pid.set_limits(pos_limit=0.20, neg_limit=-3.5)
+    out_cruise = pid.update(error=0.40, speed=19.3, feedforward=0.40)
+    self.assertLessEqual(pid.i, 0.20 + 1e-9)
+    self.assertAlmostEqual(out_cruise, 0.20, places=4)
+    # Planner immediately asks for -0.32 m/s^2 braking -> output turns negative on the very first frame (no 6s cliff!)
+    out_brake = pid.update(error=-0.32, speed=19.3, feedforward=-0.32)
+    self.assertLess(out_brake, -0.10)
+
+  def test_cd6_highway_smoother_releases_throttle_immediately_and_preserves_close_braking(self):
+    from types import SimpleNamespace
+    from opendbc.bluepilot_lateral.hosts.starpilot.lateral import FrameInputs
+    from opendbc.car import structs
+    from opendbc.car.ford.carcontroller import CarController
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR, DBC
+
+    fp = {b: {} for b in range(7)}
+    fp[0][0x5A] = 8
+    cp = CarInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp, [], True, False, False)
+    cc_ctrl = CarController(DBC[CAR.LINCOLN_AVIATOR_MK2], cp)
+    cc_ctrl.bp_speed_allow = True
+    cc_ctrl.bp_accel_last = 0.66
+    cc_ctrl.accel = 0.66
+    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), lead_one=(75.0, -5.0, 25.0))  # ttc=15s, headway=2.5s
+
+    def make_inputs(v_ego: float, accel_req: float):
+      CC = structs.CarControl.new_message()
+      CC.enabled = True
+      CC.longActive = True
+      CC.orientationNED = [0.0, 0.0, 0.0]
+      CC.actuators.accel = accel_req
+      CC.actuators.longControlState = structs.CarControl.Actuators.LongControlState.pid
+      cs_out = structs.CarState.new_message()
+      cs_out.vEgo = v_ego
+      cs_out.vEgoRaw = v_ego
+      cs_out.canValid = True
+      cs_out.gearShifter = structs.CarState.GearShifter.drive
+      cs_out.cruiseState.available = True
+      cs_out.cruiseState.enabled = True
+      CS = SimpleNamespace(
+        out=cs_out.as_reader(),
+        buttons_stock_values={k: 0 for k in (
+          "CcAslButtnCnclPress", "CcAslButtnCnclResPress", "CcAslButtnDeny_B_Actl", "CcAslButtnIndxDecPress",
+          "CcAslButtnIndxIncPress", "CcAslButtnOffCnclPress", "CcAslButtnOnOffCncl", "CcAslButtnOnPress",
+          "CcAslButtnResDecPress", "CcAslButtnResIncPress", "CcAslButtnResPress", "CcAslButtnSetDecPress",
+          "CcAslButtnSetIncPress", "CcAslButtnSetPress", "CcButtnOffPress", "CcButtnOnOffPress",
+          "CcButtnOnPress", "LaSwtchPos_D_Stat", "TjaButtnOnOffPress",
+        )},
+        acc_tja_status_stock_values={"Tja_D_Stat": 0, **{k: 0 for k in (
+          "HaDsply_No_Cs", "HaDsply_No_Cnt", "AccStopStat_D_Dsply", "AccTrgDist2_D_Dsply",
+          "AccStopRes_B_Dsply", "TjaWarn_D_Rq", "TjaMsgTxt_D_Dsply", "IaccLamp_D_Rq",
+          "AccMsgTxt_D2_Rq", "FcwDeny_B_Dsply", "FcwMemStat_B_Actl", "AccTGap_B_Dsply",
+          "CadsAlignIncplt_B_Actl", "AccFllwMde_B_Dsply", "CadsRadrBlck_B_Actl",
+          "CmbbPostEvnt_B_Dsply", "AccStopMde_B_Dsply", "FcwMemSens_D_Actl", "FcwMsgTxt_D_Rq",
+          "AccWarn_D_Dsply", "FcwVisblWarn_B_Rq", "FcwAudioWarn_B_Rq", "AccTGap_D_Dsply",
+          "AccMemEnbl_B_RqDrv", "FdaMem_B_Stat",
+        )}},
+        lkas_status_stock_values={k: 0 for k in (
+          "FeatConfigIpmaActl", "FeatNoIpmaActl", "PersIndexIpma_D_Actl", "AhbcRampingV_D_Rq",
+          "LaDenyStats_B_Dsply", "CamraDefog_B_Req", "CamraStats_D_Dsply", "DasAlrtLvl_D_Dsply",
+          "DasStats_D_Dsply", "DasWarn_D_Dsply", "AhbHiBeam_D_Rq", "Passthru_63", "Passthru_48",
+        )},
+        lateral_motion_control=None,
+      )
+      return CC.as_reader(), CS
+
+    # 1. Lifting from +0.66 to -0.50 on highway (ttc=15s, headway=2.5s): drops immediately below 0.0 (no +0.66 hang!)
+    cc_ctrl.frame = 0
+    CC, CS = make_inputs(30.0, -0.50)
+    out, _ = cc_ctrl.update(CC, CS, 0)
+    self.assertLess(out.accel, 0.0)
+    self.assertAlmostEqual(out.accel, -0.016, places=4)
+
+    # 2. Close headway (0.9s, SEG 11 case) bypasses smoother completely (only normal -2.0 m/s^3 mild brake limit applies)
+    cc_ctrl.bp_accel_last = 0.0
+    cc_ctrl.accel = 0.0
+    cc_ctrl.bluepilot_inputs.lead_one = (21.6, -1.5, 22.5)  # headway=0.9s <= 1.2s
+    cc_ctrl.frame = 0
+    CC, CS = make_inputs(24.0, -0.70)
+    out_close, _ = cc_ctrl.update(CC, CS, 0)
+    self.assertAlmostEqual(out_close.accel, -0.04, places=4)
+
+    # 3. Strong braking (-1.2 m/s^2) bypasses both mild limit and highway smoother (-3.5 m/s^3 step = -0.07)
+    cc_ctrl.bp_accel_last = 0.0
+    cc_ctrl.accel = 0.0
+    cc_ctrl.bluepilot_inputs.lead_one = (75.0, -5.0, 25.0)
+    cc_ctrl.frame = 0
+    CC, CS = make_inputs(30.0, -1.20)
+    out_hard, _ = cc_ctrl.update(CC, CS, 0)
+    self.assertAlmostEqual(out_hard.accel, -0.07, places=4)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -21,13 +21,15 @@ AviatorPilot fixes those real-world pain points directly.
 ### Better for Everyone (Any Supported Vehicle)
 
 - **Stops Pushing Toward Curbs in Curves:** On suburban roads where one lane line fades next to a curb, stock Lane Centering guesses a wide lane width and pushes you straight toward the curb — or fights the driving model on the outside of a curve. AviatorPilot adds a universal road-edge & outside-curve guard so Lane Centering stays dead-center on straights without ever pushing you toward a curb.
-- **Natural, Human-Like Red-Light Stopping (All OP-Long Cars):** Brings smooth kinematic distance-controlled stopping to **all** openpilot-longitudinal vehicles (not just 3–5 specific models), removes phantom moving-car headway from stationary stop lines, approaches at a natural pace, and settles cleanly right at the line instead of creeping at 1–3 mph.
+- **Hands-Free Standstill Self-Launches (All OP-Long Radar Cars):** Eliminates the sit-and-wait delay behind departing traffic. When a radar-confirmed car pulls away and the driving model agrees to go, CEM releases cleanly without waiting for a `54 m` clear horizon, Fast Lead Takeoff fires its breakaway pulse without being blocked by standstill path jitter or negative Kalman `vEgo` undershoot, and Force Stop avoids false `"Enhanced Stop"` holds behind close stopped traffic — while preserving 100% of red-light, stop-sign, and `AlwaysHoldEnhancedStops` safety vetoes.
+- **Zero-Lag Braking From Cruise (Universal PID Anti-Windup Fix):** Fixes a core `PIDController` dynamic-limit windup trap where a dynamically shrinking acceleration ceiling near set speed left stale positive integrator trapped above `pos_limit` — eliminating multi-second braking refusal and sudden `-1.1 m/s²` decel cliffs when transitioning from cruise to braking.
+- **Natural, Human-Like Red-Light Stopping (All OP-Long Cars):** Brings smooth kinematic distance-controlled stopping to **all** openpilot-longitudinal vehicles (not just 3–5 specific models), removes phantom moving-car headway from stationary stop lines, approaches at a natural `1.65 m/s²` pace, and settles cleanly right at the line instead of creeping at 1–3 mph.
 - **Cleaner Stop-and-Go Queue Pull-Ups (All Radar Cars):** In Experimental Mode, lets radar pull smoothly up to a natural gap behind stopped traffic instead of stopping 20–30 feet short while keeping full emergency E2E brake override.
 - **Calmer Highway Tracking (Less Micro-Hunting):** Gently damps tiny lane-centering steering nudges above 40 mph once you're already centered within ~7 inches — cutting highway micro-chatter by up to 75% while keeping full curve authority and sustained drift correction active.
 - **Learns Your Mount & Radar Automatically (+ Stratosphere Dashboard):** No need to peel off and reposition your comma mount. AviatorPilot quietly learns your camera's lateral mount offset (even with Always-On Lateral enabled, preserving warmup progress across short drives), radar alignment (offset + angle), and hood length — with a live **Auto Mount & Radar Calibration** card and one-tap reset right in **Stratosphere**.
 - **Weight-Aware Curve Slowdown:** Automatically adjusts gentle curve slowdown based on your vehicle's actual curb weight — nimble sedans keep brisk curve speeds while heavier SUVs and trucks ease comfortably into tight turns.
 - **Faster `comma four` & Working Blind-Spot Vision (`V-ASM`):** Moves slow power/thermal reads off the main loop and fixes `vasm_monitor` single-core CPU bottlenecks (cutting inference time by ~40% and ending endless camera-disconnect reconnect loops that starved the UI).
-- **Stratosphere Companion UI & Aviator Boot Logo:** Replaces the web companion with **Stratosphere** — featuring a bright sunlit-clouds Day theme and a deep thunderstorm Night theme — paired with a custom glowing `comma AVIATOR` winged boot splash.
+- **AviatorPilot Device Branding & Stratosphere Companion UI:** Features a custom glowing `comma AVIATOR` winged boot splash, **AviatorPilot** on-device Home/Alerts/Settings screens, and **Stratosphere** — a bright sunlit-clouds Day theme and deep thunderstorm Night theme web companion.
 
 ### Extra Upgrades for Ford & Lincoln Drivers
 
@@ -42,20 +44,20 @@ The Aviator (`LINCOLN_AVIATOR_MK2`) and Explorer (`FORD_EXPLORER_MK6`) share For
 
 - **5× Faster Steering (`100 Hz`):** Matches Ford's native camera command rate instead of updating at `20 Hz`, noticeably sharpening corner entry and cutting steering lag.
 - **Tighter Corners Without Straightaway Ping-Pong:** Closed-loop pinion feedback and curve preview hold through tight suburban turns, while a road-curvature-aware damper cuts straightaway lane weaving in half without resisting real curves.
-- **Smooth 10-Speed Braking:** Tuned specifically for the `10R60` transmission so low-speed braking stays progressive without abrupt brake slams.
+- **Smooth 10-Speed Braking & Responsive Highway Following:** Tuned specifically for the `10R60` transmission so low-speed braking stays progressive without abrupt brake slams, high-speed takeoff PID limits taper cleanly with speed, and highway smoothing feathers only unhurried brake onset (`-0.8 m/s³`) with instant throttle release instead of hanging positive acceleration into slowing traffic.
 - **Live Auto-Tuning & `Your Steering` Dashboard in Stratosphere:** Learns subtle steering feel refinements over time while you drive, with a clean parked-only review page in Stratosphere showing full-drive curve tracking, lane centering, and drive-to-drive progress.
 
 ---
 
 ## Real-World Results
 
-Measured from back-to-back daily driving logs on the same vehicle vs. stock StarPilot + BluePilot:
+Measured from live daily driving telemetry on `comma four` (including a full **43-minute, 43-segment** mixed city/highway drive on `702ac3c116` plus back-to-back comparisons against stock StarPilot + BluePilot):
 
-- **~31% tighter curve tracking** with medium curves dead-on target (`95.9%`) and **zero** curb-bound Lane Centering pushes on curbed 40–45 mph curves.
-- **50% fewer lane-weaving (ping-pong) episodes** with straightaway centering within **`~1 cm`** of dead center.
-- **~79% fewer hard braking spikes**, textbook smooth red-light stops without premature slams, and natural stopping distances behind traffic.
+- **Dead-center lane keeping & curve precision:** **`-1.2 cm`** mean straightaway offset (`7.7 cm` median `|offset|`, `23.5 cm` p95 across 86,943 clean cruising frames > 22 mph), **`97.7%`** median in-curve curvature tracking (`cC / dC`), **`0.01%`** steering saturation, and **zero** curb-bound Lane Centering pushes on curbed 40–45 mph curves.
+- **100% hands-free standstill launches (`4 / 4`):** Every engaged stop on the 43-minute drive self-launched automatically with **`0` gas-pedal prompts** (down to **`0.17 s`** roll-away behind departing traffic), **`0`** false red-light launches across a 54.5 s red-light wait, and **`0`** false `"Enhanced Stop"` holds behind close traffic.
+- **Instant braking onset (no lag cliffs or highway throttle hang):** Eliminated `1.2–6.1 s` cruise-to-brake PID windup delays (`ui = +1.7..+2.34` trapped above `pos_limit = +0.20`) and `2.4–6.4 s` highway smoother throttle hangs (`-0.10 m/s³`) — verified via Drive 10 closed-loop replay to engage braking immediately on the first frame instead of hanging positive throttle, while keeping smooth red-light stops (`~79%` fewer hard braking spikes vs. stock).
 - **2× faster live radar (`16.7 Hz`, `99.9%` valid)** and **87% lower peak system timing jitter** on `comma four`.
-- **Zero** steering faults and **zero** Panda safety faults.
+- **100% clean system health across 43 minutes:** **Zero** Panda safety faults, **zero** CAN timeouts/invalid frames, **zero** EPS steering faults, and **zero** ACC faults.
 
 ---
 

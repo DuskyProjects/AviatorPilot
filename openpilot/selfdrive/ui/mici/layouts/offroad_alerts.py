@@ -304,7 +304,7 @@ class MiciOffroadAlerts(Scroller):
           if len(parts) > 3:
             version, date = parts[0], parts[3]
             if version:
-              version_string = f"\nStarPilot {version}, {date}"
+              version_string = f"\nAviatorPilot {version}, {date}"
 
         update_alert_data.text = f"Update available{version_string}\nClick to update."
         update_alert_data.visible = True
