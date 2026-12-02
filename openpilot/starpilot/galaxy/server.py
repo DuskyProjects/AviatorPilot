@@ -103,7 +103,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                 local_access=None, tmux_live=None, starport_logs=None, starport_log_sender=None, log_relay_stager=None, hotspot=None, toyota_tools=None,
                 replay_client=None, replay_root=None,
                 spotify_setup=None, companion=None, phone_location=None, reverse_proxy=None, local_hostnames=None, sound_preview=None,
-                aviator_review=None):
+                aviator_review=None, feedback=None):
   from openpilot.starpilot.galaxy.local_hostnames import LocalHostnames
   hostname_source = local_hostnames if local_hostnames is not None else LocalHostnames(clock=clock)
   from openpilot.starpilot.galaxy.companion import CompanionRegistry, APK_PATH
@@ -123,6 +123,16 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         from openpilot.starpilot.galaxy.aviator_review import AviatorReviewManager
         aviator_review_source = AviatorReviewManager(log_root=history.root)
       return aviator_review_source
+  feedback_source = feedback
+  feedback_lock = threading.Lock()
+
+  def feedback_owner():
+    nonlocal feedback_source
+    with feedback_lock:
+      if feedback_source is None:
+        from openpilot.starpilot.galaxy.feedback import FeedbackManager
+        feedback_source = FeedbackManager(log_root=history.root)
+      return feedback_source
   phone_location_source = phone_location if phone_location is not None else PhoneGpsPublisher()
   cloud = cloud_provider
   hotspot_source = hotspot
@@ -1513,6 +1523,24 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         result['parked'] = bool(configuration_allowed())
         if self.require_session():
           self.json(200, result)
+      elif path == '/api/feedback/context':
+        if not self.require_session():
+          return
+        if urlsplit(self.path).query:
+          self.json(400, {'error': 'Unexpected feedback query'})
+          return
+        result = feedback_owner().context()
+        if self.require_session():
+          self.json(200, result)
+      elif path == '/api/feedback/bundle':
+        if not self.require_session():
+          return
+        if urlsplit(self.path).query:
+          self.json(400, {'error': 'Unexpected feedback bundle query'})
+          return
+        filename, body = feedback_owner().download_bundle()
+        if self.require_session():
+          self.attachment(filename, body, 'application/gzip')
       elif path.startswith('/api/flm/'):
         if self.require_session():
           self.json(404, {'error': 'Not found'})
@@ -1847,11 +1875,11 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                       '/api/navigation/search', '/api/navigation/action', '/api/navigation/offline', '/api/drive-state/action',
                       '/api/toyota-tools/action', '/api/vehicle-selection/preview', '/api/vehicle-selection/confirm',
                       '/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh',
-                      '/api/mount-calibration/reset'):
+                      '/api/mount-calibration/reset', '/api/feedback/submit'):
         self.json(405, {'error': 'Method unavailable'})
         return
       if (path.startswith(('/api/companion/', '/api/replay/', '/api/recordings/', '/api/connect/', '/api/cameras/', '/api/settings/', '/api/maps/',
-                           '/api/bluetooth/', '/api/logs/', '/api/aviator/', '/api/mount-calibration/',
+                           '/api/bluetooth/', '/api/logs/', '/api/aviator/', '/api/mount-calibration/', '/api/feedback/',
                            '/api/starport/', '/api/spotify/', '/api/controllers/', '/api/vehicle-selection/', '/api/toyota-tools/',
                            '/api/models/', '/api/ui/', '/api/favorites/', '/api/sounds/', '/api/software/',
                            '/api/drives/', '/api/navigation/', '/api/drive-state/', '/api/sentry/', '/api/crash-reports/')) and
@@ -1866,7 +1894,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
       except ValueError:
         size = -1
       max_size = (256 * 1024 if path == '/api/settings/restore' else 66 * 1024 if path == '/api/settings/flm-backup/preview' else
-                  17408 if path in ('/api/ui/layout', '/api/ui/layout/preview') else 4096)
+                  17408 if path in ('/api/ui/layout', '/api/ui/layout/preview', '/api/feedback/submit') else 4096)
       if not 0 < size <= max_size:
         self.json(413, {'error': 'Invalid request size'})
         return
@@ -1882,6 +1910,24 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         payload = json.loads(self.rfile.read(size), object_pairs_hook=unique_object)
       except (ValueError, UnicodeError, RecursionError):
         self.json(400, {'error': 'Invalid request'})
+        return
+      if path == '/api/feedback/submit':
+        identity = self.settings_session()
+        if identity is None:
+          self.json(401, {'error': 'Sign in to Stratosphere'})
+          return
+        from openpilot.starpilot.galaxy.feedback import FeedbackError
+        try:
+          result = feedback_owner().submit(payload)
+        except FeedbackError as error:
+          self.json(400, {'error': str(error)})
+        except (OSError, RuntimeError, ValueError, TypeError):
+          self.json(503, {'error': 'Feedback service is unavailable.'})
+        else:
+          if self.settings_session() == identity:
+            self.json(200, result)
+          else:
+            self.json(401, {'error': 'Sign in to Stratosphere'})
         return
       if path == '/api/mount-calibration/reset':
         identity = self.settings_session()

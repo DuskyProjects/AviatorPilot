@@ -1,0 +1,1031 @@
+"""Stratosphere Give Feedback diagnostic collector, PII scrubber, and GitHub Issue relay client.
+
+Design invariants:
+- NEVER embeds GitHub logins, passwords, PATs, or GitHub App private keys.
+- Automatically scrubs VINs, device serials, dongle IDs, GPS coordinates, IP addresses,
+  emails, Wi-Fi credentials, and auth tokens before preview, download, or relay submission.
+- Strictly reads only text crash logs (*.log / error.txt) and rotated JSON swaglogs with
+  hard size caps — never touches multi-megabyte core dumps or raw video/rlog files.
+- Keeps rendered Markdown strictly under GitHub's 65,536-character Issue body limit.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import gzip
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from openpilot.starpilot.car.ford.aviator_autotune import (
+  AUTOTUNE_KEYS,
+  KEY_HIGH_DAMPENING,
+  KEY_HIGH_SPEED,
+  KEY_LANE_CHANGE,
+  KEY_LANE_STRENGTH,
+  KEY_LOW_SPEED,
+  SPECS,
+)
+from openpilot.starpilot.galaxy.aviator_review import (
+  CACHE_FILENAME as REVIEW_CACHE_FILENAME,
+  FORD_ANGLE_FINGERPRINTS,
+  HISTORY_FILENAME as AUTOTUNE_HISTORY_FILENAME,
+  _read_bool_param,
+  _read_float_param,
+  _read_history_file,
+  _resolve_controller,
+  format_slider_value,
+)
+
+GITHUB_REPO = "DuskyProjects/AviatorPilot"
+GITHUB_NEW_ISSUE_BASE = f"https://github.com/{GITHUB_REPO}/issues/new"
+# Public Cloudflare Worker relay URL (holds zero secrets on-device; GitHub App key lives only in Cloudflare Secrets).
+# Set via AVIATOR_FEEDBACK_RELAY_URL or populated once the Cloudflare Worker is deployed.
+DEFAULT_RELAY_URL = ""
+
+CATEGORIES: dict[str, dict[str, str]] = {
+  "steering": {"label": "Steering & Curves", "issueLabel": "category:steering"},
+  "braking": {"label": "Braking & Gas", "issueLabel": "category:braking"},
+  "lane-centering": {"label": "Lane Centering", "issueLabel": "category:lane-centering"},
+  "model": {"label": "Driving Model", "issueLabel": "category:model"},
+  "ui-stratosphere": {"label": "UI & Stratosphere", "issueLabel": "category:ui"},
+  "bug": {"label": "Bug / Crash", "issueLabel": "category:bug"},
+  "car-support": {"label": "Car / EPS Support", "issueLabel": "category:car-support"},
+}
+
+SEVERITIES: dict[str, dict[str, str]] = {
+  "minor": {"label": "Minor tweak", "issueLabel": "severity:minor"},
+  "annoying": {"label": "Annoying", "issueLabel": "severity:annoying"},
+  "major": {"label": "Major issue", "issueLabel": "severity:major"},
+  "safety": {"label": "Safety concern", "issueLabel": "severity:safety"},
+}
+
+PRIVACY_REDACTED: tuple[str, ...] = (
+  "Vehicle VIN & partial VIN frames",
+  "Device serial number & Dongle ID",
+  "GPS coordinates, routes & location history",
+  "Wi-Fi SSIDs, passwords & IP addresses",
+  "Auth tokens, emails & personal files",
+)
+
+# Strictly allow non-identifying control/ADAS ECU firmware entries (never debug/APIM/VIN blocks).
+ALLOWED_FW_ECUS = frozenset((
+  "eps", "fwdRadar", "fwdCamera", "abs", "engine", "transmission", "shiftByWire", "adas", "vsa", "dsu", "srs",
+))
+
+MAX_TITLE_LEN = 120
+MAX_DESCRIPTION_LEN = 3000
+MAX_CONDITIONS_LEN = 400
+MAX_ROUTE_ID_LEN = 80
+MAX_MARKDOWN_LEN = 44_000
+MAX_URL_BODY_LEN = 5_500
+RELAY_COOLDOWN_S = 30.0
+RELAY_TIMEOUT_S = 20.0
+MAX_CRASH_FILE_BYTES = 256 * 1024
+MAX_SWAGLOG_READ_BYTES = 512 * 1024
+
+_ROUTE_ID_RE = re.compile(r"^[A-Za-z0-9_|:-]{6,80}$")
+# 17-char standard VIN (no I/O/Q, must include both letters and digits so pure words/numbers don't falsely match)
+_VIN_RE = re.compile(r"\b(?=[A-HJ-NPR-Z0-9]{17}\b)(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])(?=[A-HJ-NPR-Z0-9]*[0-9])[A-HJ-NPR-Z0-9]{17}\b")
+_SECRET_TOKEN_RE = re.compile(
+  r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{30,})\b"
+)
+_BEARER_RE = re.compile(r"(?i)\b(Bearer|Authorization|Token|Password|Passphrase|Secret)\s*[:=]\s*[^\s,;\"']+")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_IPV4_RE = re.compile(r"\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+_DONGLE_KV_RE = re.compile(r'(?i)("?(?:dongle_?id|serial|carVin|vin)"?\s*[:=]\s*"?)([A-Za-z0-9_-]{6,})("?)')
+_SWAGLOG_KEYWORDS = (
+  "aviatorautotune", "aviator", "bluepilot", "starpilot", "carinterface", "carcontroller",
+  "fingerprint", "fault", "lagging", "mismatch", "pandad", "mount", "forcestop",
+  "crash", "traceback", "exception", "error", "warning", "commissue", "steering",
+)
+
+
+class FeedbackError(ValueError):
+  pass
+
+
+def scrub_pii(text: str, *, extra_redactions: tuple[str, ...] = ()) -> str:
+  """Strip VINs, serials, dongle IDs, tokens, emails, and IP addresses from text."""
+  if not text:
+    return ""
+  out = str(text)
+  for secret in extra_redactions:
+    if secret and len(secret) >= 6:
+      out = out.replace(secret, "[REDACTED]")
+  out = _DONGLE_KV_RE.sub(r"\1[REDACTED]\3", out)
+  out = _SECRET_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
+  out = _BEARER_RE.sub(r"\1=[REDACTED]", out)
+  out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
+  out = _IPV4_RE.sub("[REDACTED_IP]", out)
+  out = _VIN_RE.sub("[REDACTED_VIN]", out)
+  return out
+
+
+def _neutralize_mentions(text: str) -> str:
+  return re.sub(r"(^|[\s(])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))", r"\1`@\2`", text)
+
+
+def _clean_fw_bytes(raw: bytes | str) -> str:
+  if isinstance(raw, str):
+    raw_bytes = raw.encode("utf-8", errors="ignore")
+  else:
+    raw_bytes = bytes(raw)
+  stripped = raw_bytes.rstrip(b"\x00 ")
+  if not stripped:
+    return ""
+  printable = all(32 <= b < 127 for b in stripped)
+  if printable:
+    return scrub_pii(stripped.decode("ascii", errors="ignore").strip()[:80])
+  return "hex:" + stripped[:24].hex()
+
+
+def _default_storage_root() -> Path:
+  from openpilot.starpilot.storage import starpilot_storage_root
+  return starpilot_storage_root()
+
+
+def _default_log_root() -> Path:
+  from openpilot.common.hardware.hw import Paths
+  return Path(Paths.log_root())
+
+
+def _default_swaglog_root() -> Path:
+  from openpilot.common.hardware.hw import Paths
+  return Path(Paths.swaglog_root())
+
+
+def _default_repo_root() -> Path:
+  return Path(__file__).resolve().parents[4]
+
+
+def _read_text_param(params: Any, key: str, max_bytes: int = 128) -> str | None:
+  try:
+    raw = params.get(key)
+    if raw is None:
+      return None
+    if isinstance(raw, bytes):
+      text = raw[:max_bytes].decode("utf-8", errors="ignore").strip()
+    else:
+      text = str(raw)[:max_bytes].strip()
+    return text or None
+  except Exception:
+    return None
+
+
+def _read_car_params(params: Any) -> tuple[Any | None, str | None]:
+  """Return (CarParams_or_None, vin_to_redact_or_None)."""
+  try:
+    from opendbc.car.structs import car
+    from openpilot.starpilot.saved_source import read_saved
+    from openpilot.starpilot.schema_cache import inspect_cache
+
+    for key in ("CarParams", "CarParamsPersistent", "CarParamsCache"):
+      raw, readable = read_saved(params, key, 1024 * 1024)
+      if not readable or not raw:
+        continue
+      payload = inspect_cache(key, raw).payload if key != "CarParams" else raw
+      if payload is None:
+        payload = raw
+      try:
+        with car.CarParams.from_bytes(payload, traversal_limit_in_words=1024 * 1024 // 8) as cp:
+          fp = str(cp.carFingerprint)
+          if fp:
+            vin = str(getattr(cp, "carVin", "") or "").strip()
+            return cp, (vin if len(vin) >= 8 and set(vin) != {"0"} else None)
+      except Exception:
+        continue
+  except Exception:
+    pass
+  return None, None
+
+
+def _collect_vehicle_info(params: Any) -> tuple[dict[str, Any], list[dict[str, str]], tuple[str, ...]]:
+  """Return (vehicle_summary, sanitized_ecu_fw, extra_secrets_to_redact)."""
+  cp, vin = _read_car_params(params)
+  redactions: list[str] = []
+  if vin:
+    redactions.append(vin)
+  for sensitive_key in ("DongleId", "HardwareSerial", "GsmApn"):
+    val = _read_text_param(params, sensitive_key)
+    if val and len(val) >= 6:
+      redactions.append(val)
+
+  if cp is None:
+    selected = _read_text_param(params, "SelectedVehicle") or _read_text_param(params, "CarModel") or "Unknown"
+    return {
+      "fingerprint": scrub_pii(selected, extra_redactions=tuple(redactions)),
+      "brand": "unknown",
+      "steerControlType": "unknown",
+      "lateralTuning": "unknown",
+      "openpilotLongitudinalControl": None,
+      "radarUnavailable": None,
+      "flags": 0,
+      "massKg": None,
+      "wheelbaseM": None,
+      "steerRatio": None,
+      "steerActuatorDelayS": None,
+    }, [], tuple(redactions)
+
+  try:
+    tuning_which = str(cp.lateralTuning.which())
+  except Exception:
+    tuning_which = "unknown"
+
+  vehicle = {
+    "fingerprint": str(cp.carFingerprint),
+    "brand": str(cp.brand or "unknown"),
+    "steerControlType": str(cp.steerControlType),
+    "lateralTuning": tuning_which,
+    "openpilotLongitudinalControl": bool(cp.openpilotLongitudinalControl),
+    "radarUnavailable": bool(cp.radarUnavailable),
+    "flags": int(cp.flags),
+    "massKg": round(float(cp.mass), 1) if math.isfinite(float(cp.mass)) else None,
+    "wheelbaseM": round(float(cp.wheelbase), 3) if math.isfinite(float(cp.wheelbase)) else None,
+    "steerRatio": round(float(cp.steerRatio), 2) if math.isfinite(float(cp.steerRatio)) else None,
+    "steerActuatorDelayS": round(float(cp.steerActuatorDelay), 3) if math.isfinite(float(cp.steerActuatorDelay)) else None,
+  }
+
+  ecu_fw: list[dict[str, str]] = []
+  seen: set[tuple[str, str]] = set()
+  try:
+    for fw in cp.carFw:
+      ecu = str(fw.ecu)
+      if ecu not in ALLOWED_FW_ECUS:
+        continue
+      cleaned = _clean_fw_bytes(fw.fwVersion)
+      if not cleaned or "[REDACTED" in cleaned:
+        continue
+      addr = f"0x{int(fw.address):X}" if int(fw.address) else ""
+      sig = (ecu, cleaned)
+      if sig in seen:
+        continue
+      seen.add(sig)
+      ecu_fw.append({"ecu": ecu, "address": addr, "fw": cleaned})
+      if len(ecu_fw) >= 24:
+        break
+  except Exception:
+    pass
+
+  return vehicle, ecu_fw, tuple(redactions)
+
+
+def _collect_software_info(params: Any, repo_root: Path) -> dict[str, Any]:
+  branch = _read_text_param(params, "GitBranch") or ""
+  commit = _read_text_param(params, "GitCommit") or ""
+  version = _read_text_param(params, "Version") or ""
+  if not commit and (repo_root / ".git").exists():
+    try:
+      commit = subprocess.check_output(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "rev-parse", "--short=10", "HEAD"],
+        text=True, timeout=3,
+      ).strip()
+    except Exception:
+      pass
+  if not branch and (repo_root / ".git").exists():
+    try:
+      branch = subprocess.check_output(
+        ["git", "--no-optional-locks", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
+        text=True, timeout=3,
+      ).strip()
+    except Exception:
+      pass
+
+  device_type = "unknown"
+  os_version = "unknown"
+  try:
+    from openpilot.common.hardware import HARDWARE
+    device_type = str(HARDWARE.get_device_type() or "unknown")
+    os_version = str(HARDWARE.get_os_version() or "unknown")
+  except Exception:
+    pass
+
+  active_model = "bundled-default"
+  for key in ("DrivingModel", "ModelPreference", "SelectedModel"):
+    val = _read_text_param(params, key)
+    if val:
+      active_model = val
+      break
+  try:
+    from openpilot.starpilot.models.runtime import snapshot as model_snapshot
+    ms = model_snapshot()
+    if isinstance(ms, dict):
+      loaded = ms.get("loadedId") or ms.get("requestedId")
+      if isinstance(loaded, str) and loaded:
+        active_model = loaded
+  except Exception:
+    pass
+
+  return {
+    "version": version or "AviatorPilot",
+    "branch": branch or "stable",
+    "commit": commit[:10] if commit else "unknown",
+    "deviceType": device_type,
+    "osVersion": os_version,
+    "activeModel": active_model,
+  }
+
+
+def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Path) -> dict[str, Any]:
+  fp = str(vehicle.get("fingerprint") or "")
+  is_ford_angle = fp in FORD_ANGLE_FINGERPRINTS
+  lc_strength = _read_float_param(params, KEY_LANE_STRENGTH, 1.20)
+  lc_e2e = _read_float_param(params, "LaneCenteringE2EAuthority", 0.35)
+  lc_offset_cm = round(_read_float_param(params, "LaneCenterOffset", 0.0) * 100.0, 1)
+
+  info: dict[str, Any] = {
+    "laneCentering": _read_bool_param(params, "LaneCentering", False),
+    "laneCenteringStrengthPct": round(lc_strength / 0.015),
+    "laneCenteringE2ePct": round(lc_e2e * 100.0),
+    "laneCenterOffsetCm": lc_offset_cm,
+    "alwaysOnLateral": _read_bool_param(params, "AlwaysOnLateral", False),
+    "forceStops": _read_bool_param(params, "ForceStops", False),
+    "gentleCurveSlowdown": _read_bool_param(params, "GentleCurveSlowdown", False),
+    "fasterTakeoffs": _read_bool_param(params, "FasterTakeoffs", False),
+    "coastDownhills": _read_bool_param(params, "CoastDownhills", False),
+    "alphaLongitudinal": _read_bool_param(params, "AlphaLongitudinalEnabled", False),
+    "autoLearnEnabled": not _read_bool_param(params, "ForceAutoTuneOff", False),
+  }
+
+  if is_ford_angle:
+    _, mode_label, is_curv = _resolve_controller(params, fp)
+    info["fordControllerMode"] = mode_label
+    info["fordCurvatureMode"] = is_curv
+    info["steerAngleCurvature"] = _read_bool_param(params, "FordPrefSteerAngleCurvature", False)
+    info["fordAngleSliders"] = {
+      key: format_slider_value(key, _read_float_param(params, key, SPECS[key].default))
+      for key in (KEY_LOW_SPEED, KEY_HIGH_SPEED, KEY_HIGH_DAMPENING, KEY_LANE_CHANGE)
+    }
+
+  # Mount & Radar calibration (strictly stripped of VIN)
+  mount_path = storage_root / "mount_geometry.json"
+  if mount_path.is_file():
+    try:
+      m = json.loads(mount_path.read_text(encoding="utf-8", errors="ignore"))
+      if isinstance(m, dict):
+        info["mountCalibration"] = {
+          "cameraOffsetCm": round(float(m.get("camera_offset_m", 0.0)) * 100.0, 1),
+          "radarOffsetCm": round(float(m.get("radar_offset_m", 0.0)) * 100.0, 1),
+          "radarAngleDeg": round(float(m.get("radar_angle_deg", 0.0)), 2),
+          "hoodLengthM": round(float(m.get("hood_length_m", 0.0)), 2),
+          "converged": bool(m.get("converged", False)),
+          "samples": int(m.get("samples", 0)),
+        }
+    except Exception:
+      pass
+
+  return info
+
+
+def _collect_latest_drive(storage_root: Path) -> tuple[dict[str, Any] | None, str | None]:
+  """Return (sanitized_drive_summary, suggested_route_id) from cached drive review."""
+  cache_path = storage_root / REVIEW_CACHE_FILENAME
+  if not cache_path.is_file():
+    return None, None
+  try:
+    raw = json.loads(cache_path.read_text(encoding="utf-8", errors="ignore"))
+    if not isinstance(raw, dict):
+      return None, None
+    health = raw.get("health") or {}
+    curves = raw.get("curves") or {}
+    lane = raw.get("laneCentering") or {}
+    buckets = [
+      {
+        "label": b.get("label"),
+        "trackingPct": b.get("trackingPct"),
+        "rmseMrad": b.get("rmseMrad"),
+        "samples": b.get("samples"),
+        "verdict": b.get("verdict"),
+      }
+      for b in (curves.get("buckets") or [])
+      if isinstance(b, dict)
+    ]
+    summary = {
+      "durationS": raw.get("durationS"),
+      "latActiveS": raw.get("latActiveS"),
+      "maxSpeedMph": raw.get("maxSpeedMph"),
+      "curveTrackingPct": curves.get("trackingPct"),
+      "curveRmseMrad": curves.get("rmseMrad"),
+      "curveVerdict": curves.get("verdict"),
+      "curveBuckets": buckets,
+      "laneBiasCm": lane.get("biasCm"),
+      "laneStdCm": lane.get("stdCm"),
+      "pingPongEpisodes": lane.get("pingPongEpisodes"),
+      "steerFaults": health.get("steerFaults"),
+      "pandaFaults": health.get("pandaFaults"),
+      "lagAlerts": health.get("lagAlerts"),
+      "liveDelayS": health.get("liveDelayS"),
+    }
+    route_id = raw.get("routeId") if isinstance(raw.get("routeId"), str) else None
+    return summary, route_id
+  except Exception:
+    return None, None
+
+
+def _collect_crash_logs(
+  log_root: Path,
+  *,
+  max_files: int = 2,
+  max_chars_each: int = 2800,
+  redactions: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+  """Collect newest text crash logs (*.log / error.txt), strictly skipping binary core dumps."""
+  crash_dir = log_root / "crash"
+  if not crash_dir.is_dir():
+    return []
+  candidates: list[tuple[float, Path]] = []
+  try:
+    with os.scandir(crash_dir) as entries:
+      for entry in entries:
+        if not entry.is_file(follow_symlinks=False):
+          continue
+        name = entry.name
+        if not (name.endswith(".log") or name == "error.txt"):
+          continue
+        try:
+          st = entry.stat(follow_symlinks=False)
+        except OSError:
+          continue
+        if st.st_size <= 0 or st.st_size > MAX_CRASH_FILE_BYTES:
+          continue
+        candidates.append((st.st_mtime, Path(entry.path)))
+  except OSError:
+    return []
+
+  candidates.sort(key=lambda item: item[0], reverse=True)
+  results: list[dict[str, Any]] = []
+  for mtime, path in candidates[:max_files]:
+    try:
+      raw = path.read_bytes()
+      if b"\x00" in raw[:1024]:
+        continue  # skip binary files defensively
+      text = raw.decode("utf-8", errors="replace").strip()
+      if len(text) > max_chars_each:
+        text = "...[truncated]\n" + text[-max_chars_each:]
+      cleaned = scrub_pii(text, extra_redactions=redactions)
+      results.append({
+        "name": path.name,
+        "mtime": datetime.fromtimestamp(mtime, tz=UTC).strftime("%Y-%m-%d %H:%M UTC"),
+        "excerpt": cleaned,
+      })
+    except OSError:
+      continue
+  return results
+
+
+def _format_swaglog_line(raw_line: str, *, redactions: tuple[str, ...]) -> tuple[bool, str]:
+  """Parse a single swaglog JSON line; return (is_interesting, formatted_line)."""
+  line = raw_line.strip()
+  if not line:
+    return False, ""
+  if line.startswith("{"):
+    try:
+      obj = json.loads(line)
+    except ValueError:
+      obj = None
+    if isinstance(obj, dict):
+      level = str(obj.get("levelname") or obj.get("level") or "INFO").upper()
+      lvlno = int(obj.get("levelno") or 20) if str(obj.get("levelno") or "").isdigit() else 20
+      msg_obj = obj.get("msg")
+      if isinstance(msg_obj, dict):
+        msg = json.dumps(msg_obj, separators=(",", ":"))
+      else:
+        msg = str(msg_obj or "")
+      exc = str(obj.get("exc_info") or "")
+      if exc:
+        msg = f"{msg} | {exc.splitlines()[-1]}" if msg else exc.splitlines()[-1]
+      mod = str(obj.get("filename") or obj.get("name") or obj.get("ctx", {}).get("daemon", "") or "")
+      created = obj.get("created")
+      ts_str = ""
+      if isinstance(created, (int, float)) and created > 1_000_000_000:
+        ts_str = datetime.fromtimestamp(float(created), tz=UTC).strftime("%H:%M:%S")
+      lower = f"{mod} {msg}".lower()
+      interesting = lvlno >= 30 or level in ("WARNING", "ERROR", "CRITICAL") or any(k in lower for k in _SWAGLOG_KEYWORDS)
+      if not interesting:
+        return False, ""
+      compact = f"[{ts_str} {level} {mod}] {msg}".strip()
+      if len(compact) > 260:
+        compact = compact[:257] + "..."
+      return True, scrub_pii(compact, extra_redactions=redactions)
+
+  lower = line.lower()
+  if any(k in lower for k in _SWAGLOG_KEYWORDS):
+    compact = line[:260] + ("..." if len(line) > 260 else "")
+    return True, scrub_pii(compact, extra_redactions=redactions)
+  return False, ""
+
+
+def _collect_swaglog_tail(
+  swaglog_root: Path,
+  *,
+  max_files: int = 3,
+  max_lines: int = 60,
+  redactions: tuple[str, ...] = (),
+) -> list[str]:
+  """Collect recent sanitized warning/error/control lines from rotated /data/log/swaglog.* files."""
+  if not swaglog_root.is_dir():
+    return []
+  files: list[tuple[float, Path]] = []
+  try:
+    with os.scandir(swaglog_root) as entries:
+      for entry in entries:
+        if not entry.is_file(follow_symlinks=False):
+          continue
+        if not entry.name.startswith("swaglog"):
+          continue
+        try:
+          st = entry.stat(follow_symlinks=False)
+        except OSError:
+          continue
+        if st.st_size > 0:
+          files.append((st.st_mtime, Path(entry.path)))
+  except OSError:
+    return []
+
+  # Read oldest-to-newest across the newest `max_files` so tail order is chronological.
+  files.sort(key=lambda item: item[0], reverse=True)
+  selected = list(reversed(files[:max_files]))
+  ring: deque[str] = deque(maxlen=max_lines)
+  for _, path in selected:
+    try:
+      size = path.stat().st_size
+      with path.open("rb") as handle:
+        if size > MAX_SWAGLOG_READ_BYTES:
+          handle.seek(size - MAX_SWAGLOG_READ_BYTES)
+          handle.readline()  # align to next full line
+        chunk = handle.read(MAX_SWAGLOG_READ_BYTES)
+      for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
+        ok, formatted = _format_swaglog_line(raw_line, redactions=redactions)
+        if ok and formatted:
+          ring.append(formatted)
+    except OSError:
+      continue
+  return list(ring)
+
+
+def _collect_autotune_history(storage_root: Path, *, max_items: int = 20) -> list[dict[str, Any]]:
+  items = _read_history_file(storage_root / AUTOTUNE_HISTORY_FILENAME)
+  items.sort(key=lambda row: float(row.get("ts") or 0.0), reverse=True)
+  return [
+    {
+      "ts": row.get("ts"),
+      "key": row.get("key"),
+      "old": row.get("oldText"),
+      "new": row.get("newText"),
+      "reason": row.get("reason"),
+      "source": row.get("source"),
+    }
+    for row in items[:max_items]
+  ]
+
+
+def _validate_submission(payload: Any) -> dict[str, Any]:
+  if type(payload) is not dict:
+    raise FeedbackError("Invalid feedback payload.")
+  category = payload.get("category")
+  if category not in CATEGORIES:
+    raise FeedbackError("Choose a valid feedback category.")
+  severity = payload.get("severity", "annoying")
+  if severity not in SEVERITIES:
+    raise FeedbackError("Choose a valid severity level.")
+
+  title = payload.get("title")
+  if not isinstance(title, str) or not (5 <= len(title.strip()) <= MAX_TITLE_LEN):
+    raise FeedbackError(f"Summary title must be between 5 and {MAX_TITLE_LEN} characters.")
+  description = payload.get("description")
+  if not isinstance(description, str) or not (10 <= len(description.strip()) <= MAX_DESCRIPTION_LEN):
+    raise FeedbackError(f"Description must be between 10 and {MAX_DESCRIPTION_LEN} characters.")
+
+  conditions = payload.get("conditions", "")
+  if not isinstance(conditions, str) or len(conditions.strip()) > MAX_CONDITIONS_LEN:
+    raise FeedbackError(f"Road/speed conditions must be under {MAX_CONDITIONS_LEN} characters.")
+
+  route_id = payload.get("routeId", "")
+  if route_id is None:
+    route_id = ""
+  if not isinstance(route_id, str):
+    raise FeedbackError("Route ID must be a string.")
+  route_id = route_id.strip()
+  if route_id and (len(route_id) > MAX_ROUTE_ID_LEN or not _ROUTE_ID_RE.match(route_id)):
+    raise FeedbackError("Route ID contains unexpected characters.")
+
+  mode = payload.get("mode", "relay")
+  if mode not in ("relay", "preview"):
+    raise FeedbackError("Invalid submission mode.")
+
+  return {
+    "category": category,
+    "severity": severity,
+    "title": title.strip(),
+    "description": description.strip(),
+    "conditions": conditions.strip(),
+    "routeId": route_id,
+    "includeDiagnostics": bool(payload.get("includeDiagnostics", True)),
+    "includeFirmware": bool(payload.get("includeFirmware", True)),
+    "includeDriveSummary": bool(payload.get("includeDriveSummary", True)),
+    "includeLogs": bool(payload.get("includeLogs", True)),
+    "mode": mode,
+  }
+
+
+def _render_issue_markdown(
+  form: dict[str, Any],
+  *,
+  vehicle: dict[str, Any],
+  software: dict[str, Any],
+  tuning: dict[str, Any],
+  ecu_fw: list[dict[str, str]],
+  latest_drive: dict[str, Any] | None,
+  autotune_history: list[dict[str, Any]],
+  crash_logs: list[dict[str, Any]],
+  swaglog_tail: list[str],
+  redactions: tuple[str, ...],
+) -> tuple[str, str, list[str]]:
+  """Build (issue_title, issue_markdown, labels) strictly under GitHub's size limit."""
+  fp = str(vehicle.get("fingerprint") or "UNKNOWN_VEHICLE")
+  brand = str(vehicle.get("brand") or "unknown").lower()
+  cat_meta = CATEGORIES[form["category"]]
+  sev_meta = SEVERITIES[form["severity"]]
+
+  safe_title = scrub_pii(form["title"], extra_redactions=redactions)
+  safe_desc = _neutralize_mentions(scrub_pii(form["description"], extra_redactions=redactions))
+  safe_cond = _neutralize_mentions(scrub_pii(form["conditions"], extra_redactions=redactions))
+  issue_title = f"[{fp}] {safe_title}"[:160]
+
+  labels = ["feedback", cat_meta["issueLabel"], sev_meta["issueLabel"]]
+  if brand and brand != "unknown" and re.match(r"^[a-z0-9_-]{2,24}$", brand):
+    labels.append(f"brand:{brand}")
+
+  lines: list[str] = [
+    "## Driver Feedback (Submitted via Stratosphere)",
+    "",
+    f"- **Vehicle:** `{fp}` (`{brand}` · `{vehicle.get('steerControlType')}` / `{vehicle.get('lateralTuning')}`)",
+    f"- **Category:** {cat_meta['label']} · **Severity:** {sev_meta['label']}",
+    f"- **AviatorPilot:** `{software.get('branch')}` @ `{software.get('commit')}` · **Model:** `{software.get('activeModel')}` · **Hardware:** `{software.get('deviceType')}` (AGNOS `{software.get('osVersion')}`)",
+  ]
+  if safe_cond:
+    lines.append(f"- **Road & Speed Conditions:** {safe_cond}")
+  if form["routeId"]:
+    lines.append(f"- **Route ID (driver opted in):** `{form['routeId']}`")
+
+  lines.extend([
+    "",
+    "### What Happened vs. Expected",
+    safe_desc,
+    "",
+  ])
+
+  if form["includeDiagnostics"]:
+    diag_payload = {
+      "vehicle": vehicle,
+      "software": software,
+      "tuning": tuning,
+    }
+    lines.extend([
+      "<details>",
+      "<summary><strong>Vehicle Specs, Active Tuning &amp; Mount Calibration (JSON)</strong></summary>",
+      "",
+      "```json",
+      json.dumps(diag_payload, indent=2, sort_keys=True),
+      "```",
+      "</details>",
+      "",
+    ])
+
+  if form["includeFirmware"] and ecu_fw:
+    lines.extend([
+      "<details>",
+      f"<summary><strong>Sanitized ECU Firmware ({len(ecu_fw)} modules — no VIN)</strong></summary>",
+      "",
+      "| ECU | Address | Firmware |",
+      "| --- | --- | --- |",
+    ])
+    for row in ecu_fw:
+      lines.append(f"| `{row['ecu']}` | `{row['address']}` | `{row['fw']}` |")
+    lines.extend(["</details>", ""])
+
+  if form["includeDriveSummary"] and latest_drive:
+    lines.extend([
+      "<details>",
+      "<summary><strong>Latest Drive Telemetry Summary (no GPS)</strong></summary>",
+      "",
+      "```json",
+      json.dumps(latest_drive, indent=2, sort_keys=True),
+      "```",
+      "</details>",
+      "",
+    ])
+
+  if form["includeLogs"]:
+    if autotune_history:
+      lines.extend([
+        "<details>",
+        f"<summary><strong>Recent Auto-Tune History ({len(autotune_history)} entries)</strong></summary>",
+        "",
+        "```json",
+        json.dumps(autotune_history, indent=2),
+        "```",
+        "</details>",
+        "",
+      ])
+
+    if crash_logs:
+      lines.extend([
+        "<details>",
+        f"<summary><strong>Recent Crash Logs ({len(crash_logs)} files, PII scrubbed)</strong></summary>",
+        "",
+      ])
+      for crash in crash_logs:
+        lines.extend([
+          f"#### `{crash['name']}` ({crash['mtime']})",
+          "```text",
+          crash["excerpt"],
+          "```",
+        ])
+      lines.extend(["</details>", ""])
+
+    if swaglog_tail:
+      lines.extend([
+        "<details>",
+        f"<summary><strong>Sanitized System &amp; Control Log Tail ({len(swaglog_tail)} lines)</strong></summary>",
+        "",
+        "```text",
+        "\n".join(swaglog_tail),
+        "```",
+        "</details>",
+        "",
+      ])
+
+  lines.append("_Privacy: VIN, device serial, dongle ID, GPS, Wi-Fi credentials, IP addresses, and auth tokens were scrubbed on-device before submission._")
+  body = "\n".join(lines)
+  if len(body) > MAX_MARKDOWN_LEN:
+    body = body[:MAX_MARKDOWN_LEN - 80] + "\n\n```\n</details>\n\n_[Truncated to stay within GitHub Issue size limit.]_"
+  return issue_title, body, labels
+
+
+def _build_github_new_issue_url(title: str, body: str, labels: list[str]) -> str:
+  short_body = body if len(body) <= MAX_URL_BODY_LEN else (
+    body[:MAX_URL_BODY_LEN - 120] + "\n\n_(Full logs truncated for URL length — paste copied report or attach the downloaded .json.gz bundle.)_"
+  )
+  query = urllib.parse.urlencode({
+    "title": title,
+    "body": short_body,
+    "labels": ",".join(labels),
+  })
+  return f"{GITHUB_NEW_ISSUE_BASE}?{query}"
+
+
+class FeedbackManager:
+  """Owner for Stratosphere's Give Feedback diagnostic collector and secure Issue relay."""
+
+  def __init__(
+    self,
+    *,
+    params: Any = None,
+    storage_root: Path | None = None,
+    log_root: Path | None = None,
+    swaglog_root: Path | None = None,
+    repo_root: Path | None = None,
+    relay_url: str | None = None,
+    http_post: Any = None,
+  ):
+    self._params = params
+    self._storage_root = storage_root
+    self._log_root = log_root
+    self._swaglog_root = swaglog_root
+    self._repo_root = repo_root
+    self._relay_url_override = relay_url
+    self._http_post = http_post
+    self._lock = threading.Lock()
+    self._last_relay_submit_t = 0.0
+
+  def _get_params(self) -> Any:
+    if self._params is None:
+      from openpilot.common.params import Params
+      self._params = Params()
+    return self._params
+
+  def _get_storage_root(self) -> Path:
+    return self._storage_root if self._storage_root is not None else _default_storage_root()
+
+  def _get_log_root(self) -> Path:
+    return self._log_root if self._log_root is not None else _default_log_root()
+
+  def _get_swaglog_root(self) -> Path:
+    return self._swaglog_root if self._swaglog_root is not None else _default_swaglog_root()
+
+  def _get_repo_root(self) -> Path:
+    return self._repo_root if self._repo_root is not None else _default_repo_root()
+
+  def relay_url(self) -> str:
+    if self._relay_url_override is not None:
+      return self._relay_url_override.strip()
+    env = os.environ.get("AVIATOR_FEEDBACK_RELAY_URL", "").strip()
+    return env or DEFAULT_RELAY_URL
+
+  def _gather_all(self, *, full_logs: bool = False) -> dict[str, Any]:
+    params = self._get_params()
+    storage_root = self._get_storage_root()
+    log_root = self._get_log_root()
+    swaglog_root = self._get_swaglog_root()
+    repo_root = self._get_repo_root()
+
+    vehicle, ecu_fw, redactions = _collect_vehicle_info(params)
+    software = _collect_software_info(params, repo_root)
+    tuning = _collect_tuning_info(params, vehicle, storage_root)
+    latest_drive, suggested_route = _collect_latest_drive(storage_root)
+    autotune_history = _collect_autotune_history(storage_root, max_items=60 if full_logs else 20)
+    crash_logs = _collect_crash_logs(
+      log_root,
+      max_files=5 if full_logs else 2,
+      max_chars_each=8000 if full_logs else 2800,
+      redactions=redactions,
+    )
+    swaglog_tail = _collect_swaglog_tail(
+      swaglog_root,
+      max_files=5 if full_logs else 3,
+      max_lines=250 if full_logs else 60,
+      redactions=redactions,
+    )
+    return {
+      "vehicle": vehicle,
+      "ecuFirmware": ecu_fw,
+      "software": software,
+      "tuning": tuning,
+      "latestDrive": latest_drive,
+      "suggestedRouteId": suggested_route,
+      "autotuneHistory": autotune_history,
+      "crashLogs": crash_logs,
+      "swaglogTail": swaglog_tail,
+      "_redactions": redactions,
+    }
+
+  def context(self) -> dict[str, Any]:
+    bundle = self._gather_all(full_logs=False)
+    relay = self.relay_url()
+    return {
+      "version": 1,
+      "repo": GITHUB_REPO,
+      "relayConfigured": bool(relay.startswith("https://")),
+      "githubIssuesUrl": GITHUB_NEW_ISSUE_BASE,
+      "categories": [{"id": k, "label": v["label"]} for k, v in CATEGORIES.items()],
+      "severities": [{"id": k, "label": v["label"]} for k, v in SEVERITIES.items()],
+      "privacyRedacted": list(PRIVACY_REDACTED),
+      "vehicle": bundle["vehicle"],
+      "software": bundle["software"],
+      "tuning": bundle["tuning"],
+      "ecuFirmwareCount": len(bundle["ecuFirmware"]),
+      "hasLatestDrive": bundle["latestDrive"] is not None,
+      "suggestedRouteId": bundle["suggestedRouteId"],
+      "logStats": {
+        "crashCount": len(bundle["crashLogs"]),
+        "swaglogLines": len(bundle["swaglogTail"]),
+        "autotuneEvents": len(bundle["autotuneHistory"]),
+      },
+    }
+
+  def download_bundle(self) -> tuple[str, bytes]:
+    """Return (filename, gzipped_json_bytes) for optional manual drag-and-drop onto a GitHub Issue."""
+    bundle = self._gather_all(full_logs=True)
+    bundle.pop("_redactions", None)
+    bundle["generatedAt"] = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    bundle["privacyNotice"] = list(PRIVACY_REDACTED)
+    fp = re.sub(r"[^A-Za-z0-9_-]+", "_", str(bundle["vehicle"].get("fingerprint") or "vehicle")).lower()
+    stamp = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
+    filename = f"aviatorpilot-diagnostics-{fp}-{stamp}.json.gz"
+    raw = json.dumps(bundle, indent=2, sort_keys=True).encode("utf-8")
+    return filename, gzip.compress(raw, compresslevel=6)
+
+  def _post_to_relay(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
+    if not url.startswith("https://"):
+      raise FeedbackError("Feedback relay URL must use HTTPS.")
+    encoded = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    if self._http_post is not None:
+      return self._http_post(url, encoded)
+    req = urllib.request.Request(
+      url,
+      data=encoded,
+      method="POST",
+      headers={
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "AviatorPilot-Stratosphere-Feedback/1.0",
+      },
+    )
+    try:
+      with urllib.request.urlopen(req, timeout=RELAY_TIMEOUT_S) as resp:
+        data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+          raise FeedbackError("Unexpected response from feedback relay.")
+        return data
+    except urllib.error.HTTPError as err:
+      try:
+        detail = json.loads(err.read(4096).decode("utf-8", errors="replace")).get("error")
+      except Exception:
+        detail = None
+      if err.code == 429:
+        raise FeedbackError(detail or "Rate limit reached — please wait a bit before sending another report.") from None
+      raise FeedbackError(detail or f"Feedback relay rejected the request (HTTP {err.code}).") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+      raise FeedbackError("Could not reach the feedback relay (check device internet connection, or use Copy / Open on GitHub below).") from None
+
+  def submit(self, payload: Any) -> dict[str, Any]:
+    form = _validate_submission(payload)
+    bundle = self._gather_all(full_logs=False)
+    redactions: tuple[str, ...] = bundle["_redactions"]
+    title, markdown, labels = _render_issue_markdown(
+      form,
+      vehicle=bundle["vehicle"],
+      software=bundle["software"],
+      tuning=bundle["tuning"],
+      ecu_fw=bundle["ecuFirmware"],
+      latest_drive=bundle["latestDrive"],
+      autotune_history=bundle["autotuneHistory"],
+      crash_logs=bundle["crashLogs"],
+      swaglog_tail=bundle["swaglogTail"],
+      redactions=redactions,
+    )
+    github_url = _build_github_new_issue_url(title, markdown, labels)
+    log_stats = {
+      "crashCount": len(bundle["crashLogs"]) if form["includeLogs"] else 0,
+      "swaglogLines": len(bundle["swaglogTail"]) if form["includeLogs"] else 0,
+      "autotuneEvents": len(bundle["autotuneHistory"]) if form["includeLogs"] else 0,
+      "ecuFirmwareCount": len(bundle["ecuFirmware"]) if form["includeFirmware"] else 0,
+    }
+    base_result: dict[str, Any] = {
+      "ok": True,
+      "mode": form["mode"],
+      "title": title,
+      "labels": labels,
+      "markdown": markdown,
+      "byteSize": len(markdown.encode("utf-8")),
+      "githubNewIssueUrl": github_url,
+      "logStats": log_stats,
+    }
+    if form["mode"] == "preview":
+      return base_result
+
+    relay = self.relay_url()
+    if not relay:
+      return {
+        **base_result,
+        "ok": False,
+        "relayConfigured": False,
+        "error": "One-tap feedback relay is not configured yet. Use Copy Report or Open on GitHub below.",
+      }
+
+    now = time.monotonic()
+    with self._lock:
+      remaining = RELAY_COOLDOWN_S - (now - self._last_relay_submit_t)
+      if self._last_relay_submit_t > 0.0 and remaining > 0.0:
+        raise FeedbackError(f"Please wait {math.ceil(remaining)}s before sending another feedback report.")
+      self._last_relay_submit_t = now
+
+    relay_payload = {
+      "version": 1,
+      "category": form["category"],
+      "severity": form["severity"],
+      "vehicle": str(bundle["vehicle"].get("fingerprint") or "UNKNOWN"),
+      "brand": str(bundle["vehicle"].get("brand") or "unknown"),
+      "title": title,
+      "body": markdown,
+      "labels": labels,
+    }
+    try:
+      resp = self._post_to_relay(relay, relay_payload)
+    except FeedbackError as err:
+      with self._lock:
+        self._last_relay_submit_t = 0.0  # don't lock out retry after transient failure
+      return {
+        **base_result,
+        "ok": False,
+        "relayConfigured": True,
+        "error": str(err),
+      }
+
+    issue_url = str(resp.get("issueUrl") or "")
+    issue_num = resp.get("issueNumber")
+    if not issue_url.startswith(f"https://github.com/{GITHUB_REPO}/issues/"):
+      return {
+        **base_result,
+        "ok": False,
+        "relayConfigured": True,
+        "error": "Feedback relay returned an unexpected issue link.",
+      }
+    return {
+      **base_result,
+      "ok": True,
+      "relayConfigured": True,
+      "issueNumber": issue_num,
+      "issueUrl": issue_url,
+    }

@@ -179,6 +179,13 @@
       "availability": "local-only"
     },
     {
+      "name": "Give Feedback",
+      "path": "/feedback",
+      "icon": "bi-chat-square-text",
+      "description": "Send car-specific driving feedback with sanitized vehicle diagnostics and logs",
+      "availability": "local-only"
+    },
+    {
       "name": "StarPort",
       "path": "/starport",
       "icon": "bi-phone",

@@ -1,0 +1,63 @@
+name: Vehicle Driving Feedback & Diagnostics
+description: Share car-specific steering, braking, lane-centering, or bug feedback to help tune AviatorPilot.
+title: "[VEHICLE_FINGERPRINT] "
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tip: You can submit this automatically (with sanitized vehicle specs, ECU firmware, tuning sliders, and logs pre-attached) directly from **Stratosphere → Give Feedback** on your comma device!
+  - type: input
+    id: vehicle
+    attributes:
+      label: Vehicle (Year / Make / Model / Fingerprint)
+      placeholder: e.g. 2022 Ford F-150 (FORD_F_150_MK14)
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Steering & Curves
+        - Braking & Gas
+        - Lane Centering
+        - Driving Model
+        - Bug / Crash
+        - UI & Stratosphere
+        - Car / EPS Support
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - Minor tweak
+        - Annoying
+        - Major issue
+        - Safety concern
+    validations:
+      required: true
+  - type: input
+    id: conditions
+    attributes:
+      label: Road & Speed Conditions
+      placeholder: e.g. 55 mph suburban sweeper, faded right lane line, dry pavement
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened vs. What You Expected
+      description: Be specific about speed, curve sharpness, braking timing, or alerts.
+    validations:
+      required: true
+  - type: input
+    id: route_id
+    attributes:
+      label: Comma Connect Route ID (Optional)
+      placeholder: e.g. 0000000a--6cceebcf41
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics & Sanitized Logs (Paste from Stratosphere or drag-and-drop .json.gz bundle)
+      description: Please remove any VINs, emails, or personal info if pasting manually. Stratosphere scrubs these automatically.

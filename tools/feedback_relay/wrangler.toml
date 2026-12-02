@@ -1,0 +1,11 @@
+name = "aviatorpilot-feedback-relay"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+GITHUB_REPO = "DuskyProjects/AviatorPilot"
+
+# Optional durable rate-limit KV namespace (recommended for high volume):
+# [[kv_namespaces]]
+# binding = "RATE_LIMIT_KV"
+# id = "<your-kv-namespace-id>"
