@@ -410,18 +410,46 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
   def test_universal_ford_angle_live_autotune_and_ui_learning_toggle(self):
     from unittest.mock import patch
     from opendbc.can import CANPacker
-    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car import Bus, gen_empty_fingerprint, structs
     from opendbc.car.ford.fordcan import CanBus
     from opendbc.car.ford.interface import CarInterface as FordInterface
     from opendbc.car.ford.values import CAR as FORD_CAR, DBC as FORD_DBC, FORD_ANGLE_CARS
     from opendbc.bluepilot_lateral.core.carcontroller_ext import InputTracker, SharedLateralState
+    from opendbc.bluepilot_lateral.host_types import LateralInputs
+    from opendbc.bluepilot_lateral.hosts.starpilot.lateral import FrameInputs
     from opendbc.bluepilot_lateral.hosts.starpilot.safety_param import bp_safety_param, init_ford_safety_param_starpilot
-    from opendbc.car.ford.tests.test_bluepilot_lateral import StraightRoadInputs, STARTUP, settings
     from openpilot.starpilot.car.ford.aviator_autotune import KEY_LOW_SPEED
     from openpilot.starpilot.car.ford.bluepilot import BluePilotInputs, FordBluePilotController, is_ford_angle_car
     from openpilot.starpilot.car.ford.controller_selection import FordController
     from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
     from openpilot.starpilot.ui.controller_feature import ControllerFeature
+
+    def make_frame_inputs(v_ego: float, curvature: float) -> FrameInputs:
+      xs = [float(i) for i in range(33)]
+      li = LateralInputs(
+        valid=True,
+        pathYawRate=[curvature * v_ego] * 33,
+        pathX=xs,
+        pathY=[0.0] * 33,
+        laneLineLeftX=xs,
+        laneLineLeftY=[-1.8] * 33,
+        laneLineRightX=xs,
+        laneLineRightY=[1.8] * 33,
+        laneLineProbs=[0.0, 0.9, 0.9, 0.0],
+        laneLineStds=[0.1, 0.1, 0.1, 0.1],
+        steerRatio=16.7,
+        stiffnessFactor=1.0,
+        roll=0.0,
+        angleOffsetDeg=0.0,
+        lateralDelay=0.25,
+      )
+      return FrameInputs(
+        lateralInputs=li,
+        params=[
+          FrameInputs.Param("disable_BP_lat_UI", b"0"),
+          FrameInputs.Param("FordPrefLateralControl", b"1"),
+        ],
+      )
 
     # 1. FORD_ANGLE_CARS includes all 14 angle/curvature Fords and strictly excludes Transit MK5 (LKA_STEERING)
     self.assertEqual(len(FORD_ANGLE_CARS), 14)
@@ -430,12 +458,13 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       self.assertIn(model, FORD_ANGLE_CARS)
 
     fp = gen_empty_fingerprint()
+    startup_on = {"disable_BP_lat_UI": "0", "FordPrefSteerAngleCurvature": "0"}
 
     # 2. StarPilot Controller live auto-tuning adapts on non-CD6 Ford (Mach-E) and ignores non-Nexteer 0x082 current
     cp_me = FordInterface.get_params(FORD_CAR.FORD_MUSTANG_MACH_E_MK1, fp, [], False, False, False)
-    init_ford_safety_param_starpilot(cp_me, STARTUP["on"])
+    init_ford_safety_param_starpilot(cp_me, startup_on)
     inputs_me = InputTracker(cp_me, bp_safety_param(cp_me))
-    inputs_me.update(StraightRoadInputs(settings(STARTUP["on"], True)).update().lateralInputs)
+    inputs_me.update(make_frame_inputs(14.0, 0.004).lateralInputs)
     ctrl_me = StarPilotFordController(cp_me, inputs_me, SharedLateralState())
     ctrl_me.update_angle_params(None)
     self.assertIsNotNone(ctrl_me.autotuner)
@@ -457,8 +486,8 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
 
     # 3. BluePilot Angle mode live auto-tuning adapts on C2 Ford (Escape MK4) and syncs directly to LateralAngleExt
     cp_esc = FordInterface.get_params(FORD_CAR.FORD_ESCAPE_MK4, fp, [], False, False, False)
-    init_ford_safety_param_starpilot(cp_esc, STARTUP["on"])
-    packer_esc = CANPacker(FORD_DBC[FORD_CAR.FORD_ESCAPE_MK4]["pt"])
+    init_ford_safety_param_starpilot(cp_esc, startup_on)
+    packer_esc = CANPacker(FORD_DBC[FORD_CAR.FORD_ESCAPE_MK4][Bus.pt])
     source_esc = SimpleNamespace(
       controller_choice=FordController.BLUEPILOT_ANGLE,
       current_inputs_valid=True,
@@ -469,16 +498,15 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       aviator_autotuner=None,
     )
     bp_esc = FordBluePilotController(cp_esc, packer_esc, CanBus(cp_esc), source_esc)
-    road_esc = StraightRoadInputs(settings(STARTUP["on"], True))
-    road_esc.curvature = 0.004
+    frame_in = make_frame_inputs(14.0, 0.004)
     cs_esc_out = structs.CarState.new_message(canValid=True, vEgo=14.0, vEgoRaw=14.0, yawRate=-0.0032 * 14.0)
     CS_esc = SimpleNamespace(out=cs_esc_out.as_reader(), lat_ctl_lim_stat=0, eps_current_amps=55.0)
     cc_esc = structs.CarControl.new_message(enabled=True, latActive=True)
     cc_esc.actuators.curvature = 0.004
     for frame in range(0, 500, 5):  # 5.0 s @ 20 Hz
-      bp_esc.update(road_esc.update(), frame)
+      bp_esc.update(frame_in, frame)
       bp_esc.step_lateral(cc_esc.as_reader(), CS_esc, cc_esc.as_reader().actuators, 0.0)
-    bp_esc.update(road_esc.update(), 500)
+    bp_esc.update(frame_in, 500)
     self.assertIs(source_esc.aviator_autotuner, bp_esc._bp_angle_autotuner)
     self.assertGreater(bp_esc._bp_angle_autotuner.get_targets()[KEY_LOW_SPEED], 1.0)
     self.assertGreater(bp_esc.angle.low_speed_curv_factor, 1.0)
