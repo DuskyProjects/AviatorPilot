@@ -393,8 +393,7 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       out=cs_msg.as_reader(),
       buttons_stock_values={"CcAslButtnCnclResPress": 0},
       acc_tja_status_stock_values={"Tja_D_Stat": 0},
-      acc_tja_status_stock_values_valid=False,
-      ipma_lkas_status_stock_values={},
+      lkas_status_stock_values={},
     )
     cc_f150.frame = 0
     cc_f150.update(cc_msg.as_reader(), CS_f150, 0)
