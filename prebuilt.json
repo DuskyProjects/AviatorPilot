@@ -1,5 +1,4 @@
 {
-  "protected_inventory_sha256": "df1a4a37156d1be960a300cffab58b6bb20621a276b9e13dc46cc191643d389d",
   "schema_version": 1,
-  "source_sha256": "87a5c46e1e371598b89396c4313c2f5fc1e3ac9980a6e45cdb816d8a72b8179e"
+  "protected_inventory_sha256": "87a5c46e1e371598b89396c4313c2f5fc1e3ac9980a6e45cdb816d8a72b8179e"
 }
