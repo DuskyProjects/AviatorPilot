@@ -1352,3 +1352,20 @@ class TestUniversalCurbGuard(unittest.TestCase):
     universal = TestCurvePositionFeedback.run_fresh(LaneCenteringController(highway_center_damping=0.45), source, 300, following=False)
     self.assertGreater(baseline.correction, 0.)
     self.assertAlmostEqual(universal.correction / baseline.correction, 0.55, places=4)
+
+  def test_highway_center_damping_releases_at_22cm_and_in_freeway_curves(self):
+    # At 23 cm straightaway displacement, damping has released to full 100% authority
+    drift_src = observation(model(left=-1.57, right=2.03), base_curvature=0., measured_curvature=0.,
+                            speed_mps=29., lateral_delay_s=.42)
+    drift_base = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), drift_src, 150, following=False)
+    drift_hwy = TestCurvePositionFeedback.run_fresh(LaneCenteringController(highway_center_damping=0.45), drift_src, 150, following=False)
+    self.assertGreater(drift_base.correction, 0.)
+    self.assertAlmostEqual(drift_hwy.correction / drift_base.correction, 1.0, places=4)
+
+    # In a 65 mph freeway curve (base=-0.0010), 15 cm inside-corner offset gets full 100% outward authority
+    curve_src = observation(model(left=-1.65, right=1.95), base_curvature=-0.0010, measured_curvature=-0.0010,
+                            speed_mps=29., lateral_delay_s=.42)
+    curve_base = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), curve_src, 150, following=False)
+    curve_hwy = TestCurvePositionFeedback.run_fresh(LaneCenteringController(highway_center_damping=0.45), curve_src, 150, following=False)
+    self.assertGreater(curve_base.correction, 0.)
+    self.assertAlmostEqual(curve_hwy.correction / curve_base.correction, 1.0, places=4)

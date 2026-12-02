@@ -552,8 +552,9 @@ class LaneCenteringController:
             self._position_trim = clip_scalar(self._position_trim + rate * dt, -limit, limit)
           if self._highway_center_damping > 0.0 and self._tracker.side is None:
             highway = clip_scalar((speed - 18.0) / 3.0, 0.0, 1.0)
-            centered = clip_scalar((0.32 - abs(position_error)) / 0.14, 0.0, 1.0)
-            target *= 1.0 - self._highway_center_damping * highway * centered
+            centered = clip_scalar((0.22 - abs(position_error)) / 0.08, 0.0, 1.0)
+            straight = clip_scalar((0.0009 - abs(base)) / 0.0004, 0.0, 1.0)
+            target *= 1.0 - self._highway_center_damping * highway * centered * straight
           target = clip_scalar(target + self._position_trim / speed / speed, -MAX_CORRECTION, MAX_CORRECTION)
         else:
           self._position_trim = 0.

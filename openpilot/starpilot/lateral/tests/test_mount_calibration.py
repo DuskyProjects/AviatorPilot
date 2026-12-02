@@ -254,6 +254,56 @@ class TestMountCalibration(unittest.TestCase):
     self.assertFalse(cleared['hasData'])
     self.assertEqual(cleared['cameraMount']['samples'], 0)
 
+  def test_radard_mount_helper_uses_bias_free_curvature_yaw_when_can_yaw_biased(self):
+    # Reproduces Aviator CAN Yaw_Data_FD1 -0.010 rad/s zero-offset bias: straight driving
+    # has cs.yawRate = -0.010 rad/s (> 0.005 gate) while controlsState.curvature = 0.0.
+    from types import SimpleNamespace
+    try:
+      from openpilot.selfdrive.controls.radard import RadarD
+    except ImportError:
+      self.skipTest('radard requires numpy/cereal runtime')
+
+    learner = MountGeometryLearner(fingerprint='LINCOLN_AVIATOR_MK2', path=self.path, async_save=False)
+    rd = object.__new__(RadarD)
+    rd.mount_learner = learner
+    rd.ready = True
+    rd.radar_state = None
+    rd.tracks = {}
+
+    class FakeSM:
+      def __init__(self, data):
+        self._data = data
+        self.updated = {'extrinsicsCalibration': False}
+        self.seen = {k: True for k in data}
+      def __getitem__(self, k):
+        return self._data[k]
+
+    lane_l = SimpleNamespace(y=[-1.84])
+    lane_r = SimpleNamespace(y=[1.76])
+    md = SimpleNamespace(
+      leadsV3=[],
+      orientationRate=SimpleNamespace(z=[0.0]),
+      laneLines=[SimpleNamespace(y=[0.0]), lane_l, lane_r],
+      laneLineProbs=[0.0, 0.95, 0.95],
+      laneLineStds=[0.0, 0.08, 0.08],
+      meta=SimpleNamespace(laneChangeState='off'),
+    )
+    cs = SimpleNamespace(
+      canValid=True, canTimeout=False, vEgo=26.0, steeringAngleDeg=0.1,
+      yawRate=-0.0102,  # biased CAN yaw sensor that previously rejected 100% of straight roads
+      steeringPressed=False, leftBlinker=False, rightBlinker=False,
+      gasPressed=False, brakePressed=False,
+    )
+    sm = FakeSM({
+      'carState': cs,
+      'modelV2': md,
+      'carControl': SimpleNamespace(latActive=False),
+      'controlsState': SimpleNamespace(curvature=0.0),
+    })
+    learner._last_camera_y_s = -1e9
+    rd._update_mount_geometry(sm)
+    self.assertEqual(learner.geometry.camera_y_samples, 1)
+
 
 if __name__ == '__main__':
   unittest.main()

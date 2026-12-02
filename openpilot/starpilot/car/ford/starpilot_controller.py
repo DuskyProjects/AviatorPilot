@@ -858,6 +858,7 @@ class StarPilotFordController:
         or bool(_in_hard_sat)
         or bool(self.bp_angle_rate_limited)
         or bool(self.shared.bp_curvature_deviation_limited)
+        or bool(self.nextgen is not None and self.use_nextgen_control and self.nextgen.last_hunt_intensity > 0.1)
         or abs(float(CS.out.steeringTorque)) >= 1.0
         or (30.0 <= abs_amps < 135.0)
         or abs(float(CS.out.aEgo)) >= 2.0

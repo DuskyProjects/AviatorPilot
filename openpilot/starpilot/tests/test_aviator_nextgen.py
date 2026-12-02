@@ -142,6 +142,26 @@ class TestAviatorNextGenControl(unittest.TestCase):
     self.assertGreater(damper.hunt_intensity, 0.85)
     self.assertLess(peak_out_late, 0.00028)  # >= 30% peak attenuation
 
+    # 4. Gentle highway bend (road_kappa_max = 0.00030 > 0.00018): must NEVER arm damper or starve drift recovery
+    damper.reset()
+    for step in range(1500):
+      t = step * 0.01
+      cmd = 0.00045 * math.sin(2.0 * math.pi * 0.20 * t)
+      out = damper.update(cmd, 29.0, road_kappa_max=0.00030, enabled=True)
+      self.assertEqual(out, cmd)
+    self.assertEqual(damper.hunt_intensity, 0.0)
+
+    # 5. Highway Smith relative authority tapers tighter at 70 mph while staying full in city turns
+    sp_city = AviatorSmithPredictor(dt=0.01)
+    sp_hwy = AviatorSmithPredictor(dt=0.01)
+    for _ in range(400):
+      t_city = sp_city.update(0.0020, 0.0010, v_ego=15.0, lateral_delay_s=0.44, clean=True)
+      sp_city.record_applied(0.0020 + t_city)
+      t_hwy = sp_hwy.update(0.0020, 0.0010, v_ego=31.0, lateral_delay_s=0.44, clean=True)
+      sp_hwy.record_applied(0.0020 + t_hwy)
+    self.assertGreater(t_city, 0.0020 * 0.22)
+    self.assertLessEqual(t_hwy, 0.0020 * sp_hwy.config.smith_max_rel_corr_hwy + 1e-9)
+
   def test_c3_clothoid_rate_stays_inside_panda_100hz_bounds_including_driver_press(self):
     ng = AviatorNextGenLateral(dt=0.01)
     v = 18.0

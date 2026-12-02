@@ -398,6 +398,15 @@ class RadarD:
       md = sm['modelV2']
       if not (cs.canValid and not cs.canTimeout and self.ready):
         return
+      # Prefer bias-free pinion/IMU-calibrated yaw rate over raw CAN cs.yawRate (some vehicles
+      # have a ~0.01 rad/s CAN yaw zero-offset that would reject straight roads and skew learning).
+      yaw_rate = float(cs.yawRate)
+      if 'controlsState' in sm.seen and sm.seen['controlsState']:
+        curv = float(sm['controlsState'].curvature)
+        if math.isfinite(curv) and math.isfinite(cs.vEgo):
+          yaw_rate = -curv * float(cs.vEgo)
+      elif len(md.orientationRate.z) > 0 and math.isfinite(md.orientationRate.z[0]):
+        yaw_rate = float(md.orientationRate.z[0])
       if self.radar_state is not None and len(md.leadsV3) > 0:
         l1 = self.radar_state.leadOne
         ml = md.leadsV3[0]
@@ -407,7 +416,7 @@ class RadarD:
           learner.observe_radar_vision_lead(
             v_ego=float(cs.vEgo),
             steering_angle_deg=float(cs.steeringAngleDeg),
-            yaw_rate=float(cs.yawRate),
+            yaw_rate=yaw_rate,
             raw_radar_d_rel=float(l1.dRel),
             raw_radar_y_rel=float(raw_y),
             v_lead=float(l1.vLead),
@@ -429,7 +438,7 @@ class RadarD:
             steering_pressed=bool(cs.steeringPressed),
             v_ego=float(cs.vEgo),
             steering_angle_deg=float(cs.steeringAngleDeg),
-            yaw_rate=float(cs.yawRate),
+            yaw_rate=yaw_rate,
             left_blinker=bool(cs.leftBlinker),
             right_blinker=bool(cs.rightBlinker),
             lane_change_active=lc_active,
@@ -491,10 +500,10 @@ def main() -> None:
   cloudlog.info("radard got CarParams")
 
   # *** setup messaging
-  sm = messaging.SubMaster(['modelV2', 'carState', 'radarTracks', 'carControl', 'extrinsicsCalibration'],
+  sm = messaging.SubMaster(['modelV2', 'carState', 'radarTracks', 'carControl', 'controlsState', 'extrinsicsCalibration'],
                            poll='modelV2',
-                           ignore_alive=['carControl', 'extrinsicsCalibration'],
-                           ignore_valid=['carControl', 'extrinsicsCalibration'])
+                           ignore_alive=['carControl', 'controlsState', 'extrinsicsCalibration'],
+                           ignore_valid=['carControl', 'controlsState', 'extrinsicsCalibration'])
   adjacent_enabled = feature_enabled(params, CP, 'conditional', os.environ) and 'REPLAY' not in os.environ
   pm = messaging.PubMaster(['radarState', 'starpilotRadarState'] if adjacent_enabled else ['radarState'])
 

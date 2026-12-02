@@ -97,22 +97,25 @@ class AviatorPlantConfig:
   high-dead-time regimes across +-120 ms delay x +-25% gain uncertainty.
   """
   # Speed-scheduled FOPDT plant model breakpoints (m/s): 13, 22, 34, 49, 67 mph
+  # Highway dead-time/tau tuned to Drive 12 real 0.43-0.46 s lateralDelay so Smith does not
+  # mistake normal highway rack lag for curve understeer.
   speed_bp_mps: tuple[float, ...] = (6.0, 10.0, 15.0, 22.0, 30.0)
-  dead_time_s: tuple[float, ...] = (0.24, 0.22, 0.22, 0.20, 0.18)
-  tau_s: tuple[float, ...] = (0.20, 0.18, 0.18, 0.20, 0.20)
+  dead_time_s: tuple[float, ...] = (0.25, 0.23, 0.22, 0.22, 0.21)
+  tau_s: tuple[float, ...] = (0.20, 0.18, 0.18, 0.21, 0.22)
   # Blend weight on live lagd lateralDelay (clamped within +-0.08 s of nominal schedule)
   lagd_blend: float = 0.35
   lagd_max_dev_s: float = 0.08
 
   # Filtered Smith Predictor gains & safety envelope
-  smith_kp: float = 0.45
+  smith_kp: float = 0.34
   smith_ki: float = 1.10
-  smith_tau_r: float = 0.36           # Robustness filter F_r(s) time constant (s)
+  smith_tau_r: float = 0.42           # Robustness filter F_r(s) time constant (s)
   smith_tau_leak_curve_s: float = 12.0  # Near-zero steady-state error in curves
   smith_tau_leak_straight_s: float = 0.6
   smith_tau_leak_unclean_s: float = 0.45
   smith_max_abs_corr: float = 0.0014  # rad/m hard ceiling
-  smith_max_rel_corr: float = 0.28    # max +-28% of |kappa_cmd| in clean curves
+  smith_max_rel_corr: float = 0.28    # max +-28% of |kappa_cmd| in city/mid-speed curves
+  smith_max_rel_corr_hwy: float = 0.16  # tighter +-16% cap at 60-70 mph (base gain is already ~98.5%)
   smith_straight_floor: float = 0.0   # strictly 0 on dead straights (zero interference with LaneCentering)
   smith_max_dist_est: float = 0.0022
   smith_min_speed_mps: float = 5.5    # Active down to ~12.3 mph to eliminate low-speed city corner understeer
@@ -137,17 +140,20 @@ class AviatorPlantConfig:
   # lane-centering phase margin; blend smoothly down to residual_lead_scale only during active preview.
   residual_lead_scale: float = 0.35
 
-  # Road-curvature-aware 0.20 Hz straightaway ping-pong damper
+  # Road-curvature-aware 0.20 Hz straightaway ping-pong damper.
+  # Strictly scoped to true dead-straight roads (<=0.18 mrad/m) now that AngleSmoother +
+  # highway_center_damping handle normal highway calm, so gentle highway bends & right-crown
+  # drift recoveries keep 100% steering authority.
   damper_min_speed_mps: float = 13.0
-  damper_max_road_kappa: float = 0.00060
-  damper_max_cmd_kappa: float = 0.00150
+  damper_max_road_kappa: float = 0.00018
+  damper_max_cmd_kappa: float = 0.00120
   damper_dc_tau_s: float = 10.0
-  damper_peak_thresh: float = 0.00008
-  damper_window_s: float = 14.0
+  damper_peak_thresh: float = 0.00014
+  damper_window_s: float = 13.0
   damper_min_spacing_s: float = 0.50
-  damper_max_atten: float = 0.45      # attenuates 0.20 Hz AC gain while boosting phase-lead damping
-  damper_extra_lead_s: float = 0.16   # extra phase-lead during active straightaway hunting (+18 deg @ 0.20 Hz)
-  damper_decay_tau_s: float = 4.0
+  damper_max_atten: float = 0.38      # tames true dead-straight 0.20 Hz hunting without starving curves
+  damper_extra_lead_s: float = 0.16   # extra phase-lead ONLY during verified dead-straight hunting
+  damper_decay_tau_s: float = 3.0
 
   # Multi-channel 0x3D3 c3 (LatCtlCurv_NoRate_Actl) clothoid hardware feedforward (1/m^2)
   # Panda ford.h (ford_bp_100hz) enforces +-0.00040 1/m^2 (+-1600 CAN) & 1.0e-5/tick (40 CAN/10ms).
@@ -296,7 +302,9 @@ class AviatorSmithPredictor:
       frac = (eff_curv - cfg.smith_straight_kappa_lo) / (cfg.smith_straight_kappa_hi - cfg.smith_straight_kappa_lo)
       authority = cfg.smith_straight_authority + frac * (1.0 - cfg.smith_straight_authority)
 
-    max_corr = min(cfg.smith_max_abs_corr, cfg.smith_max_rel_corr * eff_curv + cfg.smith_straight_floor)
+    hwy_frac = _clip((v_ego - 23.0) / 7.0, 0.0, 1.0)
+    rel_cap = cfg.smith_max_rel_corr + hwy_frac * (cfg.smith_max_rel_corr_hwy - cfg.smith_max_rel_corr)
+    max_corr = min(cfg.smith_max_abs_corr, rel_cap * eff_curv + cfg.smith_straight_floor)
 
     # 5. Delay-free predicted tracking error & anti-windup PI law.
     if not clean or v_ego < cfg.smith_min_speed_mps:
@@ -474,7 +482,7 @@ class AviatorPingPongDamper:
     if n_rev >= 3:
       target_intensity = 1.0
     elif n_rev == 2:
-      target_intensity = 0.60
+      target_intensity = 0.55
     else:
       target_intensity = 0.0
 
@@ -641,7 +649,7 @@ class AviatorNextGenLateral:
       lead_delta = 0.0
     else:
       tau_pole = 0.03
-      tau_lead = 0.11 + self.config.damper_extra_lead_s * self.damper.hunt_intensity
+      tau_lead = 0.09 + self.config.damper_extra_lead_s * self.damper.hunt_intensity
       alpha_p = self.dt / (tau_pole + self.dt)
       prev_f = self._lead_filt
       filt = prev_f + alpha_p * (damped - prev_f)
@@ -649,7 +657,8 @@ class AviatorNextGenLateral:
       self._lead_filt = filt
       preview_blend = min(1.0, abs(preview_delta) / 0.00025) if has_model else 0.0
       scale = 1.0 - preview_blend * (1.0 - self.config.residual_lead_scale)
-      lead_delta = _clip((tau_lead - tau_pole) * dfilt_dt * scale, -0.0005, 0.0005)
+      hwy_lead_cap = _interp_1d(v_ego, (20.0, 27.0), (0.00045, 0.00024))
+      lead_delta = _clip((tau_lead - tau_pole) * dfilt_dt * scale, -hwy_lead_cap, hwy_lead_cap)
       damped = filt
 
     self._last_road_kappa_max = road_kappa
