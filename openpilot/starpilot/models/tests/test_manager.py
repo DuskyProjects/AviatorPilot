@@ -59,7 +59,7 @@ class ModelManagerTest(unittest.TestCase):
     from openpilot.common.file_chunker import package_file
     source = self.root / 'shipped-source.pkl'
     source.write_bytes(self.data)
-    package_file(source, self.root / 'shipped/ch3_driving_tinygrad.pkl')
+    package_file(source, self.root / f'shipped/{DEFAULT_SMALL}_driving_tinygrad.pkl')
     source.unlink()
     for attribute, value in (('DEFAULT_SMALL_SHA256', hashlib.sha256(self.data).hexdigest()), ('DEFAULT_SMALL_SIZE', len(self.data))):
       identity = patch('openpilot.starpilot.models.manager.' + attribute, value)

@@ -32,7 +32,8 @@ from opendbc.car.gm.values import (DBC, CanBus, CarControllerParams, CruiseButto
                                    is_bolt_present_no_acc_pedal_profile, is_bolt_euv_longitudinal,
                                    is_volt_cc_longitudinal, is_volt_cc_profile, is_silverado_cc_stock_profile, is_ordinary_cc_profile,
                                    is_ordinary_cc_stock_profile,
-                                   CC_GATEWAY_STOCK_CAR, uses_camera_stock_controls, CAR, BOLT_CC_WORDS, is_bolt_cc_profile)
+                                   CC_GATEWAY_STOCK_CAR, uses_camera_stock_controls, CAR, BOLT_CC_WORDS, is_bolt_cc_profile,
+                                   GM_NEXTEER_T1XX_CARS)
 from opendbc.car.interfaces import CarControllerBase
 
 from opendbc.car.gm.hybrid_cc import (HybridPedalCommand, rearm_ready as hybrid_rearm_ready,
@@ -151,7 +152,7 @@ def volt_grade_demands(accel: float, speed: float, orientation_ned, stopping_spe
 
 
 def gm_eps_slew_limit(v_ego: float, steer_step: int) -> int:
-  """Nexteer GM T1XX/G2KCA RH850 EPS LKA torque slew ceiling (CF010A GmTqArbn.c RampVal).
+  """Nexteer GM T1XX RH850 EPS LKA torque slew ceiling (CF010A GmTqArbn.c RampVal).
 
   FinalSlew = max(3.0, 13.5 - 0.058333 * v_kph) Nm/s, converted to 0.01 Nm counts per steer_step.
   """
@@ -666,8 +667,10 @@ class CarController(CarControllerBase):
                           0 < steering.status_ns <= now_nanos <= steering.status_ns + EPS_STATUS_TIMEOUT_NS)
     lat_active = CC.latActive and stock_steer_ready and not CS.steering_authority.latched and not sdgm_brake_pause
 
-    # Steering (Active: 33Hz, inactive: 10Hz; clear Nexteer GM LKASTTMPLIMD=2 at active cadence per CF009A GmOvrlStMgr.c)
-    clearing_tmp_limit = not lat_active and getattr(CS, "lkas_status", 0) == 2
+    # Steering (Active: 33Hz, inactive: 10Hz; on verified Nexteer GM T1XX EPS, clear LKASTTMPLIMD=2
+    # at active cadence per CF009A GmOvrlStMgr.c LkaStTran)
+    is_t1xx_eps = self.CP.carFingerprint in GM_NEXTEER_T1XX_CARS
+    clearing_tmp_limit = is_t1xx_eps and not lat_active and getattr(CS, "lkas_status", 0) == 2
     steer_step = self.params.STEER_STEP if (lat_active or clearing_tmp_limit) else self.params.INACTIVE_STEER_STEP
 
     if (not self.bolt_pedal_removed and not (self.hybrid_profile is not None and self.hybrid_profile.removed) and
@@ -700,7 +703,7 @@ class CarController(CarControllerBase):
         if _projection is not None:
           _projection.input(new_torque, self.params.STEER_MAX, self.apply_torque_last, CS.out.steeringTorque, self.params, limiter='driver')
         apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.params)
-        if self.CP.carFingerprint != CAR.CHEVROLET_BOLT_CC_2017:
+        if is_t1xx_eps:
           eps_step_lim = gm_eps_slew_limit(CS.out.vEgo, self.params.STEER_STEP)
           apply_torque = int(np.clip(apply_torque, self.apply_torque_last - eps_step_lim,
                                      self.apply_torque_last + eps_step_lim))

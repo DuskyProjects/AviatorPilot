@@ -371,3 +371,15 @@ FORD_CANFD_CARS = frozenset({CAR.FORD_ESCAPE_MK4_5, CAR.FORD_EXPEDITION_MK4, CAR
 # Shared CD6 RWD/AWD platform (U611 Lincoln Aviator MK2 & U625 Ford Explorer MK6):
 # identical Nexteer T3T6 PSCM FW, Delphi MRR radar, 3.025 m wheelbase, 16.8 steer ratio, and 10R60 transmission.
 FORD_CD6_CARS = frozenset({CAR.FORD_EXPLORER_MK6, CAR.LINCOLN_AVIATOR_MK2})
+# Forensically verified Nexteer RH850 T3T6 & CD6 REPS platforms (Ford T3T6 firmware + PSCM 14D003 FW):
+# CD6 (L1MC/M1MC/P1MC/R1MC), P702 F-150 (ML3V/MB3C), P702E Lightning (NL38/RL38),
+# U553 Expedition (NL14), and T6/P703 Ranger (NB3C/RB3C/NL14).
+# Excludes C2 (Escape/Bronco Sport/Focus/Maverick), GE1 (Mach-E), CD4 (Edge/Mondeo), and V363 (Transit).
+FORD_NEXTEER_T3T6_CD6_CARS = frozenset({
+  CAR.LINCOLN_AVIATOR_MK2,
+  CAR.FORD_EXPLORER_MK6,
+  CAR.FORD_F_150_MK14,
+  CAR.FORD_F_150_LIGHTNING_MK1,
+  CAR.FORD_EXPEDITION_MK4,
+  CAR.FORD_RANGER_MK2,
+})

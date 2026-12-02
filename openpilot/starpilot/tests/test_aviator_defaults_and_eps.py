@@ -132,24 +132,30 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       self.assertEqual(params.get("FordPrefLateralControl"), 3)
       self.assertTrue(params.get_bool("FordPrefSteerAngleCurvature"))
 
-  def test_gm_t1xx_g2kca_eps_slew_limit_tmp_limit_recovery_and_actuator_delay(self):
+  def test_gm_t1xx_eps_slew_limit_tmp_limit_recovery_and_strict_vehicle_gating(self):
     from opendbc.car import structs
     from opendbc.car.gm.carcontroller import CarController, gm_eps_slew_limit
     from opendbc.car.gm.interface import CarInterface
-    from opendbc.car.gm.values import CAR, DBC
+    from opendbc.car.gm.values import CAR, DBC, GM_NEXTEER_T1XX_CARS
+
+    # 0. Strict verified T1XX platform allowlist only
+    self.assertEqual(GM_NEXTEER_T1XX_CARS, frozenset({CAR.CHEVROLET_SILVERADO, CAR.CHEVROLET_SILVERADO_CC}))
 
     # 1. Nexteer GM CF010A GmTqArbn.c RampVal speed-dependent slew ceiling
     self.assertGreaterEqual(gm_eps_slew_limit(25.0, 3), 15)  # 90 kph -> 24 counts/step (> STEER_DELTA_DOWN=15)
     self.assertEqual(gm_eps_slew_limit(50.0, 3), 9)          # 180 kph -> 3.0 Nm/s -> 9 counts/step
     self.assertLess(gm_eps_slew_limit(45.0, 3), 15)          # 162 kph -> tighter than STEER_DELTA_DOWN=15
 
-    # 2. T1XX & G2KCA RH850 steerActuatorDelay fixed from unmeasured 0.1 placeholder to 0.2
+    # 2. Verified T1XX models get 0.2s steerActuatorDelay; unverified K2XX/D2XX/E2XX stay untouched at upstream 0.1s
     fp = {b: {} for b in range(7)}
-    for model in (CAR.CHEVROLET_SILVERADO, CAR.CHEVROLET_EQUINOX, CAR.CADILLAC_ESCALADE, CAR.BUICK_LACROSSE):
-      cp = CarInterface.get_params(model, fp, [], False, False, False)
-      self.assertAlmostEqual(cp.steerActuatorDelay, 0.2, places=4, msg=str(model))
+    for verified_t1xx in (CAR.CHEVROLET_SILVERADO, CAR.CHEVROLET_SILVERADO_CC):
+      cp = CarInterface.get_params(verified_t1xx, fp, [], False, False, False)
+      self.assertAlmostEqual(cp.steerActuatorDelay, 0.2, places=4, msg=str(verified_t1xx))
+    for unverified_gm in (CAR.CHEVROLET_EQUINOX, CAR.CHEVROLET_EQUINOX_CC, CAR.CADILLAC_ESCALADE, CAR.BUICK_LACROSSE):
+      cp = CarInterface.get_params(unverified_gm, fp, [], False, False, False)
+      self.assertAlmostEqual(cp.steerActuatorDelay, 0.1, places=4, msg=str(unverified_gm))
 
-    # 3. Nexteer GM CF009A GmOvrlStMgr.c LkaStTran: LKASTTMPLIMD (lkas_status==2) clears at active STEER_STEP (30ms)
+    # 3. Verified T1XX: LKASTTMPLIMD (lkas_status==2) clears at active STEER_STEP (30ms)
     cp_silv = CarInterface.get_params(CAR.CHEVROLET_SILVERADO, fp, [], False, False, False)
     cc_ctrl = CarController(DBC[CAR.CHEVROLET_SILVERADO], cp_silv)
     cc_ctrl.frame = 3
@@ -173,9 +179,28 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       pscm_status={},
     )
     _, sends_tmp = cc_ctrl.update(CC.as_reader(), CS, 1_030_000_000)
-    self.assertTrue(any(addr == 0x180 for addr, _, _ in sends_tmp), "Expected 30ms clearing frame during LKASTTMPLIMD")
+    self.assertTrue(any(addr == 0x180 for addr, _, _ in sends_tmp), "Expected 30ms clearing frame on verified T1XX")
 
-    # Normal inactive (lkas_status==0) keeps 100ms INACTIVE_STEER_STEP cadence
+    # Unverified GM (Equinox D2XX): must NOT use T1XX 30ms clearing cadence or T1XX slew cap
+    cp_eq = CarInterface.get_params(CAR.CHEVROLET_EQUINOX, fp, [], False, False, False)
+    cc_eq = CarController(DBC[CAR.CHEVROLET_EQUINOX], cp_eq)
+    cc_eq.frame = 3
+    cc_eq.last_steer_frame = 0
+    CS_eq = SimpleNamespace(
+      out=cs_out.as_reader(),
+      lkas_status=2,
+      steering_authority=SimpleNamespace(latched=False, command=lambda *a: None),
+      loopback_lka_steering_cmd_ts_nanos=1_000_000_000,
+      loopback_lka_steering_cmd_updated=True,
+      pt_lka_steering_cmd_counter=0,
+      cam_lka_steering_cmd_counter=3,
+      bolt_steering_pending=None,
+      pscm_status={},
+    )
+    _, sends_eq = cc_eq.update(CC.as_reader(), CS_eq, 1_030_000_000)
+    self.assertFalse(any(addr == 0x180 for addr, _, _ in sends_eq), "Unverified GM must keep 100ms inactive cadence")
+
+    # Normal inactive on T1XX (lkas_status==0) keeps 100ms INACTIVE_STEER_STEP cadence
     cc_ctrl2 = CarController(DBC[CAR.CHEVROLET_SILVERADO], cp_silv)
     cc_ctrl2.frame = 3
     cc_ctrl2.last_steer_frame = 0
@@ -184,16 +209,26 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     _, sends_idle = cc_ctrl2.update(CC.as_reader(), CS, 1_030_000_000)
     self.assertFalse(any(addr == 0x180 for addr, _, _ in sends_idle))
 
-  def test_ford_t3t6_eps_overrun_wall_and_current_guard_apply_to_non_cd6_fords(self):
+  def test_ford_nexteer_t3t6_cd6_eps_guards_strictly_gated_to_verified_platforms(self):
     from opendbc.car import structs
     from opendbc.car.ford.interface import CarInterface
-    from opendbc.car.ford.values import CAR
+    from opendbc.car.ford.values import CAR, FORD_NEXTEER_T3T6_CD6_CARS
     from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
 
-    fp = {b: {} for b in range(7)}
-    cp_esc = CarInterface.get_params(CAR.FORD_ESCAPE_MK4, fp, [], False, False, False)
+    # Exact forensically verified Nexteer T3T6/CD6 platform set
+    self.assertEqual(FORD_NEXTEER_T3T6_CD6_CARS, frozenset({
+      CAR.LINCOLN_AVIATOR_MK2,
+      CAR.FORD_EXPLORER_MK6,
+      CAR.FORD_F_150_MK14,
+      CAR.FORD_F_150_LIGHTNING_MK1,
+      CAR.FORD_EXPEDITION_MK4,
+      CAR.FORD_RANGER_MK2,
+    }))
 
-    def make_ctrl():
+    fp = {b: {} for b in range(7)}
+
+    def make_ctrl(model_car):
+      cp = CarInterface.get_params(model_car, fp, [], False, False, False)
       inputs = SimpleNamespace(
         model=SimpleNamespace(
           meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
@@ -210,49 +245,62 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
         bp_curvature_deviation_limited=False,
         human_turn_detector=SimpleNamespace(update=lambda *a, **k: False, reset=lambda: None),
       )
-      return StarPilotFordController(cp_esc, inputs, shared)
-
-    ctrl = make_ctrl()
-    self.assertFalse(ctrl._is_aviator)
+      return StarPilotFordController(cp, inputs, shared)
 
     CC = structs.CarControl.new_message()
     CC.enabled = True
     CC.latActive = True
     CC.actuators.curvature = 0.015
-    cs_out = structs.CarState.new_message()
-    cs_out.canValid = True
-    cs_out.vEgo = 28.0
-    cs_out.vEgoRaw = 28.0
-    cs_out.steeringTorque = -3.0  # Opposing right turn
-    CS = SimpleNamespace(
-      out=cs_out.as_reader(),
+    cc_r = CC.as_reader()
+
+    cs_stressed = structs.CarState.new_message()
+    cs_stressed.canValid = True
+    cs_stressed.vEgo = 28.0
+    cs_stressed.vEgoRaw = 28.0
+    cs_stressed.steeringTorque = -3.0  # Opposing right turn
+    CS_stressed = SimpleNamespace(
+      out=cs_stressed.as_reader(),
       eps_current_amps=55.0,
       lat_ctl_telemetry_seen=True,
       lat_ctl_ste_stat=3,
       lat_ctl_lim_stat=0,
       chassis_drive_mode=0,
     )
-    cc_r = CC.as_reader()
-    res_guarded = ctrl.update_angle_strategy(cc_r, CS, cc_r.actuators)
 
-    # Compare against zero opposing torque & normal current -> guarded step must be strictly gentler
-    ctrl2 = make_ctrl()
-    cs_out2 = structs.CarState.new_message()
-    cs_out2.canValid = True
-    cs_out2.vEgo = 28.0
-    cs_out2.vEgoRaw = 28.0
-    cs_out2.steeringTorque = 0.0
-    CS2 = SimpleNamespace(
-      out=cs_out2.as_reader(),
+    cs_plain = structs.CarState.new_message()
+    cs_plain.canValid = True
+    cs_plain.vEgo = 28.0
+    cs_plain.vEgoRaw = 28.0
+    cs_plain.steeringTorque = 0.0
+    CS_plain = SimpleNamespace(
+      out=cs_plain.as_reader(),
       eps_current_amps=10.0,
       lat_ctl_telemetry_seen=False,
       lat_ctl_ste_stat=0,
       lat_ctl_lim_stat=0,
       chassis_drive_mode=0,
     )
-    res_plain = ctrl2.update_angle_strategy(cc_r, CS2, cc_r.actuators)
-    self.assertGreater(abs(res_plain.path_angle), 0.0)
-    self.assertLess(abs(res_guarded.path_angle), abs(res_plain.path_angle))
+
+    # Verified non-CD6 T3T6 Fords (F-150, Ranger, Expedition, Lightning) MUST apply Nexteer guards
+    for verified_car in (CAR.FORD_F_150_MK14, CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_EXPEDITION_MK4, CAR.FORD_RANGER_MK2):
+      c1 = make_ctrl(verified_car)
+      c2 = make_ctrl(verified_car)
+      self.assertFalse(c1._is_aviator)
+      self.assertTrue(c1._is_nexteer_eps, str(verified_car))
+      res_guarded = c1.update_angle_strategy(cc_r, CS_stressed, cc_r.actuators)
+      res_plain = c2.update_angle_strategy(cc_r, CS_plain, cc_r.actuators)
+      self.assertGreater(abs(res_plain.path_angle), 0.0)
+      self.assertLess(abs(res_guarded.path_angle), abs(res_plain.path_angle), str(verified_car))
+
+    # Unverified C2/GE1 Fords (Escape, Bronco Sport, Mach-E) MUST NOT apply Nexteer T3T6/CD6 guards
+    for unverified_car in (CAR.FORD_ESCAPE_MK4, CAR.FORD_BRONCO_SPORT_MK1, CAR.FORD_MUSTANG_MACH_E_MK1):
+      c1 = make_ctrl(unverified_car)
+      c2 = make_ctrl(unverified_car)
+      self.assertFalse(c1._is_aviator)
+      self.assertFalse(c1._is_nexteer_eps, str(unverified_car))
+      res_stressed = c1.update_angle_strategy(cc_r, CS_stressed, cc_r.actuators)
+      res_plain = c2.update_angle_strategy(cc_r, CS_plain, cc_r.actuators)
+      self.assertAlmostEqual(res_stressed.path_angle, res_plain.path_angle, places=9, msg=str(unverified_car))
 
 
 if __name__ == "__main__":

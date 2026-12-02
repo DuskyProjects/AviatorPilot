@@ -17,7 +17,7 @@ No additional feedback loop, integral, torque field or wire authority is introdu
 import math
 
 from opendbc.car import DT_CTRL
-from opendbc.car.ford.values import CarControllerParams
+from opendbc.car.ford.values import CarControllerParams, FORD_NEXTEER_T3T6_CD6_CARS
 from opendbc.bluepilot_lateral.core.lateral_curv_ext import LateralResult
 from opendbc.bluepilot_lateral.core.values_ext import (
   ANGLE_GAIN_CAN, ANGLE_GAIN_CANFD_BOF, ANGLE_GAIN_CANFD_BOF_CARS, ANGLE_GAIN_CANFD_SUV, ANGLE_GAIN_CANFD_SUV_CARS,
@@ -268,7 +268,9 @@ class AviatorCurvatureMicroTrim:
 class StarPilotFordController:
   def __init__(self, CP, inputs, shared):
     self.CP = CP
-    self._is_aviator = getattr(CP, 'carFingerprint', '') in ANGLE_GAIN_LINCOLN_AVIATOR_CARS
+    fp = getattr(CP, 'carFingerprint', '')
+    self._is_aviator = fp in ANGLE_GAIN_LINCOLN_AVIATOR_CARS
+    self._is_nexteer_eps = fp in FORD_NEXTEER_T3T6_CD6_CARS
     self._steer_step = 1 if self._is_aviator else CarControllerParams.STEER_STEP
     self._steer_dt = self._steer_step * DT_CTRL
     self._cadence_scale = self._steer_dt / _STEER_DT
@@ -740,21 +742,22 @@ class StarPilotFordController:
     if is_aviator and chassis_drive_mode in (7, 8, 9):
       # Slippery / Deep Conditions: soften steering rate slightly for low-mu stability
       _soft_roc *= 0.92
-    # Universal Nexteer Ford T3T6/CD6 EPS motor-current guard (0x082 SteMdule_I_Est):
-    # taper ROC smoothly before thermal/current wall (ignore 0xFFF = 140.75 A NoDataExists sentinel)
-    eps_amps = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
-    if 35.0 < eps_amps < 135.0:
-      _soft_roc *= _interp_1d(eps_amps, _EPS_AMPS_BP, _EPS_AMPS_SCALE)
-    # Universal Nexteer Ford T3T6/CD6 SteerReactnLimr 2D overrun-wall protection (Rte.c:1974-1985)
-    delta_req = path_angle - self.shared.path_angle_last
-    opposing_tq = (max(0.0, -math.copysign(1.0, delta_req) * float(CS.out.steeringTorque))
-                   if abs(delta_req) > 1e-6 else 0.0)
-    if opposing_tq > 0.5 or _pscm_lim == 3:
-      sr = float(getattr(self.CP, 'steerRatio', 16.8))
-      wb = float(getattr(self.CP, 'wheelbase', 3.025))
-      _soft_roc = min(_soft_roc, _eps_steer_reactn_roc_limit(
-        v_ego, max(opposing_tq, 2.0 if _pscm_lim == 3 else 0.0), self.curvature_factor, sr, wb,
-        steer_dt=self._steer_dt))
+    if self._is_nexteer_eps:
+      # Verified Nexteer Ford T3T6/CD6 EPS motor-current guard (0x082 SteMdule_I_Est):
+      # taper ROC smoothly before thermal/current wall (ignore 0xFFF = 140.75 A NoDataExists sentinel)
+      eps_amps = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
+      if 35.0 < eps_amps < 135.0:
+        _soft_roc *= _interp_1d(eps_amps, _EPS_AMPS_BP, _EPS_AMPS_SCALE)
+      # Verified Nexteer Ford T3T6/CD6 SteerReactnLimr 2D overrun-wall protection (Rte.c:1974-1985)
+      delta_req = path_angle - self.shared.path_angle_last
+      opposing_tq = (max(0.0, -math.copysign(1.0, delta_req) * float(CS.out.steeringTorque))
+                     if abs(delta_req) > 1e-6 else 0.0)
+      if opposing_tq > 0.5 or _pscm_lim == 3:
+        sr = float(getattr(self.CP, 'steerRatio', 16.8))
+        wb = float(getattr(self.CP, 'wheelbase', 3.025))
+        _soft_roc = min(_soft_roc, _eps_steer_reactn_roc_limit(
+          v_ego, max(opposing_tq, 2.0 if _pscm_lim == 3 else 0.0), self.curvature_factor, sr, wb,
+          steer_dt=self._steer_dt))
     _path_angle_pre_roc = path_angle
     path_angle = _clip(path_angle,
                        self.shared.path_angle_last - _soft_roc,
@@ -801,7 +804,7 @@ class StarPilotFordController:
     # ends the recovery episode.
     self.stall_blip_cooldown_s = max(0.0, self.stall_blip_cooldown_s - self._steer_dt)
     _lat_ste_stat = getattr(CS, 'lat_ctl_ste_stat', 0) if getattr(CS, 'lat_ctl_telemetry_seen', False) else 0
-    _eps_ramp_out = _lat_ste_stat == 3  # 0x417 / 0x3CC LatCtlSte_D_Stat == RampOut (all T3T6/CAN-FD Fords)
+    _eps_ramp_out = self._is_nexteer_eps and _lat_ste_stat == 3  # 0x417 / 0x3CC LatCtlSte_D_Stat == RampOut (verified T3T6/CD6 EPS)
     _stall_gap = desired_curvature - current_curvature
     _stalled = (not CS.out.steeringPressed and not self.lane_change and v_ego > 9.0
                 and ((abs(_stall_gap) > _STALL_GAP_MIN and abs(desired_curvature) > abs(current_curvature))
