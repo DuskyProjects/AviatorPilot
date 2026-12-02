@@ -222,6 +222,7 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       CAR.FORD_F_150_MK14,
       CAR.FORD_F_150_LIGHTNING_MK1,
       CAR.FORD_EXPEDITION_MK4,
+      CAR.LINCOLN_NAVIGATOR_MK4,
       CAR.FORD_RANGER_MK2,
     }))
 
@@ -451,10 +452,11 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
         ],
       )
 
-    # 1. FORD_ANGLE_CARS includes all 14 angle/curvature Fords and strictly excludes Transit MK5 (LKA_STEERING)
-    self.assertEqual(len(FORD_ANGLE_CARS), 14)
+    # 1. FORD_ANGLE_CARS includes all 15 angle/curvature Fords and strictly excludes Transit MK5 (LKA_STEERING)
+    self.assertEqual(len(FORD_ANGLE_CARS), 15)
     self.assertNotIn(FORD_CAR.FORD_TRANSIT_MK5, FORD_ANGLE_CARS)
-    for model in (FORD_CAR.FORD_F_150_MK14, FORD_CAR.FORD_ESCAPE_MK4, FORD_CAR.FORD_MUSTANG_MACH_E_MK1, FORD_CAR.LINCOLN_AVIATOR_MK2):
+    for model in (FORD_CAR.FORD_F_150_MK14, FORD_CAR.FORD_ESCAPE_MK4, FORD_CAR.FORD_MUSTANG_MACH_E_MK1,
+                  FORD_CAR.LINCOLN_AVIATOR_MK2, FORD_CAR.LINCOLN_NAVIGATOR_MK4):
       self.assertIn(model, FORD_ANGLE_CARS)
 
     fp = gen_empty_fingerprint()
