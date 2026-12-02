@@ -389,11 +389,12 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     cc_msg = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
     cc_msg.actuators.accel = 0.6
     cs_msg = structs.CarState.new_message(vEgo=28.0, vEgoRaw=28.0, canValid=True)
+    from collections import defaultdict
     CS_f150 = SimpleNamespace(
       out=cs_msg.as_reader(),
-      buttons_stock_values={"CcAslButtnCnclResPress": 0},
-      acc_tja_status_stock_values={"Tja_D_Stat": 0},
-      lkas_status_stock_values={},
+      buttons_stock_values=defaultdict(int),
+      acc_tja_status_stock_values=defaultdict(int),
+      lkas_status_stock_values=defaultdict(int),
     )
     cc_f150.frame = 0
     cc_f150.update(cc_msg.as_reader(), CS_f150, 0)
