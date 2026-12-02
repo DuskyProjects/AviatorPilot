@@ -8,9 +8,9 @@
 **AviatorPilot** is a driving-quality-first openpilot fork built on **StarPilot `7.0.3`** (`openpilot 0.11.3`) and **BluePilot `7.1`**. It started as a deep engineering build for the **2020–24 Lincoln Aviator** and **2020–24 Ford Explorer**, and grew into a refined daily-driver upgrade packed with **universal improvements that make openpilot smoother, safer, and smarter on every supported vehicle** — without manual calibration, mount repositioning, or endless slider tweaking.
 
 > **Install URL (comma 3 / 3X / four → Custom Software):**
-> `github.com/DuskyProjects/AviatorPilot/raw/stable/install`
+> `duskyprojects.github.io/AviatorPilot/install`
 >
-> *(Enter this directly into **Custom Software** on your comma setup screen — it downloads AviatorPilot's standalone 3 KB installer directly from GitHub, working on comma 3, comma 3X, and comma four without `installer.comma.ai` repo-name or `mici` restrictions.)*
+> *(Enter this directly into **Custom Software** on your comma setup screen — it serves AviatorPilot's standalone 3 KB installer over HTTPS for comma 3, comma 3X, and comma four.)*
 
 ---
 
