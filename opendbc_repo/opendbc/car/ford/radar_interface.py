@@ -109,6 +109,9 @@ class RadarInterface(RadarInterfaceBase):
     self.radar = DBC[CP.carFingerprint].get(Bus.radar)
     self.scan_index_invalid_cnt = 0
     self.radar_unavailable_cnt = 0
+    self.radar_absent_cnt = 0
+    self.radar_working = False
+    self._radar_absent_logged = False
     self.prev_headerScanIndex = 0
     self.radar_unavailable_hold_frames = 0  # BluePilot: CD6 Reverse -> Drive radar hold
     if CP.radarUnavailable:
@@ -134,8 +137,23 @@ class RadarInterface(RadarInterfaceBase):
     self.updated_messages.update(vls)
 
     if self.trigger_msg not in self.updated_messages:
+      # BluePilot #170: detect a permanently silent radar bus (~5 s at 100 Hz) on a Ford that
+      # fingerprinted as radar-equipped but physically lacks ACC/radar hardware. A radar_working
+      # latch guarantees a radar that worked and later dropped out never trips this detector.
+      if not self.radar_working:
+        self.radar_absent_cnt += 1
+        if self.radar_absent_cnt >= 500:
+          if not self._radar_absent_logged:
+            self._radar_absent_logged = True
+            from opendbc.car.carlog import carlog
+            carlog.warning("Ford radar bus silent for 5 s — vehicle may not have ACC/radar hardware")
+          ret = structs.RadarData()
+          ret.errors.wrongConfig = True
+          return ret
       return None
     self.updated_messages.clear()
+    self.radar_working = True
+    self.radar_absent_cnt = 0
 
     ret = structs.RadarData()
     if not self.rcp.can_valid:

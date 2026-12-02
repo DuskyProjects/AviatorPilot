@@ -12,6 +12,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.swaglog import cloudlog
 from openpilot.starpilot.saved_document import commit_exact
 from openpilot.starpilot.saved_source import read_saved
+from openpilot.starpilot.car.ford.angle_smoothing_prefs import read_angle_smoothing_prefs
 from openpilot.starpilot.car.ford.aviator_autotune import (
   AUTOTUNE_KEYS,
   KEY_LANE_STRENGTH,
@@ -149,6 +150,8 @@ class BluePilotInputs:
     self.auto_learn_enabled = False
     self.lane_centering_enabled = False
     self.lane_center_offset_m = 0.0
+    self.angle_smoothing_enabled = True
+    self.angle_smoothing_menu = 1.0
     self.aviator_autotuner = None
     self._last_raw_factors: dict[str, bytes | None] = {}
     self._latest_saved_factors: dict[str, float] = {}
@@ -247,6 +250,11 @@ class BluePilotInputs:
       if value is not None:
         entries.append(FrameInputs.Param(key, encode(value)))
     if is_angle_ford:
+      safe, safe_readable = read_saved(self.params, "SafeMode", 8)
+      in_safe_mode = (not safe_readable) or (safe not in (None, b"0"))
+      sm_en, sm_menu = read_angle_smoothing_prefs()
+      self.angle_smoothing_enabled = bool(sm_en and not in_safe_mode)
+      self.angle_smoothing_menu = float(sm_menu)
       lc_raw, lc_ok = read_saved(self.params, "LaneCentering", 8)
       self.lane_centering_enabled = bool(lc_ok and lc_raw == b"1")
       off_raw, off_ok = read_saved(self.params, "LaneCenterOffset", 16)
@@ -417,6 +425,12 @@ class FordBluePilotController(BluePilotLateral):
       self.inputs_source.aviator_autotuner = tuner
       if tuner is not None:
         tuner.set_enabled(bool(getattr(self.inputs_source, "auto_learn_enabled", False)))
+      smoother = getattr(self.angle, "smoother", None)
+      if smoother is not None:
+        smoother.configure(
+          bool(getattr(self.inputs_source, "angle_smoothing_enabled", False)),
+          float(getattr(self.inputs_source, "angle_smoothing_menu", 1.0)),
+        )
     self.starpilot_selected = selected
     li = frame_inputs.lateralInputs
     if li is not self._cached_li_ref:

@@ -37,6 +37,7 @@ from numpy import clip, interp
 from ...car import DT_CTRL
 from ...car.lateral import apply_std_steer_angle_limits
 from ...car.ford.values import CarControllerParams
+from .angle_smoothing import AngleSmoother
 from .lateral_curv_ext import LateralResult
 from .lane_center_trim import LaneCenterTrim
 from .values_ext import (
@@ -166,6 +167,8 @@ class LateralAngleExt:
     # BluePilot: angle-mode lane centering trim (advanced lane positioning) -- see
     # lane_center_trim.py and the module docstring above.
     self.lane_center_trim = LaneCenterTrim()
+    # BluePilot #171: anti-weave command-path smoother (bit-identical stock passthrough until configured > 1.0)
+    self.smoother = AngleSmoother(dt=self._steer_dt)
     # Telemetry: variable curvature lookup time used this frame (s)
     self.bp_curvature_lookup_time = _VLT_T_EXTRA_MAX + 0.3725  # warm start at ~0.5s
     # BluePilot: error-clipped kappa path_angle was derived from -- carcontroller_ext.py reads this as
@@ -244,6 +247,7 @@ class LateralAngleExt:
       self.shared.human_turn_detector.reset()
       self.angle_human_turn_active = False
       self.lane_center_trim.reset()
+      self.smoother.reset()
       self.stall_blip_hold_s = 0.0
       self.stall_blip_frames_left = 0
       self.stall_blip_cooldown_s = 0.0
@@ -284,6 +288,7 @@ class LateralAngleExt:
       # Keep exit detection current so resume doesn't compare against a stale pre-turn value.
       self._desired_curvature_last = float(actuators.curvature)
       self.lane_center_trim.reset()
+      self.smoother.reset()
       # A human turn ends any stall episode -- its own mode 0 does the PSCM reset job. That also
       # covers the press so far: only press time accumulated AFTER the latch releases should earn
       # a hand-off pulse.
@@ -335,6 +340,7 @@ class LateralAngleExt:
       self.bp_kappa_cmd = self.inputs.get_current_curvature(CS)
       self._desired_curvature_last = float(actuators.curvature)
       self.lane_center_trim.reset()
+      self.smoother.reset()
       self.shared.precision_type = 1
       if self.stall_blip_frames_left <= 0:
         self.stall_blip_cooldown_s = _STALL_COOLDOWN_S
@@ -368,7 +374,10 @@ class LateralAngleExt:
     if self.inputs.model is not None and len(self.inputs.model.orientationRate.z) >= 17:
       _curvatures_ref = np.array(self.inputs.model.orientationRate.z) / max(0.01, v_ego)
       _kappa_at_t_base = abs(float(interp(_t_base, MODEL_T_IDXS, _curvatures_ref)))
-    _kappa_entering = _kappa_at_t_base > abs(desired_curvature)
+    _kappa_entering = self.smoother.entering(
+      _kappa_at_t_base - abs(desired_curvature),
+      _kappa_at_t_base > abs(desired_curvature),
+    )
     if _kappa_entering:
       _kappa_factor = 1.0  # curve deepening ahead: full extra lookahead for gradual entry
     else:
@@ -382,6 +391,7 @@ class LateralAngleExt:
       predicted_curvature = float(
         interp(curvature_lookup_time, MODEL_T_IDXS, curvatures)
       )
+    predicted_curvature = self.smoother.prediction(predicted_curvature)
 
     b = float(self.path_angle_blend_ratio)
     b = float(clip(b, 0.0, 1.0))
@@ -410,7 +420,8 @@ class LateralAngleExt:
     # Same bug class and fix as _PSCM_SAT_UNWIND_RATE and _soft_roc above.
     _desired_falling = abs(desired_curvature) < abs(self._desired_curvature_last) - (0.010 * self._cadence_scale)
     _on_exit_near_limit = not _kappa_entering and (_pscm_lim >= 1 or _in_hard_sat or _desired_falling)
-    b_blend = float(clip(b * 0.25, 0.0, 1.0)) if _on_exit_near_limit else b
+    _b_target = float(clip(b * 0.25, 0.0, 1.0)) if _on_exit_near_limit else b
+    b_blend = self.smoother.blend(_b_target)
     requested_curvature = predicted_curvature * b_blend + desired_curvature * (1.0 - b_blend)
     self._desired_curvature_last = desired_curvature
 
@@ -471,8 +482,10 @@ class LateralAngleExt:
     )
     self.high_gain_calc = interp(v_ego, [13.5, 26.82], [(1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)])
 
-    # As the curve gets bigger, we will need a little boost to the signal to to not understeer
-    self.curvature_factor = interp(abs(kappa_cmd), [0.0007, 0.001], [self.low_gain_calc, self.high_gain_calc])
+    # As the curve gets bigger, we will need a little boost to the signal to to not understeer.
+    # BluePilot #171: asymmetric filter on |kappa_cmd| kills straight-road 0.23 Hz gain modulation.
+    _kappa_for_gain = self.smoother.kappa_schedule(abs(kappa_cmd))
+    self.curvature_factor = interp(_kappa_for_gain, [0.0007, 0.001], [self.low_gain_calc, self.high_gain_calc])
 
     path_angle_calc = kappa_cmd * v_ego * self.curvature_factor
     path_angle = path_angle_calc
@@ -515,6 +528,9 @@ class LateralAngleExt:
                             self.shared.path_angle_last + _soft_roc))
     # BluePilot: did the soft ROC clip actually limit the path_angle we wanted to send this frame?
     self.bp_angle_rate_limited = bool(abs(path_angle - _path_angle_pre_roc) > 1e-9)
+
+    # BluePilot #171: 1-LSB wire hold kills PSCM quantization dither (held frames are zero-ROC)
+    path_angle = self.smoother.wire(path_angle)
 
     # c0 always zero -- no centering trim in angle mode.
     path_offset = 0.0

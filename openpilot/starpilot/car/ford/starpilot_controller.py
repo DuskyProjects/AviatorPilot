@@ -18,6 +18,7 @@ import math
 
 from opendbc.car import DT_CTRL
 from opendbc.car.ford.values import CarControllerParams, FORD_ANGLE_CARS, FORD_NEXTEER_T3T6_CD6_CARS
+from opendbc.bluepilot_lateral.core.angle_smoothing import AngleSmoother
 from opendbc.bluepilot_lateral.core.lateral_curv_ext import LateralResult
 from opendbc.bluepilot_lateral.core.values_ext import (
   ANGLE_GAIN_CAN, ANGLE_GAIN_CANFD_BOF, ANGLE_GAIN_CANFD_BOF_CARS, ANGLE_GAIN_CANFD_SUV, ANGLE_GAIN_CANFD_SUV_CARS,
@@ -279,6 +280,7 @@ class StarPilotFordController:
     self._recovery_ramp_frames = int(round(0.50 / self._steer_dt))
     self._angle_limits = BP_ANGLE_LIMITS_100HZ if self._is_aviator else BP_ANGLE_LIMITS
     self.conditioner = AviatorLeadConditioner(dt=self._steer_dt) if self._is_aviator else CurvatureConditioner(dt=self._steer_dt)
+    self.smoother = AngleSmoother(dt=self._steer_dt)
     self.micro_trim = AviatorCurvatureMicroTrim(dt=self._steer_dt) if self._is_aviator else None
     self.nextgen = AviatorNextGenLateral(dt=self._steer_dt) if self._is_aviator else None
     self.use_nextgen_control = self._is_aviator
@@ -398,6 +400,7 @@ class StarPilotFordController:
     active = CC.latActive and self.inputs_valid(CS, actuators)
     if not active:
       self.conditioner.reset()
+      self.smoother.reset()
       if self.micro_trim is not None:
         self.micro_trim.reset()
       if self.nextgen is not None:
@@ -453,6 +456,7 @@ class StarPilotFordController:
       True, CS.out.steeringPressed, CS.out.steeringAngleDeg, dt=self._steer_dt)
     if self.angle_human_turn_active:
       self.conditioner.reset()
+      self.smoother.reset()
       if self.micro_trim is not None:
         self.micro_trim.reset()
       if self.nextgen is not None:
@@ -522,6 +526,7 @@ class StarPilotFordController:
     # normal flow below.
     if self.stall_blip_frames_left > 0:
       self.conditioner.reset()
+      self.smoother.reset()
       if self.micro_trim is not None:
         self.micro_trim.reset()
       if self.nextgen is not None:
@@ -630,6 +635,7 @@ class StarPilotFordController:
     self.conditioner.curvature = kappa_cmd
     if CS.out.steeringPressed:
       self.conditioner.reset()
+      self.smoother.reset()
       if self.micro_trim is not None:
         self.micro_trim.reset()
       if self.nextgen is not None:
@@ -647,6 +653,7 @@ class StarPilotFordController:
     if is_aviator and chassis_drive_mode in (3, 4):
       # Lincoln Excite/Sport mode firms EPS rack response; add 5% on-center highway damping
       self.low_gain_calc *= 0.95
+    _kappa_for_gain = self.smoother.kappa_schedule(abs(kappa_cmd))
     if is_aviator:
       # CD6 (Lincoln Aviator / Ford Explorer) slip-corrected 3-point gain curve (Drive 5 exact plant-ID:
       # measured pa/(act*v) = 1.22x @ 30-40 mph, 1.11-1.18x @ 40-50 mph, 1.05x @ 50+ mph; hi = 1.37x @ 30-40 mph):
@@ -662,7 +669,7 @@ class StarPilotFordController:
         ((1.34 * self.low_speed_curv_factor), (1.08 * self.high_speed_curv_factor))
       )
       self.curvature_factor = _interp_1d(
-        abs(kappa_cmd), _CD6_CURV_BP,
+        _kappa_for_gain, _CD6_CURV_BP,
         (self.low_gain_calc, self.mid_gain_calc, self.high_gain_calc)
       )
     else:
@@ -671,7 +678,7 @@ class StarPilotFordController:
         ((1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor))
       )
       # As the curve gets bigger, we will need a little boost to the signal to to not understeer
-      self.curvature_factor = _interp_1d(abs(kappa_cmd), _STD_CURV_BP, (self.low_gain_calc, self.high_gain_calc))
+      self.curvature_factor = _interp_1d(_kappa_for_gain, _STD_CURV_BP, (self.low_gain_calc, self.high_gain_calc))
 
     closed_loop_trim = 0.0
     if self.nextgen is not None and self.use_nextgen_control:
@@ -765,6 +772,9 @@ class StarPilotFordController:
                        self.shared.path_angle_last + _soft_roc)
     # BluePilot: did the soft ROC clip actually limit the path_angle we wanted to send this frame?
     self.bp_angle_rate_limited = bool(abs(path_angle - _path_angle_pre_roc) > 1e-9)
+
+    # BluePilot #171: 1-LSB wire hold on outgoing path_angle (held frames are zero-ROC)
+    path_angle = self.smoother.wire(path_angle)
 
     # Feed post-ROC / post-PSCM-clip realized curvature back into Smith internal model (exact anti-windup).
     if self.nextgen is not None and self.use_nextgen_control:

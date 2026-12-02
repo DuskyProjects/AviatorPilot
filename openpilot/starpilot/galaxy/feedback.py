@@ -376,10 +376,13 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
   }
 
   if is_ford_angle:
+    from openpilot.starpilot.car.ford.angle_smoothing_prefs import read_angle_smoothing_prefs
     _, mode_label, is_curv = _resolve_controller(params, fp)
     info["fordControllerMode"] = mode_label
     info["fordCurvatureMode"] = is_curv
     info["steerAngleCurvature"] = _read_bool_param(params, "FordPrefSteerAngleCurvature", False)
+    sm_en, sm_menu = read_angle_smoothing_prefs(storage_root)
+    info["angleSmoothing"] = {"enabled": sm_en, "menu": sm_menu}
     info["fordAngleSliders"] = {
       key: format_slider_value(key, _read_float_param(params, key, SPECS[key].default))
       for key in (KEY_LOW_SPEED, KEY_HIGH_SPEED, KEY_HIGH_DAMPENING, KEY_LANE_CHANGE)

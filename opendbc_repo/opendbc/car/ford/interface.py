@@ -30,6 +30,7 @@ class CarInterface(CarInterfaceBase):
       CAR.FORD_F_150_MK14: (2.029, 5.885, 1.961),
       CAR.FORD_F_150_LIGHTNING_MK1: (2.032, 5.911, 1.989),
       CAR.FORD_EXPEDITION_MK4: (2.029, 5.334, 1.946),
+      CAR.LINCOLN_NAVIGATOR_MK4: (2.029, 5.334, 1.938),
       CAR.FORD_RANGER_MK2: (1.918, 5.350, 1.890),
     }.get(cp.carFingerprint)
 

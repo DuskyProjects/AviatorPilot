@@ -25,19 +25,27 @@ class CarGpsConfig:
   decoder: CanGpsDecoder
 
 
-def _dop_accuracy(dop: float, default: float = 500.0) -> float:
+def _dop_accuracy(dop: float, default: float = 500.0, *, floor: float = 1.0) -> float:
   """Convert Ford's dimensionless DOP into a conservative meter estimate."""
-  return max(1.0, dop * 5.0) if 0.0 <= dop <= 5.8 else default
+  return max(floor, dop * 5.0) if 0.0 <= dop <= 5.8 else default
 
 
 def parse_ford_can_gps(nav1: Mapping[str, float], nav2: Mapping[str, float], nav3: Mapping[str, float]) -> CarGpsSample | None:
-  """Decode the Ford APIM GPS messages into the fields used by gpsLocationExternal."""
+  """Decode the Ford APIM GPS messages into the fields used by gpsLocationExternal.
+
+  Hardened with BluePilot / ford-op/opendbc #71 guards:
+  - Rejects Ford's raw-31 year fault (2041) and pre-2020 bogus RTC timestamps.
+  - Rejects inferred / dead-reckoned APIM fixes (GPS_Actual_vs_Infer_pos != 0) when sky view is lost.
+  - Uses conservative p90 accuracy floors (10 m horiz, 15 m 3D / 100 m 2D vert) so u-blox wins when live.
+  """
   year = int(nav2["GpsUtcYr_No_Actl"])
   month = int(nav2["GpsUtcMnth_No_Actl"])
   day = int(nav2["GpsUtcDay_No_Actl"])
   hour = int(nav2["GPS_UTC_hours"])
   minute = int(nav2["GPS_UTC_minutes"])
   second = int(nav2["GPS_UTC_seconds"])
+  if not (2020 <= year < 2041):  # raw 31 "Fault" decodes to 2041
+    return None
   try:
     timestamp_ms = int(datetime(year, month, day, hour, minute, second, tzinfo=UTC).timestamp() * 1000)
   except ValueError:
@@ -59,8 +67,9 @@ def parse_ford_can_gps(nav1: Mapping[str, float], nav2: Mapping[str, float], nav
   longitude = (1.0 if longitude_direction == 1 else -1.0) * (longitude_degrees + longitude_minutes / 60.0) if coordinates_valid else 0.0
 
   dimension = int(nav3["GPS_dimension"])
+  inferred_pos = int(nav2.get("GPS_Actual_vs_Infer_pos", 0))
   has_fix = (coordinates_valid and -90. <= latitude <= 90. and -180. <= longitude <= 180. and
-             dimension in (1, 2) and int(nav2["Gps_B_Falt"]) == 0)
+             dimension in (1, 2) and int(nav2["Gps_B_Falt"]) == 0 and inferred_pos == 0)
 
   speed_mph = float(nav3["GPS_Speed"])
   speed_mps = speed_mph * CV.MPH_TO_MS
@@ -70,8 +79,9 @@ def parse_ford_can_gps(nav1: Mapping[str, float], nav2: Mapping[str, float], nav
   if not math.isfinite(heading) or not 0.0 <= heading < 360.0:
     heading = 0.0
 
-  vertical_accuracy = _dop_accuracy(float(nav3["GPS_Vdop"]))
-  horizontal_accuracy = _dop_accuracy(float(nav3["GPS_Hdop"]))
+  horizontal_accuracy = _dop_accuracy(float(nav3["GPS_Hdop"]), floor=10.0)
+  vertical_accuracy = (_dop_accuracy(float(nav3["GPS_Vdop"]), floor=15.0)
+                       if dimension == 2 else 100.0)
   satellite_count = int(nav3["GPS_Sat_num_in_view"])
   if not 0 <= satellite_count < 30:  # 30 and 31 are Ford's unknown/invalid values.
     satellite_count = 0
