@@ -9,7 +9,7 @@
 
 > ### Quick Install (Custom Software URL)
 > ```
-> duskyprojects.github.io/install
+> dusknoir.net/install
 > ```
 > Enter this all-lowercase URL in **Custom Software** on your comma 3, 3X, or four setup screen. **Polaris Vega 2** ships bundled — no extra model download required.
 
@@ -51,7 +51,7 @@
 
 ## Getting Started
 
-1. **Install** via `duskyprojects.github.io/install` — recommended daily-driver defaults auto-enroll once on first boot without ever overwriting your later changes.
+1. **Install** via `dusknoir.net/install` — recommended daily-driver defaults auto-enroll once on first boot without ever overwriting your later changes.
 2. **Drive** — **2020–24 Aviator & Explorer** auto-enable **StarPilot Controller (`100 Hz`)** and **Use Pinion Yaw Sensor** automatically on drive 1.
 3. **Review or Report Issues** — open **Stratosphere** from your phone (`http://<device-ip>:8082` or via StarPort) to inspect **Your Steering**, **Auto Mount & Radar Calibration**, or send sanitized logs via **Give Feedback** (even offline over your phone's cellular connection).
 
