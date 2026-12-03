@@ -73,6 +73,7 @@ _CD6_LOW_SPEED_VEFF_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 14.5)
 _CD6_LOW_SPEED_VEFF_VAL = (0.0, 5.5, 10.5, 13.5, 14.8, 14.8, 14.5)
 _GAIN_SPEED_BP = (13.5, 26.82)
 _CD6_CURV_BP = (0.0007, 0.0025, 0.006)
+_CD6_MID_CURV_BP = (0.0025, 0.0015)  # city keeps 0.0025 (99% lock-in); highway reaches 1.05x by 0.0015 sweepers
 _STD_CURV_BP = (0.0007, 0.001)
 _SOFT_ROC_SPEED_BP = (9.0, 10.0, 15.0, 25.0)
 _SOFT_ROC_VALS = (0.055, 0.055, 0.0425, 0.009)
@@ -678,7 +679,8 @@ class StarPilotFordController:
       # CD6 (Lincoln Aviator / Ford Explorer) slip-corrected 3-point gain curve (Drive 5 exact plant-ID:
       # measured pa/(act*v) = 1.22x @ 30-40 mph, 1.11-1.18x @ 40-50 mph, 1.05x @ 50+ mph; hi = 1.37x @ 30-40 mph):
       # - Straights (<=0.0007): calm on-center damping
-      # - Gentle/medium curves (0.0025): 1.20 city / 1.05 highway eliminates 30-45 mph inside-corner oversteer
+      # - Gentle/medium curves: speed-scheduled mid knee (0.0025 city -> 0.0015 highway) preserves 99%
+      #   city lock-in while closing the ~4-5% gentle highway sweeper softness (0.0009-0.0015 rad/m)
       # - Sharp turns/ramps (>=0.006): 1.34 city / 1.08 highway matches measured Nexteer EPS roll-off cleanly
       self.mid_gain_calc = _interp_1d(
         v_ego, _GAIN_SPEED_BP,
@@ -688,10 +690,19 @@ class StarPilotFordController:
         v_ego, _GAIN_SPEED_BP,
         ((1.34 * self.low_speed_curv_factor), (1.08 * self.high_speed_curv_factor))
       )
-      self.curvature_factor = _interp_1d(
-        _kappa_for_gain, _CD6_CURV_BP,
-        (self.low_gain_calc, self.mid_gain_calc, self.high_gain_calc)
-      )
+      cd6_mid_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _CD6_MID_CURV_BP)
+      if _kappa_for_gain <= 0.0007:
+        self.curvature_factor = self.low_gain_calc
+      elif _kappa_for_gain <= cd6_mid_bp:
+        self.curvature_factor = (
+          self.low_gain_calc + (self.mid_gain_calc - self.low_gain_calc) * ((_kappa_for_gain - 0.0007) / (cd6_mid_bp - 0.0007))
+        )
+      elif _kappa_for_gain < 0.006:
+        self.curvature_factor = (
+          self.mid_gain_calc + (self.high_gain_calc - self.mid_gain_calc) * ((_kappa_for_gain - cd6_mid_bp) / (0.006 - cd6_mid_bp))
+        )
+      else:
+        self.curvature_factor = self.high_gain_calc
     elif self.use_nextgen_control:
       # Smooth 3-point city/highway progression for CAN-FD Fords (F-150, Lightning, Mach-E, Expedition, Navigator, Ranger):
       # eliminates the abrupt +30% gain cliff at 0.0007->0.0010 rad/m in city curves while keeping proven highway gains

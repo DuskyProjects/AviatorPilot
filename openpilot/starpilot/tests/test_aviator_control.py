@@ -898,6 +898,73 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       self.assertTrue(steering_learning(False, params, cp_torque))
       self.assertTrue(steering_learning(True, params, cp_torque))
 
+  def test_nextgen_lead_pole_calms_20hz_jitter_and_cd6_highway_sweeper_gain(self):
+    from types import SimpleNamespace
+    from opendbc.bluepilot_lateral.core.carcontroller_ext import SharedLateralState
+    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.starpilot.car.ford.aviator_nextgen_control import (
+      AviatorNextGenLateral, CANFD_BOF_PLANT_CONFIG, CANFD_SUV_PLANT_CONFIG, DEFAULT_AVIATOR_PLANT_CONFIG,
+    )
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+
+    # 1. All Next-Gen configs speed-schedule lead pole (0.03 city -> 0.075 hwy) & highway preview LPF (0.08)
+    for cfg in (DEFAULT_AVIATOR_PLANT_CONFIG, CANFD_BOF_PLANT_CONFIG, CANFD_SUV_PLANT_CONFIG):
+      self.assertAlmostEqual(cfg.lead_pole_city_tau_s, 0.03, places=4)
+      self.assertAlmostEqual(cfg.lead_pole_hwy_tau_s, 0.075, places=4)
+      self.assertAlmostEqual(cfg.preview_lpf_hwy_tau_s, 0.08, places=4)
+
+    # 20 Hz step input into 100 Hz Next-Gen conditioner must not spike > 1.35x step height
+    ng = AviatorNextGenLateral(dt=0.01, config=DEFAULT_AVIATOR_PLANT_CONFIG)
+    zeros = [0.0] * 33
+    for _ in range(20):
+      ng.condition_command(0.0, 29.0, zeros, 0.44, bypass=False, lane_centering_enabled=True)
+    peak = max(
+      ng.condition_command(0.0002, 29.0, zeros, 0.44, bypass=False, lane_centering_enabled=True)
+      for _ in range(5)
+    )
+    self.assertGreater(peak, 0.00018)
+    self.assertLess(peak, 0.00028)
+
+    # 2. CD6 highway sweeper mid-breakpoint tightens at 60+ mph while keeping straights & city unchanged
+    fp = gen_empty_fingerprint()
+    cp_av = CarInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp, [], True, False, False)
+    cp_f150 = CarInterface.get_params(CAR.FORD_F_150_MK14, fp, [], True, False, False)
+
+    def eval_gain(cp, v_ego, k):
+      model = SimpleNamespace(
+        meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
+        orientationRate=SimpleNamespace(z=[k * v_ego] * 33),
+        position=SimpleNamespace(x=[float(i) for i in range(33)]),
+      )
+      inputs = SimpleNamespace(
+        model=model, lp=SimpleNamespace(steeringAngleOffsetDeg=0.0), lateral_delay=0.44,
+        get_current_curvature=lambda _cs: k,
+      )
+      ctrl = StarPilotFordController(cp, inputs, SharedLateralState())
+      ctrl.autotuner = None
+      ctrl.update_angle_params(None)
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc.actuators.curvature = k
+      cs = SimpleNamespace(
+        out=structs.CarState.new_message(canValid=True, vEgo=v_ego, vEgoRaw=v_ego).as_reader(),
+        eps_current_amps=6.0, lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+      )
+      ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+      return ctrl.curvature_factor
+
+    # Dead straight at 66 mph stays strictly at calm ANGLE_GAIN_LINCOLN_AVIATOR[0] (0.90x) low_gain_calc
+    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.0005), 0.90, places=3)
+    # Gentle 66 mph highway sweeper (0.0015 rad/m) reaches full 1.05x mid_gain_calc
+    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.0015), 1.05, places=3)
+    # City speed (<= 13.5 m/s) preserves exact 0.0025 mid knee (1.0 -> 1.20)
+    self.assertAlmostEqual(eval_gain(cp_av, 12.0, 0.0016), 1.10, places=2)
+    self.assertAlmostEqual(eval_gain(cp_av, 12.0, 0.0025), 1.20, places=2)
+    # Non-CD6 CAN-FD (F-150) remains unaffected at 0.0015 highway (mid knee still 0.0025)
+    f150_g = eval_gain(cp_f150, 29.5, 0.0015)
+    self.assertLess(f150_g, 1.02)
+
 
 if __name__ == "__main__":
   unittest.main()
