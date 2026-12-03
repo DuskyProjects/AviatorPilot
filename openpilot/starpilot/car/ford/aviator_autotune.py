@@ -474,6 +474,7 @@ class AviatorAngleAutoTuner:
     a_ego: float | None = None,
     lane_centering_enabled: bool = False,
     lane_error_m: float | None = None,
+    damper_active: bool = False,
   ) -> None:
     """Ingest one lateral frame (20 Hz or 100 Hz) and adapt Aviator angle factors if clean."""
     if not (math.isfinite(dt) and dt > 0.0):
@@ -596,9 +597,12 @@ class AviatorAngleAutoTuner:
         return
 
       # 4. High-speed straightaway / gentle curve regime (FordHighSpeedDampening_ang)
-      if v_d >= HIGH_SPEED_MIN_MPS and 0.00015 <= abs_cmd <= 0.00065:
+      if v_d >= HIGH_SPEED_MIN_MPS and abs_cmd <= 0.00065:
+        # Include zero-crossing samples (abs_cmd < 0.00015) where phase-lagged tracking error peaks.
         self._observe_straight_oscillation(cmd_d, measured_curvature)
-        if same_sign:
+        # Pause open-loop gain-ratio estimation while the ping-pong damper is actively
+        # reshaping AC commands, while still allowing oscillation & lane-pingpong backoff above.
+        if abs_cmd >= 0.00015 and same_sign and not damper_active:
           self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_d, measured_curvature, dt)
 
   def _observe_straight_oscillation(self, cmd_d: float, meas: float) -> None:

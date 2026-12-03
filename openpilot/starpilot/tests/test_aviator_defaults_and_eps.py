@@ -384,11 +384,19 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     cc_curve = structs.CarControl.new_message(enabled=True, latActive=True)
     cc_curve.actuators.curvature = 0.005
 
+    # 3. LatCtlRampType_D_Rq stays Fast (2) across normal straight/curve driving (no 0.0006 chatter),
+    #    uses Medium (1) in CD6 Slippery/Deep Conditions, and Immediate (3) on T3T6 recovery blips.
     c_f150 = make_ford_ctrl(FORD_CAR.FORD_F_150_MK14)
-    self.assertEqual(c_f150.update_angle_strategy(cc_straight.as_reader(), CS_hwy, cc_straight.as_reader().actuators).ramp_type, 1)
+    self.assertEqual(c_f150.update_angle_strategy(cc_straight.as_reader(), CS_hwy, cc_straight.as_reader().actuators).ramp_type, 2)
     self.assertEqual(c_f150.update_angle_strategy(cc_curve.as_reader(), CS_hwy, cc_curve.as_reader().actuators).ramp_type, 2)
     c_f150.recovery_ramp_frames_left = 3
     self.assertEqual(c_f150.update_angle_strategy(cc_straight.as_reader(), CS_hwy, cc_straight.as_reader().actuators).ramp_type, 3)
+
+    c_av = make_ford_ctrl(FORD_CAR.LINCOLN_AVIATOR_MK2)
+    CS_slip = SimpleNamespace(out=cs_hwy_out.as_reader(), eps_current_amps=5.0, lat_ctl_telemetry_seen=False,
+                              lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=7)
+    self.assertEqual(c_av.update_angle_strategy(cc_straight.as_reader(), CS_hwy, cc_straight.as_reader().actuators).ramp_type, 2)
+    self.assertEqual(c_av.update_angle_strategy(cc_straight.as_reader(), CS_slip, cc_straight.as_reader().actuators).ramp_type, 1)
 
     c_esc = make_ford_ctrl(FORD_CAR.FORD_ESCAPE_MK4)
     self.assertEqual(c_esc.update_angle_strategy(cc_straight.as_reader(), CS_hwy, cc_straight.as_reader().actuators).ramp_type, 2)

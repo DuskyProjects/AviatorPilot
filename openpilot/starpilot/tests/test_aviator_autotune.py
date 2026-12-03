@@ -101,6 +101,36 @@ class AviatorAutoTuneTest(unittest.TestCase):
     )
     self.assertLess(tuner_lag.get_targets()[KEY_HIGH_DAMPENING], 1.0)
 
+    # Even when AviatorPingPongDamper is actively damping (damper_active=True), auto-tune must
+    # NOT be blinded: oscillation backoff & lane ping-pong backoff still fire while open-loop
+    # gain-ratio increases stay paused.
+    tuner_damp = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.50})
+    _feed(
+      tuner_damp,
+      seconds=14.0,
+      v_ego=29.5,
+      delay_s=0.24,
+      cmd_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * t),
+      meas_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * (t - 0.50)),
+      damper_active=True,
+      lane_centering_enabled=True,
+      lane_error_m=0.0,
+    )
+    self.assertLess(tuner_damp.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+    self.assertEqual(tuner_damp.get_last_reason(KEY_HIGH_DAMPENING), "oscillation")
+    # And steady understeer while damper_active=True must NOT ratchet dampening upward.
+    tuner_damp_up = AviatorAngleAutoTuner()
+    _feed(
+      tuner_damp_up,
+      seconds=6.0,
+      v_ego=29.5,
+      delay_s=0.24,
+      cmd_fn=lambda _: 0.00040,
+      meas_fn=lambda _: 0.00028,
+      damper_active=True,
+    )
+    self.assertEqual(tuner_damp_up.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+
   def test_lane_change_understeer_adapts_on_0_05_grid(self):
     tuner = AviatorAngleAutoTuner()
     _feed(tuner, seconds=4.0, v_ego=24.0, cmd_fn=lambda _: 0.0012, meas_fn=lambda _: 0.0009, lane_change=True)

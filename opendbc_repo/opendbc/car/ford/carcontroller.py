@@ -254,7 +254,8 @@ class CarController(CarControllerBase):
           self.bp_speed_allow = False
         lead = getattr(self.bluepilot_inputs, "lead_one", None) if self.bluepilot_inputs is not None else None
         fcw_active = bool(fcw_alert or CS.out.stockFcw or CS.out.stockAeb)
-        if not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or stopping or fcw_active:
+        if (not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or
+            CS.out.leftBlinker or CS.out.rightBlinker or stopping or fcw_active):
           self.bp_accel_last = accel
         elif self.bp_speed_allow and lead is not None:
           d_rel, v_rel, v_lead = lead

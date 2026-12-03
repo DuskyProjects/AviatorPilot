@@ -59,13 +59,11 @@ _STALL_BLIP_FRAMES = 6       # mode-0 pulse length (6 frames @ 20 Hz = 300 ms)
 _STALL_COOLDOWN_S = 2.0      # re-arm delay after a pulse (release ramp + PSCM response time)
 _STALL_MAX_BLIPS = 3         # give up on a stuck episode; devLim telemetry keeps recording the stall
 _STALL_PROGRESS_EPS = 0.00002  # one native CAN curvature unit
-# Proactive hand-off blip (CD6 Nexteer PSCM): any sustained driver press (>=0.5s) attenuates
-# PSCM path-angle delivery (~50% observed in Drive 4 Seg 26). Firing a 300 ms mode-0 pulse on
-# press release while straight clears PSCM attenuation before the next corner.
-_PRESS_BLIP_MIN_S = 0.5      # continuous press duration before release earns a handoff reset pulse
-# The pulse releases steering for 300 ms; never fire it in a curve.
+# Closed-loop recovery: if 0x417/0x3CC reports RampOut or the deviation clip deadlocks without
+# steering progress, a 300 ms mode-0 pulse resets PSCM attenuation followed by Immediate ramp_type=3.
+# Never fire a blind mode-0 pulse on ordinary driver-press releases while steering is healthy.
 _BLIP_MAX_PATH_ANGLE = 0.10  # rad
-_AVIATOR_RECOVERY_RAMP_FRAMES = 10  # 0.5 s @ 20 Hz using ramp_type=3 (Immediate) after override/blip recovery
+_AVIATOR_RECOVERY_RAMP_FRAMES = 10  # 0.5 s @ 20 Hz using ramp_type=3 (Immediate) after stall-blip recovery
 
 # CD6 Nexteer T3T6 PSCM low-speed effective speed floor (calibrated on Drive 4-5 real frames):
 # The CD6 PSCM keeps a nearly constant path_angle/curvature ratio (~15-20 m) down to ~4 m/s (9 mph),
@@ -330,6 +328,7 @@ class StarPilotFordController:
     self._lane_center_offset_m = 0.0
     self._autotune_accum_dt = 0.0
     self._autotune_dirty = False
+    self._autotune_damper_active = False
     self.autotuner = AviatorAngleAutoTuner() if self._supports_autotune else None
 
   @property
@@ -434,6 +433,7 @@ class StarPilotFordController:
       self.recovery_ramp_frames_left = 0
       self._autotune_accum_dt = 0.0
       self._autotune_dirty = False
+      self._autotune_damper_active = False
       if self.autotuner is not None:
         self.autotuner.reset_episode()
       self.shared.precision_type = 1
@@ -484,6 +484,7 @@ class StarPilotFordController:
       self.recovery_ramp_frames_left = 0
       self._autotune_accum_dt = 0.0
       self._autotune_dirty = False
+      self._autotune_damper_active = False
       if self.autotuner is not None:
         self.autotuner.reset_episode()
       self.shared.precision_type = 1
@@ -508,18 +509,12 @@ class StarPilotFordController:
         self.stall_blip_frames_left = 0
         self.stall_blip_count = max(0, self.stall_blip_count - 1)
 
-    # Proactive hand-off blip (verified Nexteer T3T6/CD6 PSCM: Aviator, Explorer, F-150, Lightning,
-    # Expedition, Navigator, Ranger): reset press-induced PSCM attenuation right on the falling edge
-    # of a sustained driver press (>=0.5 s) while the wheel is straight instead of waiting for the next corner.
-    if self._is_nexteer_eps:
-      if CS.out.steeringPressed:
-        self.press_timer_s += self._steer_dt
-      else:
-        if (self.press_timer_s >= _PRESS_BLIP_MIN_S and self.stall_blip_cooldown_s <= 0.0
-            and self.stall_blip_frames_left <= 0
-            and abs(self.shared.path_angle_last) < _BLIP_MAX_PATH_ANGLE):
-          self.stall_blip_frames_left = self._stall_blip_frames
-        self.press_timer_s = 0.0
+    # Ordinary driver-press release never fires a blind mode-0 dropout while steering is healthy;
+    # genuine PSCM attenuation is caught closed-loop below via 0x417/0x3CC RampOut or stall deadlock.
+    if not CS.out.steeringPressed:
+      self.press_timer_s = 0.0
+    else:
+      self.press_timer_s += self._steer_dt
 
     # Stall-blip pulse in progress: hold lateral inactive (mode 0, all-zero signals -- the same
     # wire pattern as the human-turn override, no ford.h involvement) for _STALL_BLIP_FRAMES so the
@@ -545,6 +540,7 @@ class StarPilotFordController:
       self.bp_kappa_cmd = self.inputs.get_current_curvature(CS)
       self._autotune_accum_dt = 0.0
       self._autotune_dirty = False
+      self._autotune_damper_active = False
       if self.autotuner is not None:
         self.autotuner.reset_episode()
       self.shared.precision_type = 1
@@ -672,7 +668,10 @@ class StarPilotFordController:
     if is_aviator and chassis_drive_mode in (3, 4):
       # Lincoln Excite/Sport mode firms EPS rack response; add 5% on-center highway damping
       self.low_gain_calc *= 0.95
-    _kappa_for_gain = self.smoother.kappa_schedule(abs(kappa_cmd))
+    # BluePilot #171 kappa_schedule smooths the legacy 2-point (0.0007->0.0010) gain cliff on
+    # non-Next-Gen C2 Fords; Stratosphere Next-Gen platforms already use a smooth 3-point curve
+    # so bypassing avoids holding elevated curve gain during corner exit.
+    _kappa_for_gain = abs(kappa_cmd) if self.use_nextgen_control else self.smoother.kappa_schedule(abs(kappa_cmd))
     if is_aviator:
       # CD6 (Lincoln Aviator / Ford Explorer) slip-corrected 3-point gain curve (Drive 5 exact plant-ID:
       # measured pa/(act*v) = 1.22x @ 30-40 mph, 1.11-1.18x @ 40-50 mph, 1.05x @ 50+ mph; hi = 1.37x @ 30-40 mph):
@@ -810,8 +809,11 @@ class StarPilotFordController:
     # BluePilot: did the soft ROC clip actually limit the path_angle we wanted to send this frame?
     self.bp_angle_rate_limited = bool(abs(path_angle - _path_angle_pre_roc) > 1e-9)
 
-    # BluePilot #171: 1-LSB wire hold on outgoing path_angle (held frames are zero-ROC)
-    path_angle = self.smoother.wire(path_angle)
+    # BluePilot #171: 1-LSB wire hold on outgoing path_angle for legacy non-Next-Gen Fords only.
+    # Bypassed on Stratosphere Next-Gen platforms where AviatorNextGenLateral owns conditioning
+    # (a hysteresis deadband after phase-lead adds backlash lag and worsens 0.20 Hz sway).
+    if not self.use_nextgen_control:
+      path_angle = self.smoother.wire(path_angle)
 
     # Feed post-ROC / post-PSCM-clip realized curvature back into Smith internal model (exact anti-windup).
     if self.nextgen is not None and self.use_nextgen_control:
@@ -875,13 +877,11 @@ class StarPilotFordController:
     range_max = int(_clip(round(v_ego) * 2, 12, 60)) if is_aviator else 0
     if self._is_nexteer_eps and self.recovery_ramp_frames_left > 0:
       self.recovery_ramp_frames_left -= 1
-      ramp_type = 3  # Immediate re-entry after recovery blip (Nexteer T3T6/CD6 FIH_LA_function)
-    elif self._is_nexteer_eps and ((is_aviator and chassis_drive_mode in (7, 8, 9)) or
-                                   (v_ego >= 15.0 and abs(kappa_cmd) <= 0.0006 and not self.lane_change and
-                                    not (is_aviator and chassis_drive_mode in (3, 4)))):
-      ramp_type = 1  # Medium ramp on steady straight highway cruising / CD6 Slippery mode
+      ramp_type = 3  # Immediate re-entry after stall recovery blip (Nexteer T3T6/CD6 FIH_LA_function)
+    elif is_aviator and chassis_drive_mode in (7, 8, 9):
+      ramp_type = 1  # Medium ramp in CD6 Slippery / Deep Conditions drive modes
     else:
-      ramp_type = 2  # Fast ramp in curves, lane changes, Excite mode, and low speed
+      ramp_type = 2  # Fast ramp across normal driving (avoids 0.0006 threshold chatter & straightaway lag)
 
     if self.autotuner is not None:
       # Decimate to 20 Hz on 100 Hz cars to keep card's 10 ms real-time loop lightweight while
@@ -895,17 +895,21 @@ class StarPilotFordController:
         or bool(_in_hard_sat)
         or bool(self.bp_angle_rate_limited)
         or bool(self.shared.bp_curvature_deviation_limited)
-        or bool(self.nextgen is not None and self.use_nextgen_control and self.nextgen.last_hunt_intensity > 0.1)
         or abs(float(CS.out.steeringTorque)) >= 1.0
         or (30.0 <= abs_amps < 135.0)
         or abs(float(CS.out.aEgo)) >= 2.0
+      )
+      self._autotune_damper_active |= bool(
+        self.nextgen is not None and self.use_nextgen_control and self.nextgen.last_hunt_intensity > 0.1
       )
       self._autotune_accum_dt += self._steer_dt
       if self._autotune_accum_dt >= 0.049:
         obs_dt = self._autotune_accum_dt
         dirty = self._autotune_dirty
+        damper_active = self._autotune_damper_active
         self._autotune_accum_dt = 0.0
         self._autotune_dirty = False
+        self._autotune_damper_active = False
         lane_error_m = None
         if self._lane_centering_enabled and self.inputs.model is not None:
           md = self.inputs.model
@@ -936,6 +940,7 @@ class StarPilotFordController:
           a_ego=float(CS.out.aEgo),
           lane_centering_enabled=self._lane_centering_enabled,
           lane_error_m=lane_error_m,
+          damper_active=damper_active,
         )
 
     return LateralResult(

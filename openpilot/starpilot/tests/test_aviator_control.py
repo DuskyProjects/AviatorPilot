@@ -346,18 +346,27 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       self.assertGreater(res.path_angle, 0.080, f"{fp_name} low-speed path_angle too weak")
       self.assertLess(res.path_angle, 0.120)
 
-    # 2. Proactive post-press handoff blip fires on falling edge of >=0.5 s press while straight
+    # 2. Ordinary healthy press-release (lat_ctl_ste_stat=2) must NOT trigger a blind Mode-0 dropout;
+    #    genuine closed-loop 0x417 RampOut (lat_ctl_ste_stat=3) triggers the 300 ms pulse + ramp_type=3.
     ctrl = make_ctrl("FORD_EXPLORER_MK6")
     act_zero = SimpleNamespace(curvature=0.0)
     for _ in range(55):  # 0.55 s sustained press @ 100 Hz
-      ctrl.update_angle_strategy(cc, make_cs(12.0, pressed=True), act_zero)
+      ctrl.update_angle_strategy(cc, make_cs(28.0, pressed=True), act_zero)
+    res_rel = ctrl.update_angle_strategy(cc, make_cs(28.0, pressed=False), SimpleNamespace(curvature=0.001))
     self.assertFalse(ctrl.angle_stall_blip_active)
-    # Release press: proactive 300 ms mode-0 PSCM reset pulse activates immediately
-    res_rel = ctrl.update_angle_strategy(cc, make_cs(12.0, pressed=False), act_zero)
+    self.assertGreater(res_rel.path_angle, 0.0)
+
+    # Now simulate genuine PSCM RampOut (0x417 LatCtlSte_D_Stat == 3) while stalled hands-free:
+    cs_rampout = make_cs(12.0, pressed=False)
+    cs_rampout.lat_ctl_ste_stat = 3
+    for _ in range(30):  # 0.25 s @ 100 Hz (2x RampOut acceleration -> arms 300 ms blip)
+      res_ro = ctrl.update_angle_strategy(cc, cs_rampout, SimpleNamespace(curvature=0.002))
+      if ctrl.angle_stall_blip_active:
+        break
     self.assertTrue(ctrl.angle_stall_blip_active)
-    self.assertEqual(res_rel.path_angle, 0.0)
-    # Run through remaining 29 blip frames -> next frame uses ramp_type=3 (Immediate)
-    for _ in range(29):
+    self.assertEqual(res_ro.path_angle, 0.0)
+    # Run through remaining blip frames -> next frame uses ramp_type=3 (Immediate)
+    for _ in range(ctrl.stall_blip_frames_left):
       ctrl.update_angle_strategy(cc, make_cs(12.0, pressed=False), act_zero)
     res_rec = ctrl.update_angle_strategy(cc, make_cs(12.0, pressed=False), SimpleNamespace(curvature=0.001))
     self.assertFalse(ctrl.angle_stall_blip_active)
@@ -603,6 +612,21 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     out_hard, _ = cc_ctrl.update(CC, CS, 0)
     self.assertAlmostEqual(out_hard.accel, -0.07, places=4)
 
+    # 4. Signaling to pass bypasses highway gas=0 cap so LaneChangeGap can accelerate smoothly
+    cc_ctrl.bp_accel_last = 0.0
+    cc_ctrl.accel = 0.0
+    cc_ctrl.bluepilot_inputs.lead_one = (30.0, -0.5, 29.5)  # v_rel < -0.1, headway = 1.0s < 1.5s
+    cc_ctrl.frame = 0
+    CC, CS = make_inputs(30.0, 0.50)
+    out_nosig, _ = cc_ctrl.update(CC, CS, 0)
+    self.assertEqual(out_nosig.gas, 0.0)
+    cc_ctrl.frame = 0
+    cs_sig = CS.out.as_builder()
+    cs_sig.leftBlinker = True
+    CS.out = cs_sig.as_reader()
+    out_sig, _ = cc_ctrl.update(CC, CS, 0)
+    self.assertAlmostEqual(out_sig.gas, 0.50, places=3)
+
   def test_f150_lightning_and_mache_full_aviator_parity(self):
     from collections import defaultdict
     from types import SimpleNamespace
@@ -680,22 +704,36 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       # Smith Predictor must actively close the 25% curve understeer on all 3 platforms (even with Mach-E 0x082=55A)
       self.assertGreater(ctrl.nextgen.last_smith_trim, 0.0002, f"Smith inactive on {cp.carFingerprint}")
 
-    # 4. Proactive handoff blip fires on Nexteer T3T6 F-150 / Lightning; Mach-E RampOut accelerates stall recovery
+    # 4. Ordinary press-release does NOT drop steering on F-150 / Lightning; genuine 0x3CC RampOut does
     for cp in (cp_f150, cp_light):
       ctrl = make_ctrl(cp)
       cc_zero = structs.CarControl.new_message(enabled=True, latActive=True)
       cc_zero.actuators.curvature = 0.0
       cs_press = SimpleNamespace(
-        out=structs.CarState.new_message(canValid=True, vEgo=14.0, vEgoRaw=14.0, steeringPressed=True).as_reader(),
+        out=structs.CarState.new_message(canValid=True, vEgo=26.0, vEgoRaw=26.0, steeringPressed=True).as_reader(),
         lat_ctl_lim_stat=0, lat_ctl_ste_stat=2, lat_ctl_telemetry_seen=True, eps_current_amps=5.0, chassis_drive_mode=0,
       )
       cs_rel = SimpleNamespace(
-        out=structs.CarState.new_message(canValid=True, vEgo=14.0, vEgoRaw=14.0, steeringPressed=False).as_reader(),
+        out=structs.CarState.new_message(canValid=True, vEgo=26.0, vEgoRaw=26.0, steeringPressed=False).as_reader(),
         lat_ctl_lim_stat=0, lat_ctl_ste_stat=2, lat_ctl_telemetry_seen=True, eps_current_amps=5.0, chassis_drive_mode=0,
       )
       for _ in range(12):  # 0.60 s @ 20 Hz
         ctrl.update_angle_strategy(cc_zero.as_reader(), cs_press, cc_zero.as_reader().actuators)
-      res_blip = ctrl.update_angle_strategy(cc_zero.as_reader(), cs_rel, cc_zero.as_reader().actuators)
+      ctrl.update_angle_strategy(cc_zero.as_reader(), cs_rel, cc_zero.as_reader().actuators)
+      self.assertFalse(ctrl.angle_stall_blip_active, f"{cp.carFingerprint} must not blind-drop on healthy release")
+
+      # Genuine 0x3CC RampOut (LatCtlSte_D_Stat == 3) triggers closed-loop 300 ms recovery blip
+      cs_ro = SimpleNamespace(
+        out=structs.CarState.new_message(canValid=True, vEgo=14.0, vEgoRaw=14.0, steeringPressed=False).as_reader(),
+        lat_ctl_lim_stat=0, lat_ctl_ste_stat=3, lat_ctl_telemetry_seen=True, eps_current_amps=5.0, chassis_drive_mode=0,
+      )
+      cc_turn = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc_turn.actuators.curvature = 0.002
+      res_blip = None
+      for _ in range(10):
+        res_blip = ctrl.update_angle_strategy(cc_turn.as_reader(), cs_ro, cc_turn.as_reader().actuators)
+        if ctrl.angle_stall_blip_active:
+          break
       self.assertTrue(ctrl.angle_stall_blip_active, str(cp.carFingerprint))
       self.assertEqual(res_blip.path_angle, 0.0)
 
@@ -770,6 +808,59 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     self.assertEqual(res.precision_type, 1)
     # Preserved curvature must be ~0.0012 + 0.0005 * 0.905 = 0.00165 (NOT 0.0017 * 0.85 = 0.00144!)
     self.assertGreater(ctrl.bp_kappa_cmd, 0.00160)
+
+  def test_angle_smoother_bypassed_on_nextgen_and_preserved_on_legacy_c2(self):
+    from types import SimpleNamespace
+    from opendbc.car import structs
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+
+    fp = {b: {} for b in range(7)}
+    v = 25.0
+
+    def run_small_step(car_fp):
+      cp = FordInterface.get_params(car_fp, fp, [], False, False, False)
+      inputs = SimpleNamespace(
+        model=SimpleNamespace(
+          meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
+          orientationRate=SimpleNamespace(z=[0.0] * 33),
+          position=SimpleNamespace(x=[float(i) for i in range(33)]),
+        ),
+        lp=SimpleNamespace(steeringAngleOffsetDeg=0.0),
+        lateral_delay=0.24,
+        get_current_curvature=lambda _cs: 0.0,
+      )
+      shared = SimpleNamespace(
+        path_angle_last=0.0,
+        precision_type=1,
+        bp_curvature_deviation_limited=False,
+        human_turn_detector=SimpleNamespace(update=lambda *a, **k: False, reset=lambda: None),
+      )
+      ctrl = StarPilotFordController(cp, inputs, shared)
+      ctrl.smoother.configure(True, 2.0)  # 0.0005 rad wire deadband
+      cs = SimpleNamespace(
+        out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v, steeringTorque=0.0).as_reader(),
+        eps_current_amps=5.0, lat_ctl_telemetry_seen=False, lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+      )
+      cc0 = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc0.actuators.curvature = 0.0
+      ctrl.update_angle_strategy(cc0.as_reader(), cs, cc0.as_reader().actuators)
+      # Small 0.0003 rad target (< 0.0005 rad wire deadband): Next-Gen passes smoothly, Legacy C2 holds at 0.0
+      cc1 = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc1.actuators.curvature = 0.000012
+      res = ctrl.update_angle_strategy(cc1.as_reader(), cs, cc1.as_reader().actuators)
+      return ctrl.use_nextgen_control, res.path_angle
+
+    for ng_car in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_F_150_MK14, CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_MUSTANG_MACH_E_MK1):
+      is_ng, pa = run_small_step(ng_car)
+      self.assertTrue(is_ng, str(ng_car))
+      self.assertGreater(pa, 0.0, f"{ng_car} must bypass AngleSmoother.wire deadband")
+
+    for legacy_car in (CAR.FORD_ESCAPE_MK4, CAR.FORD_BRONCO_SPORT_MK1):
+      is_ng, pa = run_small_step(legacy_car)
+      self.assertFalse(is_ng, str(legacy_car))
+      self.assertEqual(pa, 0.0, f"{legacy_car} must preserve BluePilot #171 AngleSmoother.wire hold")
 
 
 if __name__ == "__main__":
