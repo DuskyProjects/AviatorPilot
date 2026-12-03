@@ -64,7 +64,11 @@ def atomic_json(path, value, mode=0o600):
   path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
   fd, temporary = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
   try:
-    os.fchmod(fd, mode)
+    try:
+      os.fchmod(fd, mode)
+    except BaseException:
+      os.close(fd)
+      raise
     with os.fdopen(fd, 'w') as handle:
       json.dump(value, handle)
       handle.flush()

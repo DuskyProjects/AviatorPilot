@@ -11,6 +11,14 @@ from openpilot.starpilot.galaxy.hotspot import HotspotSettings, STATUS_PATH, ato
 from openpilot.starpilot.system.pipe_worker import spawn
 
 
+def _write_status(payload):
+  """Best-effort status heartbeat in /tmp; never crash the daemon if /tmp tmpfs is full."""
+  try:
+    atomic_json(STATUS_PATH, payload)
+  except OSError:
+    pass
+
+
 def main():
   from openpilot.common.hardware import PC
   if PC or os.environ.get('OPENPILOT_PREFIX'):
@@ -64,7 +72,7 @@ def main():
             runtime = {'active': False, 'state': 'starting', 'reason': 'Starting hotspot service.', 'revision': revision}
           if time.monotonic() - last_reply > 20:
             raise RuntimeError('Worker unresponsive')
-        atomic_json(STATUS_PATH, {**runtime, 'revision': runtime.get('revision', revision), 'updated': time.monotonic()})
+        _write_status({**runtime, 'revision': runtime.get('revision', revision), 'updated': time.monotonic()})
       except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         if child is not None:
           if not child.stdin.closed:
@@ -76,15 +84,15 @@ def main():
             pass
           child.stdout.close()
           child = None
-        atomic_json(STATUS_PATH, {'active': False, 'state': 'error', 'reason': 'Hotspot service unavailable.',
-                                 'revision': revision, 'updated': time.monotonic()})
+        _write_status({'active': False, 'state': 'error', 'reason': 'Hotspot service unavailable.',
+                       'revision': revision, 'updated': time.monotonic()})
         stop.wait(15)
       stop.wait(2)
   finally:
     if child is not None and not child.stdin.closed:
       child.stdin.close()
-    atomic_json(STATUS_PATH, {'active': False, 'state': 'disabled', 'reason': 'Hotspot service stopped.',
-                             'revision': revision, 'updated': time.monotonic()})
+    _write_status({'active': False, 'state': 'disabled', 'reason': 'Hotspot service stopped.',
+                   'revision': revision, 'updated': time.monotonic()})
 
 
 if __name__ == '__main__':

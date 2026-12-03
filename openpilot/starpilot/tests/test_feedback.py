@@ -324,6 +324,32 @@ class TestStratosphereFeedback(unittest.TestCase):
       finally:
         mgr.close()
 
+  def test_format_swaglog_line_extracts_typed_msg_and_levelnum(self):
+    from openpilot.starpilot.galaxy.feedback import _format_swaglog_line
+    typed_warn = json.dumps({
+      "created": 1796260308.7,
+      "level": "WARNING",
+      "levelnum": 30,
+      "filename": "radar_interface.py",
+      "msg$s": "Ford radar bus silent for 5 s at 10.0.0.154",
+    })
+    ok, formatted = _format_swaglog_line(typed_warn, redactions=())
+    self.assertTrue(ok)
+    self.assertIn("WARNING radar_interface.py", formatted)
+    self.assertIn("Ford radar bus silent for 5 s", formatted)
+    self.assertNotIn("10.0.0.154", formatted)
+
+    typed_err_info_only = json.dumps({
+      "created": 1796260309.0,
+      "level": "INFO",
+      "levelnum": 40,
+      "filename": "hotspot_daemon.py",
+      "msg$s": "status write skipped",
+    })
+    ok2, formatted2 = _format_swaglog_line(typed_err_info_only, redactions=())
+    self.assertTrue(ok2)
+    self.assertIn("status write skipped", formatted2)
+
 
 if __name__ == "__main__":
   unittest.main()

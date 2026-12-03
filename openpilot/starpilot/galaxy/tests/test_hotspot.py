@@ -474,3 +474,13 @@ def test_a_pause_request_expires_on_its_own_and_a_bad_file_never_pauses(tmp_path
   hotspot.clear_pause(path)
   hotspot.clear_pause(path)
   assert not path.exists()
+
+
+def test_hotspot_daemon_write_status_survives_enospc(monkeypatch):
+  import errno
+  from openpilot.starpilot.galaxy import hotspot_daemon
+  def full_tmp(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, 'No space left on device')
+  monkeypatch.setattr(hotspot_daemon, 'atomic_json', full_tmp)
+  # Must swallow transient /tmp ENOSPC cleanly instead of crashing the daemon in except/finally.
+  hotspot_daemon._write_status({'active': False, 'state': 'disabled', 'reason': ''})

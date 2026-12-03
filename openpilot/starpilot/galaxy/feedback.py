@@ -639,13 +639,21 @@ def _format_swaglog_line(raw_line: str, *, redactions: tuple[str, ...]) -> tuple
       obj = None
     if isinstance(obj, dict):
       level = str(obj.get("levelname") or obj.get("level") or "INFO").upper()
-      lvlno = int(obj.get("levelno") or 20) if str(obj.get("levelno") or "").isdigit() else 20
+      lvl_raw = obj.get("levelno") if obj.get("levelno") is not None else obj.get("levelnum")
+      lvlno = int(lvl_raw) if str(lvl_raw or "").isdigit() else 20
       msg_obj = obj.get("msg")
+      if msg_obj is None:
+        msg_obj = obj.get("msg$s")
+      if msg_obj is None:
+        for k, v in obj.items():
+          if k.startswith("msg$") and v is not None:
+            msg_obj = v
+            break
       if isinstance(msg_obj, dict):
         msg = json.dumps(msg_obj, separators=(",", ":"))
       else:
         msg = str(msg_obj or "")
-      exc = str(obj.get("exc_info") or "")
+      exc = str(obj.get("exc_info") or obj.get("exc_info$s") or obj.get("error") or obj.get("error$s") or "")
       if exc:
         msg = f"{msg} | {exc.splitlines()[-1]}" if msg else exc.splitlines()[-1]
       mod = str(obj.get("filename") or obj.get("name") or obj.get("ctx", {}).get("daemon", "") or "")
