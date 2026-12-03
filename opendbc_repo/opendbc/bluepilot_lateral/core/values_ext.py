@@ -154,8 +154,11 @@ LANE_CHANGE_FACTOR_LOW = 0.95
 ANGLE_GAIN_CAN = (1.00, 1.15)
 # CAN-FD body-on-frame trucks (F-150, Lightning, Expedition, Ranger)
 ANGLE_GAIN_CANFD_BOF = (0.95, 0.95)
-# CAN-FD unibody SUVs (Mustang Mach-E, Escape MK4.5)
+# CAN-FD unibody SUVs (Escape MK4.5)
 ANGLE_GAIN_CANFD_SUV = (1.00, 1.05)
+# Mustang Mach-E (GE1 CAN-FD): calibrated from real-world 62-min highway telemetry (Issue #2) —
+# 1.00 straightaway baseline oscillated until damped while highway curves tracked ~1.10x.
+ANGLE_GAIN_MACH_E = (0.92, 1.10)
 # CD6 RWD/AWD platform (Lincoln Aviator MK2 / U611 & Ford Explorer MK6 / U625, Classic CAN):
 # Measured 66 mph straightaway plant gain was 1.15-1.23x at 1.00 baseline; 0.90 brings straight
 # on-center gain right to ~1.0x (eliminating 0.20 Hz sway) while keeping curve gains (1.05/1.08) intact.
@@ -173,7 +176,9 @@ ANGLE_GAIN_CANFD_BOF_CARS = frozenset({
   "FORD_RANGER_MK2",
 })
 ANGLE_GAIN_CANFD_SUV_CARS = frozenset({
-  "FORD_MUSTANG_MACH_E_MK1",
   "FORD_ESCAPE_MK4_5",
+})
+ANGLE_GAIN_MACH_E_CARS = frozenset({
+  "FORD_MUSTANG_MACH_E_MK1",
 })
 ANGLE_GAIN_LINCOLN_AVIATOR_CARS = FORD_CD6_CARS

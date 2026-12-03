@@ -22,7 +22,7 @@ from opendbc.bluepilot_lateral.core.angle_smoothing import AngleSmoother
 from opendbc.bluepilot_lateral.core.lateral_curv_ext import LateralResult
 from opendbc.bluepilot_lateral.core.values_ext import (
   ANGLE_GAIN_CAN, ANGLE_GAIN_CANFD_BOF, ANGLE_GAIN_CANFD_BOF_CARS, ANGLE_GAIN_CANFD_SUV, ANGLE_GAIN_CANFD_SUV_CARS,
-  ANGLE_GAIN_LINCOLN_AVIATOR, ANGLE_GAIN_LINCOLN_AVIATOR_CARS,
+  ANGLE_GAIN_LINCOLN_AVIATOR, ANGLE_GAIN_LINCOLN_AVIATOR_CARS, ANGLE_GAIN_MACH_E, ANGLE_GAIN_MACH_E_CARS,
   BP_ANGLE_LIMITS, BP_ANGLE_LIMITS_100HZ, LANE_CHANGE_FACTOR_BP, LANE_CHANGE_FACTOR_LOW,
 )
 from opendbc.bluepilot_lateral.params.manifest import default, value
@@ -350,6 +350,8 @@ class StarPilotFordController:
       low, high = ANGLE_GAIN_CANFD_BOF
     elif fp in ANGLE_GAIN_CANFD_SUV_CARS:
       low, high = ANGLE_GAIN_CANFD_SUV
+    elif fp in ANGLE_GAIN_MACH_E_CARS:
+      low, high = ANGLE_GAIN_MACH_E
     elif fp in ANGLE_GAIN_LINCOLN_AVIATOR_CARS:
       low, high = ANGLE_GAIN_LINCOLN_AVIATOR
     else:

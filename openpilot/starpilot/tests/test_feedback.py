@@ -98,13 +98,16 @@ class TestStratosphereFeedback(unittest.TestCase):
         "laneCentering": {"biasCm": 1.1, "stdCm": 7.5, "pingPongEpisodes": 0},
       }), encoding="utf-8")
       (storage / "mount_geometry.json").write_text(json.dumps({
+        "version": 1,
+        "fingerprint": "FORD_F_150_MK14",
         "vin": "5LM5J7XC0LGL00001",
-        "camera_offset_m": -0.024,
-        "radar_offset_m": 0.015,
-        "radar_angle_deg": 0.12,
-        "hood_length_m": 1.92,
-        "converged": True,
-        "samples": 1200,
+        "camera_y_offset_m": -0.024,
+        "camera_y_samples": 120,
+        "radar_y_offset_m": 0.015,
+        "radar_yaw_rad": 0.0021,
+        "radar_align_samples": 900,
+        "radar_to_camera_m": 1.92,
+        "radar_to_camera_samples": 180,
       }), encoding="utf-8")
       (storage / "aviator-autotune-history.jsonl").write_text(json.dumps({
         "ts": 1764600005.0,
@@ -145,7 +148,7 @@ class TestStratosphereFeedback(unittest.TestCase):
         events_loader=lambda _path: [],
       )
       try:
-        # Context includes log stats, recent drives picker, and outbox
+        # Context includes log stats, recent drives picker, real mount calibration, and outbox
         ctx = mgr.context()
         self.assertTrue(ctx["relayConfigured"])
         self.assertEqual(ctx["logStats"]["crashCount"], 2)
@@ -154,6 +157,14 @@ class TestStratosphereFeedback(unittest.TestCase):
         self.assertEqual(ctx["suggestedRouteId"], "0000000a--6cceebcf41")
         self.assertEqual(len(ctx["recentDrives"]), 2)
         self.assertEqual(ctx["outbox"]["queued"], [])
+        mc = ctx["tuning"]["mountCalibration"]
+        self.assertTrue(mc["hasData"])
+        self.assertTrue(mc["converged"])
+        self.assertEqual(mc["samples"], 1200)
+        self.assertAlmostEqual(mc["cameraOffsetCm"], -2.4, places=1)
+        self.assertAlmostEqual(mc["radarOffsetCm"], 1.5, places=1)
+        self.assertAlmostEqual(mc["hoodLengthM"], 1.92, places=2)
+        self.assertNotIn("vin", mc)
 
         # Preview builds full Markdown + extended log comment + phone relay URL with ZERO PII
         prev = mgr.submit({
@@ -349,6 +360,45 @@ class TestStratosphereFeedback(unittest.TestCase):
     ok2, formatted2 = _format_swaglog_line(typed_err_info_only, redactions=())
     self.assertTrue(ok2)
     self.assertIn("status write skipped", formatted2)
+
+  def test_latest_drive_auto_analyzes_when_review_cache_missing(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      storage = root / "starpilot"
+      log_root = root / "realdata"
+      swag_root = root / "log"
+      storage.mkdir(parents=True)
+      swag_root.mkdir(parents=True)
+      seg = log_root / "00000009--fb8e49349e--0"
+      seg.mkdir(parents=True)
+      (seg / "rlog.zst").write_bytes(b"fake")
+
+      params = _FakeParams({"SelectedVehicle": "FORD_MUSTANG_MACH_E_MK1", "GitBranch": "stable"})
+      mgr = FeedbackManager(
+        params=params,
+        storage_root=storage,
+        log_root=log_root,
+        swaglog_root=swag_root,
+        repo_root=root,
+        events_loader=lambda _path: [],
+      )
+      try:
+        ctx = mgr.context()
+        self.assertTrue(ctx["hasLatestDrive"])
+        self.assertEqual(ctx["suggestedRouteId"], "00000009--fb8e49349e")
+        prev = mgr.submit({
+          "category": "steering",
+          "severity": "minor",
+          "title": "Check automatic latest drive summary",
+          "description": "Submitting with default latest drive and no cached review must still attach telemetry.",
+          "selectedDriveId": "latest",
+          "mode": "preview",
+        })
+        self.assertTrue(prev["ok"])
+        self.assertIn("Latest Drive Telemetry Summary", prev["markdown"])
+        self.assertIn('"source": "selected_route_analysis"', prev["markdown"])
+      finally:
+        mgr.close()
 
 
 if __name__ == "__main__":

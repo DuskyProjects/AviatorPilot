@@ -366,6 +366,43 @@ class AviatorAutoTuneTest(unittest.TestCase):
       )
     self.assertEqual(tuner2.get_targets()[KEY_LANE_STRENGTH], 1.50)
 
+  def test_oscillation_cooldown_blocks_immediate_upward_bounce_and_preserves_down_reason(self):
+    tuner = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.96})
+    # Pure phase-lagged 0.20 Hz straightaway oscillation (unit amplitude -> gain_ratio=1.0 inside deadband,
+    # so oscillation detector specifically triggers backoff 0.96 -> 0.95).
+    _feed(
+      tuner,
+      seconds=14.0,
+      v_ego=29.5,
+      delay_s=0.24,
+      cmd_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * t),
+      meas_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * (t - 0.50)),
+    )
+    self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 0.95)
+    self.assertEqual(tuner.get_last_reason(KEY_HIGH_DAMPENING, old_val=0.96, new_val=0.95), "oscillation")
+    # During the 120 s post-oscillation settle window, understeer on straightaways must NOT bounce it back up!
+    _feed(
+      tuner,
+      seconds=20.0,
+      v_ego=29.5,
+      delay_s=0.24,
+      cmd_fn=lambda _: 0.00040,
+      meas_fn=lambda _: 0.00024,
+    )
+    self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 0.95)
+    # After 120 s settling passes, upward gain_ratio can step once, yet a net-downward persist still reports 'oscillation'.
+    _feed(
+      tuner,
+      seconds=110.0,
+      v_ego=29.5,
+      delay_s=0.24,
+      cmd_fn=lambda _: 0.00040,
+      meas_fn=lambda _: 0.00024,
+    )
+    self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 0.96)
+    self.assertEqual(tuner.get_last_reason(KEY_HIGH_DAMPENING, old_val=0.98, new_val=0.96), "oscillation")
+    self.assertTrue(tuner.get_last_reason(KEY_HIGH_DAMPENING, old_val=0.95, new_val=0.96).startswith("gain_ratio="))
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -205,7 +205,7 @@ class BluePilotInputs:
       if result.committed and result.verified:
         tuner.mark_persisted(key, new_val)
         self._last_raw_factors[key] = format_param(new_val)
-        reason = tuner.get_last_reason(key)
+        reason = tuner.get_last_reason(key, old_val=old_val, new_val=new_val)
         cloudlog.info(f"AviatorAutoTune persisted {key}: {old_val:g} -> {new_val:g}" + (f" ({reason})" if reason else ""))
         _append_aviator_history(key, old_val, new_val, reason or "")
       # Persist at most one key per refresh cycle to avoid back-to-back flash fsync stalls.

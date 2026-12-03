@@ -169,6 +169,8 @@ OSC_WINDOW_S = 12.0
 OSC_ERROR_AMP = 0.00010            # rad/m tracking residual threshold
 OSC_MIN_REVERSALS = 4              # >= 4 half-cycles in 12 s (>= 0.17 Hz hunting)
 OSC_MIN_SPACING_S = 0.25
+OSC_COOLDOWN_S = 30.0              # at most -0.04 per 120 s persist window (prevents runaway -0.08 drops)
+OSC_UP_BLOCK_S = 120.0             # block open-loop upward gain nudges for 2 min after oscillation backoff
 
 # Lateral lane-position ping-pong & persistent drift detector (LaneCenteringStrength)
 LANE_MIN_VEGO_MPS = 13.5           # ~30 mph minimum for clean lane-position tuning
@@ -249,6 +251,7 @@ class AviatorAngleAutoTuner:
     self._osc_side: int = 0
     self._osc_last_flip_t: float = -1e9
     self._osc_reversals: deque[float] = deque(maxlen=16)
+    self._osc_up_block_until: float = -1e9
 
     # Lateral lane-position ping-pong & drift tracker (LaneCenteringStrength)
     self._lane_osc_side: int = 0
@@ -264,6 +267,8 @@ class AviatorAngleAutoTuner:
     self._last_persist_t: dict[str, float] = {}
     self._pending_writes: dict[str, float] = {}
     self._last_reasons: dict[str, str] = {}
+    self._last_up_reasons: dict[str, str] = {}
+    self._last_down_reasons: dict[str, str] = {}
     self._buckets: dict[str, _BucketStats] = {}
 
     for key, spec in SPECS.items():
@@ -314,8 +319,13 @@ class AviatorAngleAutoTuner:
         self._known_disk[key] = val
         self._pending_writes.pop(key, None)
 
-  def get_last_reason(self, key: str) -> str:
+  def get_last_reason(self, key: str, *, old_val: float | None = None, new_val: float | None = None) -> str:
     with self._lock:
+      if old_val is not None and new_val is not None:
+        if new_val < old_val - 1e-6 and key in self._last_down_reasons:
+          return self._last_down_reasons[key]
+        if new_val > old_val + 1e-6 and key in self._last_up_reasons:
+          return self._last_up_reasons[key]
       return self._last_reasons.get(key, "")
 
   def sync_saved(self, saved_values: dict[str, float]) -> None:
@@ -436,6 +446,10 @@ class AviatorAngleAutoTuner:
     self._buckets[key].last_update_t = self._t
     if reason:
       self._last_reasons[key] = reason
+      if candidate > current:
+        self._last_up_reasons[key] = reason
+      elif candidate < current:
+        self._last_down_reasons[key] = reason
     if abs(candidate - self._known_disk[key]) > 1e-6:
       self._pending_writes[key] = candidate
     return True
@@ -625,9 +639,10 @@ class AviatorAngleAutoTuner:
     if (
       len(self._osc_reversals) >= OSC_MIN_REVERSALS
       and self._t >= bucket.manual_grace_until
-      and (self._t - bucket.last_update_t) >= spec.cooldown_s
+      and (self._t - bucket.last_update_t) >= OSC_COOLDOWN_S
     ):
       self._step_factor(KEY_HIGH_DAMPENING, -spec.step, reason="oscillation")
+      self._osc_up_block_until = self._t + OSC_UP_BLOCK_S
       self._osc_reversals.clear()
       bucket.reset()
 
@@ -708,6 +723,8 @@ class AviatorAngleAutoTuner:
     current = self._targets[key]
     desired = current / gain_ratio
     delta = LEARNING_RATE * (desired - current)
+    if key == KEY_HIGH_DAMPENING and delta > 0.0 and self._t < self._osc_up_block_until:
+      return
     if abs(delta) < spec.step:
       delta = math.copysign(spec.step, delta)
     self._step_factor(key, delta, reason=f"gain_ratio={gain_ratio:.3f}")

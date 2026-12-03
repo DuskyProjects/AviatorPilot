@@ -862,6 +862,42 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       self.assertFalse(is_ng, str(legacy_car))
       self.assertEqual(pa, 0.0, f"{legacy_car} must preserve BluePilot #171 AngleSmoother.wire hold")
 
+  def test_mach_e_baseline_gain_and_angle_car_flm_skip(self):
+    from types import SimpleNamespace
+    from opendbc.bluepilot_lateral.core.values_ext import ANGLE_GAIN_CANFD_SUV, ANGLE_GAIN_MACH_E
+    from opendbc.car import structs
+    from opendbc.car.ford.values import CAR, FordFlags
+    from openpilot.common.params import Params
+    from openpilot.common.prefix import OpenpilotPrefix
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+    from openpilot.system.manager.process_config import steering_learning
+
+    def gains_for(car_fp):
+      cp = SimpleNamespace(carFingerprint=car_fp, flags=int(FordFlags.CANFD), wheelbase=2.984)
+      ctrl = StarPilotFordController(cp, SimpleNamespace(), SimpleNamespace())
+      ctrl.update_angle_params(None)
+      return (ctrl.path_angle_gain_lowC_highV, ctrl.path_angle_gain_highC_highV)
+
+    self.assertEqual(gains_for(CAR.FORD_MUSTANG_MACH_E_MK1), ANGLE_GAIN_MACH_E)
+    self.assertEqual(ANGLE_GAIN_MACH_E, (0.92, 1.10))
+    self.assertEqual(gains_for(CAR.FORD_ESCAPE_MK4_5), ANGLE_GAIN_CANFD_SUV)
+    self.assertEqual(ANGLE_GAIN_CANFD_SUV, (1.00, 1.05))
+
+    with OpenpilotPrefix():
+      params = Params()
+      cp_angle = structs.CarParams.new_message(
+        brand="ford", carFingerprint="FORD_MUSTANG_MACH_E_MK1",
+        steerControlType=structs.CarParams.SteerControlType.angle,
+      )
+      cp_torque = structs.CarParams.new_message(
+        brand="hyundai", carFingerprint="HYUNDAI_IONIQ_6",
+        steerControlType=structs.CarParams.SteerControlType.torque,
+      )
+      self.assertFalse(steering_learning(False, params, cp_angle))
+      self.assertFalse(steering_learning(True, params, cp_angle))
+      self.assertTrue(steering_learning(False, params, cp_torque))
+      self.assertTrue(steering_learning(True, params, cp_torque))
+
 
 if __name__ == "__main__":
   unittest.main()

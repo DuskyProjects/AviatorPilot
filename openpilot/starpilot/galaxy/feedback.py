@@ -388,20 +388,38 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
       for key in (KEY_LOW_SPEED, KEY_HIGH_SPEED, KEY_HIGH_DAMPENING, KEY_LANE_CHANGE)
     }
 
-  # Mount & Radar calibration (strictly stripped of VIN)
+  # Mount & Radar calibration (reads real mount_geometry.json schema via snapshot_geometry; strictly VIN-free)
   mount_path = storage_root / "mount_geometry.json"
   if mount_path.is_file():
     try:
-      m = json.loads(mount_path.read_text(encoding="utf-8", errors="ignore"))
-      if isinstance(m, dict):
-        info["mountCalibration"] = {
-          "cameraOffsetCm": round(float(m.get("camera_offset_m", 0.0)) * 100.0, 1),
-          "radarOffsetCm": round(float(m.get("radar_offset_m", 0.0)) * 100.0, 1),
-          "radarAngleDeg": round(float(m.get("radar_angle_deg", 0.0)), 2),
-          "hoodLengthM": round(float(m.get("hood_length_m", 0.0)), 2),
-          "converged": bool(m.get("converged", False)),
-          "samples": int(m.get("samples", 0)),
-        }
+      from openpilot.starpilot.lateral.mount_calibration import snapshot_geometry
+
+      snap = snapshot_geometry(mount_path, fingerprint=fp or None)
+      cam = snap["cameraMount"]
+      radar_align = snap["radarAlignment"]
+      radar_dx = snap["radarToCamera"]
+      total_samples = int(cam["samples"]) + int(radar_align["samples"]) + int(radar_dx["samples"])
+      info["mountCalibration"] = {
+        "hasData": bool(snap["hasData"]),
+        "cameraOffsetCm": cam["effectiveYOffsetCm"],
+        "cameraLearnedCm": cam["yOffsetCm"],
+        "cameraSamples": cam["samples"],
+        "cameraBlendPct": cam["blendPercent"],
+        "radarOffsetCm": radar_align["yOffsetCm"],
+        "radarAngleDeg": radar_align["yawDeg"],
+        "radarAlignSamples": radar_align["samples"],
+        "radarAlignBlendPct": radar_align["blendPercent"],
+        "hoodLengthM": radar_dx["effectiveM"],
+        "hoodLearnedM": radar_dx["learnedM"],
+        "radarToCameraSamples": radar_dx["samples"],
+        "radarToCameraBlendPct": radar_dx["blendPercent"],
+        "converged": bool(
+          cam["blendPercent"] >= 100.0
+          or radar_align["blendPercent"] >= 100.0
+          or radar_dx["blendPercent"] >= 100.0
+        ),
+        "samples": total_samples,
+      }
     except Exception:
       pass
 
@@ -1372,23 +1390,41 @@ class FeedbackManager:
     selected_drive_id: str,
     cached_drive: dict[str, Any] | None,
     cached_route_id: str | None,
+    *,
+    allow_analyze_latest: bool = False,
   ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     if selected_drive_id == "none":
       return None, []
-    if not selected_drive_id or selected_drive_id == "latest" or selected_drive_id == cached_route_id:
+    target_drive_id = selected_drive_id
+    if not target_drive_id or target_drive_id == "latest":
+      if not allow_analyze_latest:
+        return cached_drive, []
+      recent = _list_recent_drives(self._get_log_root(), cached_route_id=cached_route_id, limit=1)
+      if not recent:
+        return cached_drive, []
+      newest_id = str(recent[0].get("routeId") or "")
+      if not newest_id or (cached_drive is not None and newest_id == cached_route_id):
+        return cached_drive, []
+      target_drive_id = newest_id
+    elif target_drive_id == cached_route_id and cached_drive is not None:
       return cached_drive, []
     with self._lock:
-      if selected_drive_id in self._route_cache:
-        return self._route_cache[selected_drive_id]
+      if target_drive_id in self._route_cache:
+        cached_summary, cached_events = self._route_cache[target_drive_id]
+        if cached_summary is not None or selected_drive_id not in ("", "latest"):
+          return cached_summary, cached_events
+        return cached_drive, []
     summary, route_events = _analyze_route_for_feedback(
       self._get_log_root(),
-      selected_drive_id,
+      target_drive_id,
       events_loader=self._events_loader,
     )
     with self._lock:
       if len(self._route_cache) >= 4:
         self._route_cache.pop(next(iter(self._route_cache)))
-      self._route_cache[selected_drive_id] = (summary, route_events)
+      self._route_cache[target_drive_id] = (summary, route_events)
+    if summary is None and selected_drive_id in ("", "latest"):
+      return cached_drive, []
     return summary, route_events
 
   def _gather_all(self, *, full_logs: bool = False, selected_drive_id: str = "") -> dict[str, Any]:
@@ -1403,7 +1439,10 @@ class FeedbackManager:
     tuning = _collect_tuning_info(params, vehicle, storage_root)
     cached_drive, suggested_route = _collect_latest_drive(storage_root)
     drive_summary, route_autotune_events = self._resolve_drive_telemetry(
-      selected_drive_id, cached_drive, suggested_route,
+      selected_drive_id,
+      cached_drive,
+      suggested_route,
+      allow_analyze_latest=full_logs,
     )
     autotune_history = _collect_autotune_history(storage_root, max_items=60 if full_logs else 20)
     crash_logs = _collect_crash_logs(
@@ -1439,6 +1478,7 @@ class FeedbackManager:
       self._get_log_root(),
       cached_route_id=bundle["suggestedRouteId"],
     )
+    suggested_route_id = bundle["suggestedRouteId"] or (recent_drives[0]["routeId"] if recent_drives else None)
     outbox = self._outbox_summary()
     if outbox["queued"]:
       self._ensure_flush_thread()
@@ -1454,8 +1494,8 @@ class FeedbackManager:
       "software": bundle["software"],
       "tuning": bundle["tuning"],
       "ecuFirmwareCount": len(bundle["ecuFirmware"]),
-      "hasLatestDrive": bundle["latestDrive"] is not None,
-      "suggestedRouteId": bundle["suggestedRouteId"],
+      "hasLatestDrive": bundle["latestDrive"] is not None or bool(recent_drives),
+      "suggestedRouteId": suggested_route_id,
       "recentDrives": recent_drives,
       "outbox": outbox,
       "logStats": {

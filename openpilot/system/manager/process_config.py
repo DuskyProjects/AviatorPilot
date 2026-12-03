@@ -78,6 +78,8 @@ def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
 
 
 def steering_learning(started: bool, params: Params, CP: car.CarParams) -> bool:
+  if CP.steerControlType == car.CarParams.SteerControlType.angle:
+    return False  # FLM only learns torque-steering vehicles; angle cars use their native controller learner.
   if not started:
     return True  # Parked route analysis; current preference is checked before any tune write.
   from openpilot.starpilot.lateral.learning_preferences import read_preference
