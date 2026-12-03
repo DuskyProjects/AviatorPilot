@@ -141,19 +141,22 @@ class AviatorPlantConfig:
   residual_lead_scale: float = 0.35
 
   # Road-curvature-aware 0.20 Hz straightaway ping-pong damper.
-  # Strictly scoped to true dead-straight roads (<=0.18 mrad/m) now that AngleSmoother +
-  # highway_center_damping handle normal highway calm, so gentle highway bends & right-crown
-  # drift recoveries keep 100% steering authority.
+  # Threshold 0.00045 sits cleanly above real straight-highway modelV2 noise (p90 <= 0.00036)
+  # and strictly below real highway curves (p25 >= 0.00084). Keeping a 10 s DC baseline
+  # minimizes damper lag at 0.20 Hz (-2.5 deg) while strong extra phase-lead (+0.24 s)
+  # cancels PSCM transport lag to collapse hunting; one-sided road-crown / drift recoveries
+  # have zero sign reversals so hunt_intensity stays 0 and passes through 100% untouched.
   damper_min_speed_mps: float = 13.0
-  damper_max_road_kappa: float = 0.00018
+  damper_max_road_kappa: float = 0.00045
   damper_max_cmd_kappa: float = 0.00120
   damper_dc_tau_s: float = 10.0
-  damper_peak_thresh: float = 0.00014
-  damper_window_s: float = 13.0
+  damper_peak_thresh: float = 0.00008
+  damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
-  damper_max_atten: float = 0.38      # tames true dead-straight 0.20 Hz hunting without starving curves
-  damper_extra_lead_s: float = 0.16   # extra phase-lead ONLY during verified dead-straight hunting
-  damper_decay_tau_s: float = 3.0
+  damper_max_atten: float = 0.36      # attenuates 0.20 Hz AC sway while preserving closed-loop damping ratio
+  damper_extra_lead_s: float = 0.24   # phase-lead boost during active hunting (+18 deg net @ 0.20 Hz)
+  damper_decay_tau_s: float = 3.5
+  damper_curve_clear_s: float = 0.35  # ignore brief <350 ms horizon ripples before clearing reversal history
 
   # Multi-channel 0x3D3 c3 (LatCtlCurv_NoRate_Actl) clothoid hardware feedforward (1/m^2)
   # Panda ford.h (ford_bp_100hz) enforces +-0.00040 1/m^2 (+-1600 CAN) & 1.0e-5/tick (40 CAN/10ms).
@@ -498,6 +501,7 @@ class AviatorPingPongDamper:
     self._curv_dc = 0.0
     self._last_sign = 0
     self._reversals: deque[float] = deque(maxlen=16)
+    self._non_straight_s = 0.0
     self.hunt_intensity = 0.0
 
   def reset(self) -> None:
@@ -505,6 +509,7 @@ class AviatorPingPongDamper:
     self._curv_dc = 0.0
     self._last_sign = 0
     self._reversals.clear()
+    self._non_straight_s = 0.0
     self.hunt_intensity = 0.0
 
   def update(
@@ -534,9 +539,15 @@ class AviatorPingPongDamper:
       if self.hunt_intensity < 1e-3:
         self.hunt_intensity = 0.0
       if not road_straight:
-        self._reversals.clear()
-        self._last_sign = 0
+        self._non_straight_s += self.dt
+        if self._non_straight_s >= cfg.damper_curve_clear_s:
+          self._reversals.clear()
+          self._last_sign = 0
+      else:
+        self._non_straight_s = 0.0
       return val
+
+    self._non_straight_s = 0.0
 
     ac = val - self._curv_dc
     if abs(ac) >= cfg.damper_peak_thresh:
@@ -719,10 +730,12 @@ class AviatorNextGenLateral:
       self._lead_filt = damped
       lead_delta = 0.0
     else:
-      # Keep discrete pole well below Nyquist at both 100 Hz (0.03 s) and 20 Hz (0.06 s)
-      # while preserving the exact same 0.06 s baseline phase lead (tau_lead - tau_pole).
+      # Keep discrete pole well below Nyquist at both 100 Hz (0.03 s) and 20 Hz (0.06 s).
+      # Provide 0.08 s baseline phase lead on straightaways (0.06 s in curves where preview FF
+      # already leads) plus extra lead during active hunting to cancel PSCM transport lag.
       tau_pole = max(0.03, 1.2 * self.dt)
-      tau_lead = tau_pole + 0.06 + self.config.damper_extra_lead_s * self.damper.hunt_intensity
+      base_lead = _interp_1d(road_kappa, (0.00035, 0.00060), (0.08, 0.06)) if road_kappa is not None else 0.06
+      tau_lead = tau_pole + base_lead + self.config.damper_extra_lead_s * self.damper.hunt_intensity
       alpha_p = self.dt / (tau_pole + self.dt)
       prev_f = self._lead_filt
       filt = prev_f + alpha_p * (damped - prev_f)
@@ -734,7 +747,7 @@ class AviatorNextGenLateral:
       self._lead_filt = filt
       preview_blend = min(1.0, abs(preview_delta) / 0.00025) if has_model else 0.0
       scale = 1.0 - preview_blend * (1.0 - self.config.residual_lead_scale)
-      hwy_lead_cap = _interp_1d(v_ego, (20.0, 27.0), (0.00045, 0.00024))
+      hwy_lead_cap = _interp_1d(v_ego, (20.0, 27.0), (0.00048, 0.00032))
       lead_delta = _clip((tau_lead - tau_pole) * dfilt_dt * scale, -hwy_lead_cap, hwy_lead_cap)
       damped = filt
 

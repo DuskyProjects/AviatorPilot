@@ -729,6 +729,48 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       self.assertEqual(captured["ACCDATA_3"]["TjaMsgTxt_D_Dsply"], 0, str(cp.carFingerprint))
       self.assertEqual(captured["ACCDATA_3"]["FcwAudioWarn_B_Rq"], 1, str(cp.carFingerprint))
 
+  def test_stratosphere_lane_change_keeps_precision_and_preserves_curve_curvature(self):
+    from types import SimpleNamespace
+    from opendbc.car import structs
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+
+    fp = {b: {} for b in range(7)}
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp, [], False, False, False)
+    v = 27.0  # ~60 mph right curve (road_k = +0.0012) + right lane change (req = +0.0017)
+    inputs = SimpleNamespace(
+      model=SimpleNamespace(
+        meta=SimpleNamespace(laneChangeState=2, laneChangeDirection=2),
+        orientationRate=SimpleNamespace(z=[0.0012 * v] * 33),
+        position=SimpleNamespace(x=[float(i) for i in range(33)]),
+      ),
+      lp=SimpleNamespace(steeringAngleOffsetDeg=0.0),
+      lateral_delay=0.24,
+      get_current_curvature=lambda _cs: 0.0012,
+    )
+    shared = SimpleNamespace(
+      path_angle_last=0.032,
+      precision_type=1,
+      bp_curvature_deviation_limited=False,
+      human_turn_detector=SimpleNamespace(update=lambda *a, **k: False, reset=lambda: None),
+    )
+    ctrl = StarPilotFordController(cp_av, inputs, shared)
+    # Even if a user manually lowered lane_change_factor_high_ang to 0.85, Stratosphere keeps
+    # precision=1 and only scales the +0.0005 lane-change delta, preserving 100% of +0.0012 road curve.
+    ctrl.lane_change_factor_high_ang = 0.85
+    cc = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc.actuators.curvature = 0.0017
+    cs_out = structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v, steeringTorque=0.0)
+    cs = SimpleNamespace(
+      out=cs_out.as_reader(), eps_current_amps=5.0, lat_ctl_telemetry_seen=False,
+      lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+    )
+    res = ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+    self.assertEqual(res.precision_type, 1)
+    # Preserved curvature must be ~0.0012 + 0.0005 * 0.905 = 0.00165 (NOT 0.0017 * 0.85 = 0.00144!)
+    self.assertGreater(ctrl.bp_kappa_cmd, 0.00160)
+
 
 if __name__ == "__main__":
   unittest.main()

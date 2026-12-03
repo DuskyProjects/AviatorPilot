@@ -146,14 +146,28 @@ class TestAviatorNextGenControl(unittest.TestCase):
     self.assertGreater(damper.hunt_intensity, 0.85)
     self.assertLess(peak_out_late, 0.00028)  # >= 30% peak attenuation
 
-    # 4. Gentle highway bend (road_kappa_max = 0.00030 > 0.00018): must NEVER arm damper or starve drift recovery
+    # 4. Real highway curve (road_kappa_max = 0.00070 > 0.00045): must NEVER arm damper or starve curve tracking
     damper.reset()
     for step in range(1500):
       t = step * 0.01
       cmd = 0.00045 * math.sin(2.0 * math.pi * 0.20 * t)
-      out = damper.update(cmd, 29.0, road_kappa_max=0.00030, enabled=True)
+      out = damper.update(cmd, 29.0, road_kappa_max=0.00070, enabled=True)
       self.assertEqual(out, cmd)
     self.assertEqual(damper.hunt_intensity, 0.0)
+
+    # 4b. Straight highway with realistic modelV2 horizon noise (0.00025 + brief 150 ms ripples to 0.00050):
+    #     must STILL catch 0.20 Hz carsickness sway instead of wiping reversal history on every ripple!
+    damper.reset()
+    peak_noisy_late = 0.0
+    for step in range(2000):
+      t = step * 0.01
+      cmd = 0.00025 * math.sin(2.0 * math.pi * 0.20 * t)
+      rk = 0.00050 if (step % 250) < 15 else 0.00025
+      out = damper.update(cmd, 29.5, road_kappa_max=rk, enabled=True)
+      if t >= 12.0:
+        peak_noisy_late = max(peak_noisy_late, abs(out))
+    self.assertGreater(damper.hunt_intensity, 0.80)
+    self.assertLess(peak_noisy_late, 0.00018)
 
     # 5. Highway Smith relative authority tapers tighter at 70 mph while staying full in city turns
     sp_city = AviatorSmithPredictor(dt=0.01)

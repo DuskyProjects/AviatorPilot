@@ -115,7 +115,7 @@ SPECS: dict[str, ParamSpec] = {
     default=1.0,
     ui_min=0.85,
     ui_max=1.5,
-    auto_min=0.85,
+    auto_min=1.00,
     auto_max=1.35,
     step=0.05,
     max_update=0.05,
@@ -164,9 +164,10 @@ MANUAL_OVERRIDE_GRACE_S = 60.0     # pause adapting a key after manual Galaxy ch
 PERSIST_INTERVAL_S = 120.0         # minimum seconds between disk writes per key (avoid flash fsync stalls)
 
 # Highway straightaway oscillation (ping-pong) detector
-OSC_WINDOW_S = 4.0
-OSC_ERROR_AMP = 0.00012            # rad/m tracking residual threshold
-OSC_MIN_REVERSALS = 4              # >= 4 half-cycles in 4 s (~0.5 Hz hunting)
+# 12 s window catches both fast (0.5-1.0 Hz) and slow 0.20 Hz (5 s period) sway cleanly.
+OSC_WINDOW_S = 12.0
+OSC_ERROR_AMP = 0.00010            # rad/m tracking residual threshold
+OSC_MIN_REVERSALS = 4              # >= 4 half-cycles in 12 s (>= 0.17 Hz hunting)
 OSC_MIN_SPACING_S = 0.25
 
 # Lateral lane-position ping-pong & persistent drift detector (LaneCenteringStrength)
@@ -207,12 +208,13 @@ def format_param(value: float) -> bytes:
 
 
 class _BucketStats:
-  __slots__ = ("duration_s", "sum_cmd_meas_dt", "sum_cmd_sq_dt", "last_update_t", "manual_grace_until")
+  __slots__ = ("duration_s", "sum_cmd_meas_dt", "sum_cmd_sq_dt", "sum_meas_sq_dt", "last_update_t", "manual_grace_until")
 
   def __init__(self) -> None:
     self.duration_s: float = 0.0
     self.sum_cmd_meas_dt: float = 0.0
     self.sum_cmd_sq_dt: float = 0.0
+    self.sum_meas_sq_dt: float = 0.0
     self.last_update_t: float = -1e9
     self.manual_grace_until: float = -1e9
 
@@ -220,11 +222,13 @@ class _BucketStats:
     self.duration_s = 0.0
     self.sum_cmd_meas_dt = 0.0
     self.sum_cmd_sq_dt = 0.0
+    self.sum_meas_sq_dt = 0.0
 
   def add(self, cmd: float, meas: float, dt: float) -> None:
     self.duration_s += dt
     self.sum_cmd_meas_dt += cmd * meas * dt
     self.sum_cmd_sq_dt += cmd * cmd * dt
+    self.sum_meas_sq_dt += meas * meas * dt
 
 
 class AviatorAngleAutoTuner:
@@ -679,7 +683,16 @@ class AviatorAngleAutoTuner:
     if (self._t - bucket.last_update_t) < spec.cooldown_s:
       return
 
-    gain_ratio = bucket.sum_cmd_meas_dt / bucket.sum_cmd_sq_dt
+    if key == KEY_HIGH_DAMPENING:
+      # On highway straightaways, phase lag mismatch attenuates the dot product by cos(dphi),
+      # making 0.20 Hz over-gain look like under-gain. Use phase-invariant RMS amplitude ratio
+      # when command and measurement are positively correlated.
+      if bucket.sum_cmd_meas_dt <= 0.0 or bucket.sum_meas_sq_dt <= 0.0:
+        bucket.reset()
+        return
+      gain_ratio = math.sqrt(bucket.sum_meas_sq_dt / bucket.sum_cmd_sq_dt)
+    else:
+      gain_ratio = bucket.sum_cmd_meas_dt / bucket.sum_cmd_sq_dt
     bucket.reset()
     if not math.isfinite(gain_ratio) or gain_ratio <= 0.25 or gain_ratio >= 4.0:
       return

@@ -156,8 +156,10 @@ ANGLE_GAIN_CAN = (1.00, 1.15)
 ANGLE_GAIN_CANFD_BOF = (0.95, 0.95)
 # CAN-FD unibody SUVs (Mustang Mach-E, Escape MK4.5)
 ANGLE_GAIN_CANFD_SUV = (1.00, 1.05)
-# CD6 RWD/AWD platform (Lincoln Aviator MK2 / U611 & Ford Explorer MK6 / U625, Classic CAN)
-ANGLE_GAIN_LINCOLN_AVIATOR = (1.00, 1.15)
+# CD6 RWD/AWD platform (Lincoln Aviator MK2 / U611 & Ford Explorer MK6 / U625, Classic CAN):
+# Measured 66 mph straightaway plant gain was 1.15-1.23x at 1.00 baseline; 0.90 brings straight
+# on-center gain right to ~1.0x (eliminating 0.20 Hz sway) while keeping curve gains (1.05/1.08) intact.
+ANGLE_GAIN_LINCOLN_AVIATOR = (0.90, 1.15)
 FORD_CD6_CARS = frozenset({
   "LINCOLN_AVIATOR_MK2",
   "FORD_EXPLORER_MK6",

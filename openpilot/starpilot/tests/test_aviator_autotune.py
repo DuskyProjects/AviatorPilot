@@ -88,11 +88,28 @@ class AviatorAutoTuneTest(unittest.TestCase):
     )
     self.assertLess(tuner.get_targets()[KEY_HIGH_DAMPENING], 1.0)
 
+    # Phase-lagged 0.20 Hz straightaway over-gain (1.20x amplitude with 200 ms extra lag)
+    # MUST step FordHighSpeedDampening_ang DOWN, never UP!
+    tuner_lag = AviatorAngleAutoTuner()
+    _feed(
+      tuner_lag,
+      seconds=14.0,
+      v_ego=29.5,
+      delay_s=0.24,
+      cmd_fn=lambda t: 0.00030 * math.sin(2.0 * math.pi * 0.20 * t),
+      meas_fn=lambda t: 1.20 * 0.00030 * math.sin(2.0 * math.pi * 0.20 * (t - 0.44)),
+    )
+    self.assertLess(tuner_lag.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+
   def test_lane_change_understeer_adapts_on_0_05_grid(self):
     tuner = AviatorAngleAutoTuner()
     _feed(tuner, seconds=4.0, v_ego=24.0, cmd_fn=lambda _: 0.0012, meas_fn=lambda _: 0.0009, lane_change=True)
     target = tuner.get_targets()[KEY_LANE_CHANGE]
     self.assertEqual(target, 1.05)
+    # Oversteer during lane change must never pull auto-tune below 1.00 (no stalled lane changes).
+    tuner_over = AviatorAngleAutoTuner()
+    _feed(tuner_over, seconds=4.0, v_ego=24.0, cmd_fn=lambda _: 0.0012, meas_fn=lambda _: 0.0016, lane_change=True)
+    self.assertGreaterEqual(tuner_over.get_targets()[KEY_LANE_CHANGE], 1.0)
 
   def test_anti_windup_blocks_learning_under_saturation_and_override(self):
     for flag in (

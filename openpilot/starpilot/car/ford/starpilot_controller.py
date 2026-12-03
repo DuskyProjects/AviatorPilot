@@ -579,16 +579,33 @@ class StarPilotFordController:
     else:
       self.lane_change = False
 
+    # StarPilot already shapes lane-change smoothness upstream via Lane Change Pace.
+    # Dropping PSCM precision to 0 (Comfortable) or scaling total curvature below 1.0 during
+    # entry created asymmetric entry understeer + exit bounce-back and stalled curved-highway
+    # lane changes. On Stratosphere Next-Gen platforms, keep precision=1 throughout and never
+    # attenuate road curve curvature below 1.0 (any manual factor < 1.0 scales only the
+    # lane-change delta above road curvature).
+    _lc_low_factor = 1.0 if self.use_nextgen_control else LANE_CHANGE_FACTOR_LOW
     lane_change_factor = _interp_1d(
-      v_ego, LANE_CHANGE_FACTOR_BP, (LANE_CHANGE_FACTOR_LOW, self.lane_change_factor_high_ang)
+      v_ego, LANE_CHANGE_FACTOR_BP, (_lc_low_factor, self.lane_change_factor_high_ang)
     )
     if self.lane_change and self.inputs.model is not None:
-      if self.inputs.model.meta.laneChangeDirection == 1 and requested_curvature < 0:
-        requested_curvature *= lane_change_factor
-        precision = 0
-      elif self.inputs.model.meta.laneChangeDirection == 2 and requested_curvature > 0:
-        requested_curvature *= lane_change_factor
-        precision = 0
+      lc_dir = self.inputs.model.meta.laneChangeDirection
+      turning_into_lc = (lc_dir == 1 and requested_curvature < 0) or (lc_dir == 2 and requested_curvature > 0)
+      if turning_into_lc:
+        if self.use_nextgen_control:
+          if lane_change_factor >= 1.0:
+            requested_curvature *= lane_change_factor
+          else:
+            yr = self.inputs.model.orientationRate.z
+            road_k = (float(yr[0]) / max(v_ego, 1.0)) if (yr is not None and len(yr) > 0 and v_ego > 5.0) else 0.0
+            if road_k * requested_curvature > 0.0 and abs(requested_curvature) > abs(road_k):
+              requested_curvature = road_k + (requested_curvature - road_k) * lane_change_factor
+            elif road_k * requested_curvature <= 0.0:
+              requested_curvature *= lane_change_factor
+        else:
+          requested_curvature *= lane_change_factor
+          precision = 0
     self.shared.precision_type = precision
 
     # Shared centering is applied upstream; there is no second lane-position controller.
