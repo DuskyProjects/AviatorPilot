@@ -314,11 +314,11 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
     from openpilot.starpilot.lateral.lane_clearance import interface_dimensions
 
-    # 1. Verified Ford T3T6/CD6 platforms default to StarPilot Controller; unverified C2 Fords keep BluePilot Angle
+    # 1. All angle-steering Ford & Lincoln platforms default to Stratosphere Controller (FordController.STARPILOT)
     for car_fp in FORD_NEXTEER_T3T6_CD6_CARS:
       self.assertEqual(default_controller(SimpleNamespace(brand="ford", carFingerprint=car_fp)), FordController.STARPILOT, str(car_fp))
-    for unverified_fp in (FORD_CAR.FORD_ESCAPE_MK4, FORD_CAR.FORD_BRONCO_SPORT_MK1, FORD_CAR.FORD_FOCUS_MK4, FORD_CAR.FORD_MAVERICK_MK1):
-      self.assertEqual(default_controller(SimpleNamespace(brand="ford", carFingerprint=unverified_fp)), FordController.BLUEPILOT_ANGLE, str(unverified_fp))
+    for c2_fp in (FORD_CAR.FORD_ESCAPE_MK4, FORD_CAR.FORD_BRONCO_SPORT_MK1, FORD_CAR.FORD_FOCUS_MK4, FORD_CAR.FORD_MAVERICK_MK1):
+      self.assertEqual(default_controller(SimpleNamespace(brand="ford", carFingerprint=c2_fp)), FordController.STARPILOT, str(c2_fp))
 
     # 2. Official exterior body dimensions valid for all verified Ford T3T6/CD6 & GM T1XX vehicles, None for unverified
     for car_fp in FORD_NEXTEER_T3T6_CD6_CARS:
@@ -382,7 +382,7 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     self.assertAlmostEqual(apply_creep_compensation(-0.2, 0.0, FORD_CAR.FORD_F_150_LIGHTNING_MK1, standstill=True, stopping=True), -0.8, places=4)
     self.assertLess(apply_creep_compensation(-0.2, 1.5, FORD_CAR.FORD_F_150_MK14, standstill=False, stopping=False), -0.2)
 
-    # 5. Highway smoother runs on verified F-150 while keeping CD6-only split brake thresholds on CD6 only
+    # 5. Highway smoother & BluePilot 7.1 split brake hysteresis run on F-150 & Mach-E
     cp_f150 = FordInterface.get_params(FORD_CAR.FORD_F_150_MK14, fp, [], True, False, False)
     cc_f150 = FordCarController(FORD_DBC[FORD_CAR.FORD_F_150_MK14], cp_f150)
     cc_f150.bluepilot_inputs = SimpleNamespace(update=lambda: None, lead_one=(50.0, 0.0, 28.0))
@@ -401,11 +401,21 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     cc_f150.update(cc_msg.as_reader(), CS_f150, 0)
     self.assertTrue(cc_f150.bp_speed_allow)
     self.assertAlmostEqual(cc_f150.gas, 0.2, places=3)  # smoothed steady-speed highway cap behind matching-speed lead
-    # Mild negative accel (-0.12) triggers stock brake_request on F-150 (CD6 -0.22 split stays CD6-only)
+    # Mild negative accel (-0.12) coasts cleanly on CAN-FD F-150 (-0.14 precharge / -0.18 brake / -0.06 release)
+    cc_f150.bluepilot_inputs.lead_one = None
     cc_msg2 = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
     cc_msg2.actuators.accel = -0.12
     cc_f150.frame = 2
     cc_f150.update(cc_msg2.as_reader(), CS_f150, 20_000_000)
+    self.assertFalse(cc_f150.precharge_request)
+    self.assertFalse(cc_f150.brake_request)
+    # Stronger decel (-0.22) engages both precharge and hydraulic brake cleanly
+    cc_f150.accel = -0.20
+    cc_msg3 = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_msg3.actuators.accel = -0.22
+    cc_f150.frame = 4
+    cc_f150.update(cc_msg3.as_reader(), CS_f150, 40_000_000)
+    self.assertTrue(cc_f150.precharge_request)
     self.assertTrue(cc_f150.brake_request)
 
   def test_universal_ford_angle_live_autotune_and_ui_learning_toggle(self):
@@ -530,8 +540,12 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
         inp_transit = BluePilotInputs(params, cp_transit)
         self.assertFalse(inp_transit.auto_learn_enabled)
 
-        # Switching to BluePilot Curvature (b"2") automatically pauses angle auto-learn
+        # Legacy saved BluePilot Curvature (b"2") migrates onto Stratosphere Controller with Auto-Learn active;
+        # corrupt saved values fail closed and pause auto-learn.
         Path(params.get_param_path("FordPrefLateralControl")).write_bytes(b"2")
+        inp_esc.read_settings()
+        self.assertTrue(inp_esc.auto_learn_enabled)
+        Path(params.get_param_path("FordPrefLateralControl")).write_bytes(b"bad")
         inp_esc.read_settings()
         self.assertFalse(inp_esc.auto_learn_enabled)
 

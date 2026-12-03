@@ -188,21 +188,16 @@ DESCRIPTIONS = {
   'conditional:mode': 'Chooses Chill, End to End or automatic switching based on the configured driving conditions.',
   'conditional:reset': 'Restores the default conditional driving-mode settings.',
   'conditional:manual_reset': 'Returns both remembered manual driving-mode choices to Automatic.',
-  'FordPrefLateralControl': ('Chooses BluePilot Curvature, BluePilot Angle or StarPilot Controller. Mach-E, classic Explorer' +
-    ' and Lincoln Aviator default to StarPilot; other supported Fords default to BluePilot Curvature. Lane centering and offset' +
-    ' use the global StarPilot settings. Change while parked.'),
+  'FordPrefLateralControl': ('Runs AviatorPilot’s unified Stratosphere Controller, combining StarPilot angle' +
+    ' control with Next-Gen Smith Predictor / Curve Preview, Nexteer EPS guards, and Online Auto-Tune.' +
+    ' Lane centering and offset use the global StarPilot settings.'),
   'FordPrefSteerAngleCurvature': ('Measures curvature from the steering pinion angle instead of the yaw-rate sensor, in control and' +
     ' Panda safety. For Fords with a faulty yaw sensor.'),
-  'enable_human_turn_detection_curv': 'Eases off steering while you turn the wheel through a turn yourself.',
-  'lane_change_factor_high_curv': 'Scales steering during a lane change. Values under 1.0 soften it.',
-  'custom_profile_curv': 'Uses the two predicted-curvature blend settings below instead of the built-in profile.',
-  'pc_blend_ratio_low_C_UI_curv': 'Mixes predicted curvature into gentle curves: 0 follows the plan, 1 follows the prediction.',
-  'pc_blend_ratio_high_C_UI_curv': 'Mixes predicted curvature into sharp curves: 0 follows the plan, 1 follows the prediction.',
-  'FordLowSpeedFactor_ang': 'Scales the low-speed steering response in angle mode. 1.0 is the default feel.',
-  'FordHighSpeedFactor_ang': 'Scales the high-speed steering response in angle mode. 1.0 is the default feel.',
-  'FordHighSpeedDampening_ang': ('Tunes the straight-road response at highway speed in angle mode: lower it if the car oversteers,' +
+  'FordLowSpeedFactor_ang': 'Scales low-speed steering response in Stratosphere Controller. 1.0 is the default feel.',
+  'FordHighSpeedFactor_ang': 'Scales high-speed steering response in Stratosphere Controller. 1.0 is the default feel.',
+  'FordHighSpeedDampening_ang': ('Tunes straight-road response at highway speed in Stratosphere Controller: lower it if the car oversteers,' +
     ' raise it if it understeers.'),
-  'lane_change_factor_high_ang': 'Scales steering during a lane change in angle mode. Values over 1.0 strengthen it.',
+  'lane_change_factor_high_ang': 'Scales steering during a lane change in Stratosphere Controller. Values over 1.0 strengthen it.',
 }
 
 # These are initialization explanations, not a second defaults table.

@@ -208,8 +208,19 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
   values.update({
     "Tja_D_Stat": status,        # TJA status
   })
-  if CP.carFingerprint in ("LINCOLN_AVIATOR_MK2", "FORD_EXPLORER_MK6"):
-    # BluePilot: clear stock IPMA TJA warning/text so bus-2 camera nags never leak onto the CD6 cluster.
+  _BP_CLEAN_CLUSTER_CARS = (
+    "LINCOLN_AVIATOR_MK2",
+    "FORD_EXPLORER_MK6",
+    "FORD_F_150_MK14",
+    "FORD_F_150_LIGHTNING_MK1",
+    "FORD_MUSTANG_MACH_E_MK1",
+    "FORD_EXPEDITION_MK4",
+    "LINCOLN_NAVIGATOR_MK4",
+    "FORD_RANGER_MK2",
+    "FORD_ESCAPE_MK4_5",
+  )
+  if CP.carFingerprint in _BP_CLEAN_CLUSTER_CARS:
+    # BluePilot: clear stock IPMA TJA warning/text so bus-2 camera nags never leak onto the cluster.
     values["TjaWarn_D_Rq"] = 0
     values["TjaMsgTxt_D_Dsply"] = 0
 
@@ -227,7 +238,7 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
   # Forwards FCW alert from IPMA
   if fcw_alert:
     values["FcwVisblWarn_B_Rq"] = 1  # FCW visible alert
-    if CP.carFingerprint in ("LINCOLN_AVIATOR_MK2", "FORD_EXPLORER_MK6"):
+    if CP.carFingerprint in _BP_CLEAN_CLUSTER_CARS:
       values["FcwAudioWarn_B_Rq"] = 1  # BluePilot: audible FCW warning alongside visual alert
 
   return packer.make_can_msg("ACCDATA_3", CAN.main, values)

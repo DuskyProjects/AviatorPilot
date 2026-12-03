@@ -26,6 +26,10 @@ from openpilot.starpilot.car.ford.aviator_nextgen_control import (
   AviatorPlantModel,
   AviatorPreviewFeedforward,
   AviatorSmithPredictor,
+  CANFD_BOF_PLANT_CONFIG,
+  CANFD_SUV_PLANT_CONFIG,
+  DEFAULT_AVIATOR_PLANT_CONFIG,
+  plant_config_for,
 )
 from tools.aviator.calibrate_nextgen import (
   PANDA_C3_CAN_SCALE,
@@ -221,6 +225,37 @@ class TestAviatorNextGenControl(unittest.TestCase):
     pp_base = report["pingpong"]["baseline"]
     pp_ng = report["pingpong"]["nextgen"]
     self.assertLess(pp_ng["rms_late_cm"], pp_base["rms_late_cm"] * 0.50)
+
+  def test_canfd_20hz_f150_lightning_and_mache_nextgen_closed_loop_and_zero_panda_violations(self):
+    # Platform plant config mapping (CD6 100 Hz vs BOF 20 Hz vs SUV 20 Hz; C2 classic stays None)
+    self.assertIs(plant_config_for("LINCOLN_AVIATOR_MK2"), DEFAULT_AVIATOR_PLANT_CONFIG)
+    self.assertIs(plant_config_for("FORD_EXPLORER_MK6"), DEFAULT_AVIATOR_PLANT_CONFIG)
+    for bof_fp in ("FORD_F_150_MK14", "FORD_F_150_LIGHTNING_MK1", "FORD_EXPEDITION_MK4", "LINCOLN_NAVIGATOR_MK4", "FORD_RANGER_MK2"):
+      cfg = plant_config_for(bof_fp)
+      self.assertIs(cfg, CANFD_BOF_PLANT_CONFIG, bof_fp)
+      self.assertFalse(cfg.enable_c3_clothoid_ff, f"{bof_fp} must strictly keep c3 == 0 on CAN-FD")
+    for suv_fp in ("FORD_MUSTANG_MACH_E_MK1", "FORD_ESCAPE_MK4_5"):
+      cfg = plant_config_for(suv_fp)
+      self.assertIs(cfg, CANFD_SUV_PLANT_CONFIG, suv_fp)
+      self.assertFalse(cfg.enable_c3_clothoid_ff, f"{suv_fp} must strictly keep c3 == 0 on CAN-FD")
+    self.assertIsNone(plant_config_for("FORD_ESCAPE_MK4"))
+
+    for label, cfg in (("F-150 / Lightning BOF", CANFD_BOF_PLANT_CONFIG), ("Mach-E SUV", CANFD_SUV_PLANT_CONFIG)):
+      report = run_simulation_suite(cfg, dt=0.05)
+      for _, ng in report["scenarios"]:
+        self.assertEqual(ng.panda_violations, 0, f"{label} {ng.name}: {ng.extra}")
+      self.assertEqual(report["pingpong"]["nextgen"]["panda_violations"], 0, label)
+      for rob in report["robustness"]:
+        self.assertEqual(rob.panda_violations, 0, f"{label} {rob.name}: {rob.extra}")
+        if "gain=1.25" in rob.name:
+          self.assertLess(rob.tracking_pct, 117.0, f"{label} {rob.name}")
+          self.assertLess(rob.overshoot_pct, 32.0, f"{label} {rob.name}")
+        else:
+          self.assertLess(rob.overshoot_pct, 10.0, f"{label} {rob.name}")
+      city_base, city_ng = report["scenarios"][0]
+      self.assertGreater(city_ng.tracking_pct, city_base.tracking_pct + 7.0, label)
+      self.assertLess(city_ng.rmse_mrad, city_base.rmse_mrad * 0.85, label)
+      self.assertLess(report["pingpong"]["nextgen"]["rms_late_cm"], report["pingpong"]["baseline"]["rms_late_cm"] * 0.75, label)
 
 
 if __name__ == "__main__":

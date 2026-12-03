@@ -149,7 +149,7 @@ class TestAviatorReview(unittest.TestCase):
       self.assertEqual(snap["vehicle"], "FORD_EXPLORER_MK6")
       self.assertEqual(snap["vehicleLabel"], "Ford Explorer MK6")
       self.assertEqual(snap["platform"], "CD6")
-      self.assertEqual(snap["controller"]["mode"], "StarPilot Angle (100 Hz)")
+      self.assertEqual(snap["controller"]["mode"], "Stratosphere Controller (100 Hz)")
       self.assertEqual([s["key"] for s in snap["sliders"]], list(AUTOTUNE_KEYS))
 
   def test_all_angle_fords_get_ford_baselines_and_transit_is_excluded(self):
@@ -176,12 +176,30 @@ class TestAviatorReview(unittest.TestCase):
       self.assertEqual(snap["vehicleLabel"], "Ford F-150 MK14")
       self.assertEqual(snap["platform"], "Ford CAN-FD")
       self.assertEqual(snap["baselineLabel"], "Ford Baseline")
-      self.assertEqual(snap["controller"]["mode"], "StarPilot Controller (20 Hz)")
+      self.assertEqual(snap["controller"]["mode"], "Stratosphere Controller (20 Hz)")
       self.assertFalse(snap["controller"]["curvatureMode"])
       self.assertTrue(snap["autoLearnEnabled"])
+      self.assertIn("Filtered Smith Predictor", snap["controller"]["nextGenFeatures"])
+      self.assertIn("Model Preview FF", snap["controller"]["nextGenFeatures"])
+      self.assertIn("0.20 Hz Anti-Hunt", snap["controller"]["nextGenFeatures"])
       self.assertIn("Verified Nexteer EPS Guards", snap["controller"]["nextGenFeatures"])
-      self.assertNotIn("Filtered Smith Predictor", snap["controller"]["nextGenFeatures"])
       self.assertFalse(snap["allAtBaseline"])
+
+      # Mach-E (CAN-FD unibody EV) gets Next-Gen 20 Hz lateral badges without T3T6 EPS guards
+      me_params = _FakeParams({"IsOffroad": True})
+      mgr_me = AviatorReviewManager(
+        params=me_params,
+        log_root=Path(tmp),
+        cache_path=Path(tmp) / "me_cache.json",
+        history_path=Path(tmp) / "me_history.jsonl",
+        vehicle_detector=lambda _p: (True, "FORD_MUSTANG_MACH_E_MK1", True, None),
+      )
+      snap_me = mgr_me.snapshot(allow_auto_scan=False)
+      self.assertTrue(snap_me["isAviator"])
+      self.assertFalse(snap_me["isCd6"])
+      self.assertEqual(snap_me["controller"]["mode"], "Stratosphere Controller (20 Hz)")
+      self.assertIn("Filtered Smith Predictor", snap_me["controller"]["nextGenFeatures"])
+      self.assertNotIn("Verified Nexteer EPS Guards", snap_me["controller"]["nextGenFeatures"])
 
       # Resetting baseline on non-CD6 Ford restores FORD_ANGLE_BASELINES (1.0x dampening, 80% = 1.20 lane centering)
       reset = mgr_f150.reset_baseline()
@@ -189,7 +207,7 @@ class TestAviatorReview(unittest.TestCase):
       for key, expected in FORD_ANGLE_BASELINES.items():
         self.assertAlmostEqual(float(f150_params.get(key)), expected, places=4)
 
-      # 2. Escape MK4 (C2 classic CAN, defaults to BluePilot Angle) & Curvature mode pauses Auto-Learn
+      # 2. Escape MK4 (C2 classic CAN) uses Stratosphere Controller (20 Hz) and migrates legacy saved b"2" cleanly
       esc_params = _FakeParams({"IsOffroad": True})
       mgr_esc = AviatorReviewManager(
         params=esc_params,
@@ -202,15 +220,15 @@ class TestAviatorReview(unittest.TestCase):
       self.assertTrue(snap_esc["isAviator"])
       self.assertFalse(snap_esc["isCd6"])
       self.assertEqual(snap_esc["platform"], "Ford CAN")
-      self.assertEqual(snap_esc["controller"]["mode"], "BluePilot Angle")
+      self.assertEqual(snap_esc["controller"]["mode"], "Stratosphere Controller (20 Hz)")
       self.assertEqual(snap_esc["controller"]["nextGenFeatures"], ["Online Angle Auto-Tune"])
       self.assertTrue(snap_esc["autoLearnEnabled"])
 
       esc_params.put("FordPrefLateralControl", 2)
-      snap_curv = mgr_esc.snapshot(allow_auto_scan=False)
-      self.assertEqual(snap_curv["controller"]["mode"], "BluePilot Curvature")
-      self.assertTrue(snap_curv["controller"]["curvatureMode"])
-      self.assertFalse(snap_curv["autoLearnEnabled"])
+      snap_migrated = mgr_esc.snapshot(allow_auto_scan=False)
+      self.assertEqual(snap_migrated["controller"]["mode"], "Stratosphere Controller (20 Hz)")
+      self.assertFalse(snap_migrated["controller"]["curvatureMode"])
+      self.assertTrue(snap_migrated["autoLearnEnabled"])
 
       # 3. Transit MK5 (LKA_STEERING) is strictly excluded by _detect_vehicle fallback and manager
       transit_params = _FakeParams({"IsOffroad": True, "SelectedVehicle": "FORD_TRANSIT_MK5"})

@@ -1052,7 +1052,7 @@ class FeatureSettingsOwner:
                                     "Park to reset saved learning" if not parked else "Saved learning is currently in use",
                              vehicle_fingerprint=self.vehicle_fingerprint(), dependencies=learning.sources))
     elif page == FeaturePage.BLUEPILOT:
-      title = "BluePilot Controller Options"
+      title = "Stratosphere Controller Options"
       rows.extend(FordBluePilotFeature(self).rows(parked, options=True))
       rows.extend(FordClusterFeature(self).rows(parked))
     elif page == FeaturePage.TUNING:

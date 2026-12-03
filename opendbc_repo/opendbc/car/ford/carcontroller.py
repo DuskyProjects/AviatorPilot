@@ -8,7 +8,16 @@ from opendbc.car.ford import fordcan
 from opendbc.car.ford.aol import qualified as qualified_aol
 from opendbc.car.ford.stock_cruise import FordStockCruiseButton, qualified as stock_switch_qualified
 from opendbc.car.ford.aol import profile_word
-from opendbc.car.ford.values import CarControllerParams, FordFlags, CAR, FORD_CD6_CARS, FORD_NEXTEER_T3T6_CD6_CARS
+from opendbc.car.ford.values import (
+  CarControllerParams, FordFlags, CAR, FORD_ANGLE_CARS, FORD_CANFD_CARS, FORD_CD6_CARS, FORD_NEXTEER_T3T6_CD6_CARS,
+)
+
+FORD_10SPEED_ICE_CARS = FORD_CD6_CARS | frozenset({
+  CAR.FORD_F_150_MK14,
+  CAR.FORD_EXPEDITION_MK4,
+  CAR.LINCOLN_NAVIGATOR_MK4,
+  CAR.FORD_RANGER_MK2,
+})
 from opendbc.car.interfaces import CarControllerBase, V_CRUISE_MAX
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -33,8 +42,8 @@ def anti_overshoot(apply_curvature, apply_curvature_last, v_ego):
 def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *, standstill: bool, stopping: bool) -> float:
   if car_fingerprint in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1) and not (standstill and stopping):
     return accel
-  if car_fingerprint in FORD_CD6_CARS and not (stopping and (standstill or v_ego < 0.3)):
-    # Drive 3-5 telemetry: CD6 10R60 rolling creep is ~0.20 m/s^2 below 4.5 mph (not 0.60 below 6.7 mph).
+  if car_fingerprint in FORD_10SPEED_ICE_CARS and not (stopping and (standstill or v_ego < 0.3)):
+    # Drive 3-5 telemetry: Ford 10R60/10R80 rolling creep is ~0.20 m/s^2 below 4.5 mph (not 0.60 below 6.7 mph).
     # Keep rolling compensation gentle even during distance-controlled stopping while still moving
     # (>= 0.3 m/s), and engage full -0.60 m/s^2 standstill hold once actually at rest (< 0.3 m/s).
     creep_accel = np.interp(v_ego, [0.5, 2.0], [0.20, 0.])
@@ -234,9 +243,10 @@ class CarController(CarControllerBase):
         accel_due_to_pitch = math.sin(CC.orientationNED[1]) * ACCELERATION_DUE_TO_GRAVITY
 
       accel_pitch_compensated = accel + accel_due_to_pitch
-      if self.CP.carFingerprint in FORD_NEXTEER_T3T6_CD6_CARS:
+      if self.CP.carFingerprint in FORD_ANGLE_CARS:
         # BluePilot 7.1 highway following smoother (50 mph engage / 45 mph release):
-        # Eliminates gas-brake rubber-banding behind highway traffic while preserving immediate brake/throttle release.
+        # Eliminates gas-brake rubber-banding behind highway traffic across all OP-long Ford/Lincoln models
+        # (including F-150, F-150 Lightning, Mustang Mach-E, Explorer, Aviator) while preserving immediate brake/throttle release.
         v_mph = CS.out.vEgo * 2.23694
         if v_mph > 50.0:
           self.bp_speed_allow = True
@@ -268,27 +278,32 @@ class CarController(CarControllerBase):
         else:
           self.bp_accel_last = accel
 
-      if self.CP.carFingerprint in FORD_CD6_CARS:
-        # Split brake pre-charge (-0.18) vs brake decel (-0.22) and release (-0.08):
-        # Lets the 3.0L TT V6 + 10R60 coast naturally through mild slowdowns without early hydraulic brake bite,
-        # preserves PCM engine-braking modulation down to MIN_GAS (-0.50) instead of hard-cutting gas at -0.14,
-        # and only latches ABS AccStopStat_B_Rq standstill hold once actually at rest (< 0.3 m/s or standstill)
-        # so distance-controlled Force Stops can roll smoothly all the way to the stop line.
-        cd6_standstill_hold = stopping and (CS.out.standstill or CS.out.vEgo < 0.3)
+      if self.CP.carFingerprint in FORD_CD6_CARS or self.CP.carFingerprint in FORD_CANFD_CARS:
+        # Split brake pre-charge vs brake decel and clean release (BluePilot 7.1 fleet-proven on CAN-FD
+        # F-150 / Lightning / Mach-E and AviatorPilot-tuned on CD6 10R60):
+        # - Lets EVs (Mach-E / Lightning) use smooth motor regen & 10-speed trucks/SUVs coast naturally
+        #   without early hydraulic brake bite or 0.0 -> +0.30 m/s^2 brake drag on release.
+        # - Only latches ABS AccStopStat_B_Rq standstill hold once actually at rest (< 0.3 m/s or standstill)
+        #   so distance-controlled Force Stops glide smoothly all the way to the stop line.
+        is_cd6 = self.CP.carFingerprint in FORD_CD6_CARS
+        release_thresh = -0.08 if is_cd6 else -0.06
+        precharge_thresh = -0.18 if is_cd6 else -0.14
+        brake_thresh = -0.22 if is_cd6 else -0.18
+        standstill_hold = stopping and (CS.out.standstill or CS.out.vEgo < 0.3)
         if not CC.longActive:
           self.precharge_request = False
           self.brake_request = False
-        elif not cd6_standstill_hold and accel_pitch_compensated > -0.08:
+        elif not standstill_hold and accel_pitch_compensated > release_thresh:
           self.precharge_request = False
           self.brake_request = False
         else:
-          if cd6_standstill_hold or accel_pitch_compensated < -0.18:
+          if standstill_hold or accel_pitch_compensated < precharge_thresh:
             self.precharge_request = True
-          if cd6_standstill_hold or accel_pitch_compensated < -0.22:
+          if standstill_hold or accel_pitch_compensated < brake_thresh:
             self.brake_request = True
-        if cd6_standstill_hold:
+        if standstill_hold:
           gas = CarControllerParams.INACTIVE_GAS
-        acc_stopping = cd6_standstill_hold
+        acc_stopping = standstill_hold
       else:
         if accel_pitch_compensated > 0.3 or not CC.longActive:
           self.brake_request = False
@@ -330,7 +345,7 @@ class CarController(CarControllerBase):
       if (self.frame % CarControllerParams.LKAS_UI_STEP) == 0 or send_ui:
         can_sends.append(fordcan.create_lkas_ui_msg(
           self.packer, self.CAN, main_on, ui_enabled, steer_alert, hud_control, CS.lkas_status_stock_values,
-          bp_per_line=(self.CP.carFingerprint in FORD_CD6_CARS),
+          bp_per_line=(self.CP.carFingerprint in FORD_CD6_CARS | FORD_CANFD_CARS),
         ))
 
       # send acc ui msg at 5Hz or if ui state changes

@@ -603,6 +603,132 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     out_hard, _ = cc_ctrl.update(CC, CS, 0)
     self.assertAlmostEqual(out_hard.accel, -0.07, places=4)
 
+  def test_f150_lightning_and_mache_full_aviator_parity(self):
+    from collections import defaultdict
+    from types import SimpleNamespace
+    from opendbc.bluepilot_lateral.core.carcontroller_ext import SharedLateralState
+    from opendbc.bluepilot_lateral.host_types import MODEL_T_IDXS
+    from opendbc.bluepilot_lateral.hosts.starpilot.lateral import FrameInputs
+    from opendbc.car import structs
+    from opendbc.car.ford import fordcan
+    from opendbc.car.ford.carcontroller import CarController, apply_creep_compensation
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR, DBC
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+    from openpilot.starpilot.lateral.lane_clearance import interface_dimensions
+    from openpilot.starpilot.longitudinal.force_stop import vehicle_tune
+
+    fp = {b: {} for b in range(7)}
+    fp[0][0x5A] = 8
+    fp[2].update({0x3D6: 8, 0x186: 8})
+
+    # 1. Body clearance dimensions (including Mustang Mach-E), EV vs 10R80 longitudinal kiV, and ForceStop distance_control
+    me_body = interface_dimensions(CarInterface, SimpleNamespace(carFingerprint=CAR.FORD_MUSTANG_MACH_E_MK1))
+    self.assertIsNotNone(me_body)
+    self.assertTrue(me_body.valid)
+    self.assertAlmostEqual(me_body.width, 1.882, places=3)
+
+    cp_f150 = CarInterface.get_params(CAR.FORD_F_150_MK14, fp, [], True, False, False)
+    cp_light = CarInterface.get_params(CAR.FORD_F_150_LIGHTNING_MK1, fp, [], True, False, False)
+    cp_mache = CarInterface.get_params(CAR.FORD_MUSTANG_MACH_E_MK1, fp, [], True, False, False)
+
+    self.assertEqual([round(v, 3) for v in cp_light.longitudinalTuning.kiV], [0.3])
+    self.assertEqual([round(v, 3) for v in cp_mache.longitudinalTuning.kiV], [0.3])
+    self.assertEqual([round(v, 3) for v in cp_f150.longitudinalTuning.kiBP], [22.0, 32.0])
+    self.assertEqual([round(v, 3) for v in cp_f150.longitudinalTuning.kiV], [0.35, 0.48])
+
+    for name in ("FORD_F_150_MK14", "FORD_F_150_LIGHTNING_MK1", "FORD_MUSTANG_MACH_E_MK1"):
+      self.assertTrue(vehicle_tune(name).distance_control, name)
+
+    # 2. Gentle 10R80 rolling creep on F-150; EVs skip rolling creep while holding at standstill
+    self.assertAlmostEqual(apply_creep_compensation(-0.01, 0.80, CAR.FORD_F_150_MK14, standstill=False, stopping=False), -0.17, places=2)
+    self.assertAlmostEqual(apply_creep_compensation(-0.01, 0.80, CAR.FORD_F_150_LIGHTNING_MK1, standstill=False, stopping=False), -0.01, places=4)
+    self.assertAlmostEqual(apply_creep_compensation(-0.01, 0.0, CAR.FORD_F_150_LIGHTNING_MK1, standstill=True, stopping=True), -0.61, places=4)
+
+    # 3. 20 Hz Next-Gen lateral enabled on F-150, Lightning, and Mach-E with c3 strictly 0.0
+    def make_ctrl(cp):
+      model = SimpleNamespace(
+        orientationRate=SimpleNamespace(z=[0.004 * 18.0] * len(MODEL_T_IDXS)),
+        position=SimpleNamespace(x=[18.0 * t for t in MODEL_T_IDXS]),
+        laneLines=[SimpleNamespace(y=[0.0]), SimpleNamespace(y=[1.8]), SimpleNamespace(y=[-1.8])],
+        laneLineProbs=[0.0, 0.9, 0.9],
+        meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
+      )
+      inputs = SimpleNamespace(
+        model=model, lp=SimpleNamespace(steerRatio=cp.steerRatio), lateral_delay=0.38,
+        get_current_curvature=lambda _cs: 0.0030,  # 25% understeer
+      )
+      return StarPilotFordController(cp, inputs, SharedLateralState())
+
+    for cp in (cp_f150, cp_light, cp_mache):
+      ctrl = make_ctrl(cp)
+      self.assertIsNotNone(ctrl.nextgen, str(cp.carFingerprint))
+      self.assertTrue(ctrl.use_nextgen_control, str(cp.carFingerprint))
+      self.assertAlmostEqual(ctrl._steer_dt, 0.05, places=4)
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc.actuators.curvature = 0.0040
+      cs_out = structs.CarState.new_message(canValid=True, vEgo=18.0, vEgoRaw=18.0, yawRate=-0.0030 * 18.0)
+      CS = SimpleNamespace(
+        out=cs_out.as_reader(),
+        lat_ctl_lim_stat=0, lat_ctl_ste_stat=2, lat_ctl_telemetry_seen=True,
+        eps_current_amps=55.0 if cp.carFingerprint == CAR.FORD_MUSTANG_MACH_E_MK1 else 10.0,
+        chassis_drive_mode=0,
+      )
+      for _ in range(40):  # 2.0 s @ 20 Hz
+        res = ctrl.update_angle_strategy(cc.as_reader(), CS, cc.as_reader().actuators)
+        self.assertEqual(res.curvature_rate, 0.0, f"{cp.carFingerprint} must keep c3 == 0 on CAN-FD")
+      # Smith Predictor must actively close the 25% curve understeer on all 3 platforms (even with Mach-E 0x082=55A)
+      self.assertGreater(ctrl.nextgen.last_smith_trim, 0.0002, f"Smith inactive on {cp.carFingerprint}")
+
+    # 4. Proactive handoff blip fires on Nexteer T3T6 F-150 / Lightning; Mach-E RampOut accelerates stall recovery
+    for cp in (cp_f150, cp_light):
+      ctrl = make_ctrl(cp)
+      cc_zero = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc_zero.actuators.curvature = 0.0
+      cs_press = SimpleNamespace(
+        out=structs.CarState.new_message(canValid=True, vEgo=14.0, vEgoRaw=14.0, steeringPressed=True).as_reader(),
+        lat_ctl_lim_stat=0, lat_ctl_ste_stat=2, lat_ctl_telemetry_seen=True, eps_current_amps=5.0, chassis_drive_mode=0,
+      )
+      cs_rel = SimpleNamespace(
+        out=structs.CarState.new_message(canValid=True, vEgo=14.0, vEgoRaw=14.0, steeringPressed=False).as_reader(),
+        lat_ctl_lim_stat=0, lat_ctl_ste_stat=2, lat_ctl_telemetry_seen=True, eps_current_amps=5.0, chassis_drive_mode=0,
+      )
+      for _ in range(12):  # 0.60 s @ 20 Hz
+        ctrl.update_angle_strategy(cc_zero.as_reader(), cs_press, cc_zero.as_reader().actuators)
+      res_blip = ctrl.update_angle_strategy(cc_zero.as_reader(), cs_rel, cc_zero.as_reader().actuators)
+      self.assertTrue(ctrl.angle_stall_blip_active, str(cp.carFingerprint))
+      self.assertEqual(res_blip.path_angle, 0.0)
+
+    # 5. Mach-E gets highway following smoother + split precharge/brake hysteresis + clean no-nag cluster HUD
+    cc_me = CarController(DBC[CAR.FORD_MUSTANG_MACH_E_MK1], cp_mache)
+    cc_me.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), lead_one=(50.0, 0.0, 28.0))
+    cc_me.bp.update = lambda *a, **k: False
+    cc_msg = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_msg.actuators.accel = 0.6
+    cs_me = SimpleNamespace(
+      out=structs.CarState.new_message(vEgo=28.0, vEgoRaw=28.0, canValid=True).as_reader(),
+      buttons_stock_values=defaultdict(int),
+      acc_tja_status_stock_values=defaultdict(int, TjaWarn_D_Rq=4, TjaMsgTxt_D_Dsply=1),
+      lkas_status_stock_values=defaultdict(int),
+    )
+    cc_me.frame = 0
+    cc_me.update(cc_msg.as_reader(), cs_me, 0)
+    self.assertTrue(cc_me.bp_speed_allow)
+    self.assertAlmostEqual(cc_me.gas, 0.2, places=3)
+
+    captured = {}
+    class _FakePacker:
+      def make_can_msg(self, name, bus, values):
+        captured[name] = dict(values)
+        return (0, b"", bus)
+    hud = SimpleNamespace(leftLaneDepart=False, rightLaneDepart=False, leftLaneVisible=True, rightLaneVisible=False, leadVisible=True, leadDistanceBars=3)
+    for cp in (cp_f150, cp_light, cp_mache):
+      fordcan.create_acc_ui_msg(_FakePacker(), SimpleNamespace(main=0), cp, True, True, True, False, True, hud,
+                                defaultdict(int, TjaWarn_D_Rq=4, TjaMsgTxt_D_Dsply=1))
+      self.assertEqual(captured["ACCDATA_3"]["TjaWarn_D_Rq"], 0, str(cp.carFingerprint))
+      self.assertEqual(captured["ACCDATA_3"]["TjaMsgTxt_D_Dsply"], 0, str(cp.carFingerprint))
+      self.assertEqual(captured["ACCDATA_3"]["FcwAudioWarn_B_Rq"], 1, str(cp.carFingerprint))
+
 
 if __name__ == "__main__":
   unittest.main()

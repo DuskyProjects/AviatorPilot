@@ -67,6 +67,7 @@ def test_large_curve_has_bounded_lag_and_driver_lane_change_bypass_filter():
 def test_passthrough_conditioner_matches_planner_primary_pinned_limit_chain(speed):
   candidate, cc, cs = controller(speed=speed)
   baseline, baseline_cc, baseline_cs = controller(LateralAngleExt, speed=speed)
+  candidate.use_nextgen_control = False
   candidate.conditioner.update = lambda target, speed, bypass=False: target
   baseline.path_angle_blend_ratio = 0.0
   for i in range(300):

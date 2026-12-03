@@ -17,7 +17,7 @@ No additional feedback loop, integral, torque field or wire authority is introdu
 import math
 
 from opendbc.car import DT_CTRL
-from opendbc.car.ford.values import CarControllerParams, FORD_ANGLE_CARS, FORD_NEXTEER_T3T6_CD6_CARS
+from opendbc.car.ford.values import CarControllerParams, FORD_ANGLE_CARS, FORD_NEXTEER_T3T6_CD6_CARS, FordFlags
 from opendbc.bluepilot_lateral.core.angle_smoothing import AngleSmoother
 from opendbc.bluepilot_lateral.core.lateral_curv_ext import LateralResult
 from opendbc.bluepilot_lateral.core.values_ext import (
@@ -27,7 +27,7 @@ from opendbc.bluepilot_lateral.core.values_ext import (
 )
 from opendbc.bluepilot_lateral.params.manifest import default, value
 from openpilot.starpilot.car.ford.aviator_autotune import AviatorAngleAutoTuner
-from openpilot.starpilot.car.ford.aviator_nextgen_control import AviatorNextGenLateral, _clip, _interp_1d
+from openpilot.starpilot.car.ford.aviator_nextgen_control import AviatorNextGenLateral, _clip, _interp_1d, plant_config_for
 
 # The host negates path angle before packing the DBC range [-0.5, 0.5235] rad.
 # Keep saturation and clamping in the internal convention to prevent unsigned wrap.
@@ -271,6 +271,7 @@ class StarPilotFordController:
     self.CP = CP
     fp = getattr(CP, 'carFingerprint', '')
     self._is_aviator = fp in ANGLE_GAIN_LINCOLN_AVIATOR_CARS
+    self._is_canfd = bool(int(getattr(CP, 'flags', 0)) & int(FordFlags.CANFD))
     self._is_nexteer_eps = fp in FORD_NEXTEER_T3T6_CD6_CARS
     self._supports_autotune = fp in FORD_ANGLE_CARS
     self._steer_step = 1 if self._is_aviator else CarControllerParams.STEER_STEP
@@ -282,8 +283,9 @@ class StarPilotFordController:
     self.conditioner = AviatorLeadConditioner(dt=self._steer_dt) if self._is_aviator else CurvatureConditioner(dt=self._steer_dt)
     self.smoother = AngleSmoother(dt=self._steer_dt)
     self.micro_trim = AviatorCurvatureMicroTrim(dt=self._steer_dt) if self._is_aviator else None
-    self.nextgen = AviatorNextGenLateral(dt=self._steer_dt) if self._is_aviator else None
-    self.use_nextgen_control = self._is_aviator
+    nextgen_cfg = plant_config_for(fp)
+    self.nextgen = AviatorNextGenLateral(dt=self._steer_dt, config=nextgen_cfg) if nextgen_cfg is not None else None
+    self.use_nextgen_control = nextgen_cfg is not None
     self.native_curvature_bounds: tuple[float, float] | None = None
     # StarPilot uses the platform defaults, not hidden BluePilot user adjustment knobs.
     for attr, key in ANGLE_SETTINGS:
@@ -506,10 +508,10 @@ class StarPilotFordController:
         self.stall_blip_frames_left = 0
         self.stall_blip_count = max(0, self.stall_blip_count - 1)
 
-    # Proactive hand-off blip (CD6 Nexteer PSCM): reset press-induced PSCM attenuation right on
-    # the falling edge of a sustained driver press (>=0.5 s) while the wheel is straight instead
-    # of waiting for the next corner to stall (Drive 4 Seg 26).
-    if self._is_aviator:
+    # Proactive hand-off blip (verified Nexteer T3T6/CD6 PSCM: Aviator, Explorer, F-150, Lightning,
+    # Expedition, Navigator, Ranger): reset press-induced PSCM attenuation right on the falling edge
+    # of a sustained driver press (>=0.5 s) while the wheel is straight instead of waiting for the next corner.
+    if self._is_nexteer_eps:
       if CS.out.steeringPressed:
         self.press_timer_s += self._steer_dt
       else:
@@ -672,6 +674,24 @@ class StarPilotFordController:
         _kappa_for_gain, _CD6_CURV_BP,
         (self.low_gain_calc, self.mid_gain_calc, self.high_gain_calc)
       )
+    elif self.use_nextgen_control:
+      # Smooth 3-point city/highway progression for CAN-FD Fords (F-150, Lightning, Mach-E, Expedition, Navigator, Ranger):
+      # eliminates the abrupt +30% gain cliff at 0.0007->0.0010 rad/m in city curves while keeping proven highway gains
+      # (0.95 BOF / 1.00-1.05 Mach-E) and letting the Filtered Smith Predictor close residual curve error cleanly.
+      hwy_high = self.path_angle_gain_highC_highV * self.high_speed_curv_factor
+      hwy_mid = 0.5 * (self.path_angle_gain_lowC_highV * self.user_dampening_factor + hwy_high)
+      self.mid_gain_calc = _interp_1d(
+        v_ego, _GAIN_SPEED_BP,
+        ((1.15 * self.low_speed_curv_factor), hwy_mid)
+      )
+      self.high_gain_calc = _interp_1d(
+        v_ego, _GAIN_SPEED_BP,
+        ((1.30 * self.low_speed_curv_factor), hwy_high)
+      )
+      self.curvature_factor = _interp_1d(
+        _kappa_for_gain, _CD6_CURV_BP,
+        (self.low_gain_calc, self.mid_gain_calc, self.high_gain_calc)
+      )
     else:
       self.high_gain_calc = _interp_1d(
         v_ego, _GAIN_SPEED_BP,
@@ -682,7 +702,7 @@ class StarPilotFordController:
 
     closed_loop_trim = 0.0
     if self.nextgen is not None and self.use_nextgen_control:
-      eps_amps_trim = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
+      eps_amps_trim = abs(float(getattr(CS, 'eps_current_amps', 0.0))) if self._is_nexteer_eps else 0.0
       trim_clean = (
         not CS.out.steeringPressed
         and not self.lane_change
@@ -696,11 +716,11 @@ class StarPilotFordController:
       closed_loop_trim = self.nextgen.compute_smith_trim(
         kappa_cmd, current_curvature, v_ego, _lat_delay, clean=trim_clean,
       )
-      # Keep spatial c3 clothoid FF active on sharp curve entry (bounded by its own Panda ROC & mag limits).
+      # Keep spatial c3 clothoid FF strictly on 100 Hz CD6 (Panda ford.h requires c3 == 0 on CAN-FD / 20 Hz).
       curvature_rate = self.nextgen.compute_c3_rate(
         v_ego, _yaw_rates, _path_x,
         bypass=_cond_bypass,
-      )
+      ) if is_aviator else 0.0
     elif self.micro_trim is not None:
       eps_amps_trim = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
       trim_clean = (
@@ -815,7 +835,7 @@ class StarPilotFordController:
     # ends the recovery episode.
     self.stall_blip_cooldown_s = max(0.0, self.stall_blip_cooldown_s - self._steer_dt)
     _lat_ste_stat = getattr(CS, 'lat_ctl_ste_stat', 0) if getattr(CS, 'lat_ctl_telemetry_seen', False) else 0
-    _eps_ramp_out = self._is_nexteer_eps and _lat_ste_stat == 3  # 0x417 / 0x3CC LatCtlSte_D_Stat == RampOut (verified T3T6/CD6 EPS)
+    _eps_ramp_out = (self._is_nexteer_eps or self._is_canfd) and _lat_ste_stat == 3  # 0x417 / 0x3CC LatCtlSte_D_Stat == RampOut
     _stall_gap = desired_curvature - current_curvature
     _stalled = (not CS.out.steeringPressed and not self.lane_change and v_ego > 9.0
                 and ((abs(_stall_gap) > _STALL_GAP_MIN and abs(desired_curvature) > abs(current_curvature))

@@ -41,19 +41,21 @@ def test_controller_refresh_frame_never_reads_params(inputs, monkeypatch):
   forbid_reads(params, monkeypatch)
   owner.frames = 300
   owner.update()
-  assert owner.controller_choice == FordController.BLUEPILOT_CURVATURE
+  assert owner.controller_choice == FordController.STARPILOT
 
 
 def test_worker_publishes_mode_and_settings_together(inputs, monkeypatch):
   params, owner = inputs
-  params.put("FordPrefLateralControl", 3, block=True)
+  params.put("FordLowSpeedFactor_ang", 1.15, block=True)
   owner.refresh_settings()
-  assert owner.controller_choice == FordController.BLUEPILOT_CURVATURE
+  assert {p.key: p.value for p in owner.settings}["FordLowSpeedFactor_ang"] == b"1.0"
   forbid_reads(params, monkeypatch)
   owner.frames = 300
   frame = owner.update()
   assert owner.controller_choice == FordController.STARPILOT
-  assert {p.key: p.value for p in frame.params}["FordPrefLateralControl"] == b"1"
+  frame_map = {p.key: p.value for p in frame.params}
+  assert frame_map["FordPrefLateralControl"] == b"1"
+  assert frame_map["FordLowSpeedFactor_ang"] == b"1.15"
 
 
 def test_unreadable_controller_choice_still_disables_bluepilot(inputs, monkeypatch):

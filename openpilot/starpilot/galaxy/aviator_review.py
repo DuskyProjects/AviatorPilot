@@ -355,15 +355,9 @@ def _resolve_controller(params: Any, vehicle_fp: str) -> tuple[int, str, bool]:
   """Return (effective_code, label, is_curvature) matching controller_selection.py encoding."""
   raw = _read_float_param(params, "FordPrefLateralControl", 0.0)
   code = int(round(raw))
-  if code == 0:
-    code = 3 if vehicle_fp in _STARPILOT_DEFAULT_FINGERPRINTS else 1
   is_cd6 = vehicle_fp in CD6_FINGERPRINTS
-  if code == 2:
-    return 2, "BluePilot Curvature", True
-  if code == 1:
-    return 1, "BluePilot Angle", False
-  if code == 3:
-    return 3, ("StarPilot Angle (100 Hz)" if is_cd6 else "StarPilot Controller (20 Hz)"), False
+  if code in (0, 1, 2, 3):
+    return 3, ("Stratosphere Controller (100 Hz)" if is_cd6 else "Stratosphere Controller (20 Hz)"), False
   return code, f"Ford Lateral ({code})", False
 
 
@@ -1275,12 +1269,36 @@ class AviatorReviewManager:
     if review is not None:
       review.pop("routeAdaptations", None)
 
+    is_nextgen_canfd = vehicle_fp in (
+      "FORD_F_150_MK14",
+      "FORD_F_150_LIGHTNING_MK1",
+      "FORD_MUSTANG_MACH_E_MK1",
+      "FORD_EXPEDITION_MK4",
+      "LINCOLN_NAVIGATOR_MK4",
+      "FORD_RANGER_MK2",
+      "FORD_ESCAPE_MK4_5",
+    )
     if is_cd6:
       nextgen_features = [
         "Filtered Smith Predictor",
         "Model Preview FF",
         "0.20 Hz Anti-Hunt",
         "c3 Clothoid FF",
+      ]
+    elif is_nextgen_canfd and is_nexteer:
+      nextgen_features = [
+        "Filtered Smith Predictor",
+        "Model Preview FF",
+        "0.20 Hz Anti-Hunt",
+        "Verified Nexteer EPS Guards",
+        "Online Angle Auto-Tune",
+      ]
+    elif is_nextgen_canfd:
+      nextgen_features = [
+        "Filtered Smith Predictor",
+        "Model Preview FF",
+        "0.20 Hz Anti-Hunt",
+        "Online Angle Auto-Tune",
       ]
     elif is_nexteer:
       nextgen_features = [

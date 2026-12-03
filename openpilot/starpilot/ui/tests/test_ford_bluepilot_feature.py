@@ -52,13 +52,14 @@ def change(o, key, value, row=None):
   return FordBluePilotFeature(o).apply(request)
 
 
-def test_compact_menu_has_three_controllers_and_versioned_options_page(tmp_path):
+def test_compact_menu_has_unified_stratosphere_controller_and_options_page(tmp_path):
   o = owner(tmp_path)
   primary, options = FordBluePilotFeature(o).rows(True)
   assert primary.key == MODE and primary.label == "Ford Controller"
-  assert primary.choices == ("BluePilot Curvature", "BluePilot Angle", "StarPilot Controller")
-  assert primary.value == primary.default_value == "StarPilot Controller"
-  assert options.label == "BluePilot Controller Options" and options.value == BLUEPILOT_VERSION
+  assert primary.choices == ()
+  assert primary.status and not primary.available
+  assert primary.value == primary.default_value == "Stratosphere Controller"
+  assert options.label == "Stratosphere Controller Options"
   assert options.page == FeaturePage.BLUEPILOT and options.available
   assert feature_parent_page(options.page) == FeaturePage.TORQUE
   assert feature_parent_title(options.page) == "Steering & Torque"
@@ -66,31 +67,31 @@ def test_compact_menu_has_three_controllers_and_versioned_options_page(tmp_path)
   assert rows(o)[PINION].available
 
 
-def test_retired_stock_choice_cannot_be_saved(tmp_path):
+def test_retired_choices_cannot_be_saved_and_legacy_values_migrate(tmp_path):
   o = owner(tmp_path, CAR.FORD_ESCAPE_MK4)
   save(o, "disable_BP_lat_UI", b"1")
-  assert rows(o)[MODE].value == "BluePilot Angle"
+  assert rows(o)[MODE].value == "Stratosphere Controller"
   assert rows(o)["lane_change_factor_high_ang"].available
-  assert not change(o, MODE, "Stock Ford")
+  for retired in ("Stock Ford", "BluePilot Curvature", "BluePilot Angle", "StarPilot Controller"):
+    assert not change(o, MODE, retired)
   assert not FordBluePilotFeature(o).apply(FeatureSettingsRequest("disable_BP_lat_UI", b"1", "Stock Ford"))
-  assert change(o, MODE, CONTROLLERS[1])
-  assert saved(o, MODE) == b"1"
+  for legacy in (b"0", b"1", b"2", b"3"):
+    save(o, MODE, legacy)
+    assert rows(o)[MODE].value == "Stratosphere Controller"
+    assert rows(o)[MODE].status
 
 
 def test_no_bluepilot_lane_positioning_rows_or_requests(tmp_path):
   from openpilot.starpilot.car.ford.bluepilot import HOST_SETTINGS
   o = owner(tmp_path)
-  for mode in CONTROLLERS:
-    assert change(o, MODE, mode)
-    shown = rows(o)
-    for key in HOST_SETTINGS:
-      assert key not in shown
-      assert not FordBluePilotFeature(o).apply(FeatureSettingsRequest(key, None, "On"))
+  shown = rows(o)
+  for key in HOST_SETTINGS:
+    assert key not in shown
+    assert not FordBluePilotFeature(o).apply(FeatureSettingsRequest(key, None, "On"))
 
 
-def test_angle_mode_shows_only_its_remaining_options(tmp_path):
+def test_stratosphere_controller_shows_only_angle_feel_options(tmp_path):
   o = owner(tmp_path)
-  assert change(o, MODE, CONTROLLERS[1])
   shown = rows(o)
   assert {key for key in shown if key.endswith("_ang")} == {
     "FordLowSpeedFactor_ang", "FordHighSpeedFactor_ang", "FordHighSpeedDampening_ang", "lane_change_factor_high_ang"}
@@ -99,18 +100,16 @@ def test_angle_mode_shows_only_its_remaining_options(tmp_path):
 
 def test_startup_settings_change_only_while_parked_and_tuning_any_time(tmp_path):
   o = owner(tmp_path, parked=False)
-  save(o, MODE, b"2")
   shown = rows(o)
   assert not shown[MODE].available and not shown[PINION].available
-  assert shown["lane_change_factor_high_curv"].available
-  assert not change(o, MODE, CONTROLLERS[1])
-  assert change(o, "lane_change_factor_high_curv", "0.9")
-  assert saved(o, "lane_change_factor_high_curv") == b"0.9"
+  assert shown["lane_change_factor_high_ang"].available
+  assert not change(o, PINION, "On")
+  assert change(o, "lane_change_factor_high_ang", "0.9")
+  assert saved(o, "lane_change_factor_high_ang") == b"0.9"
 
 
 def test_numbers_stay_on_the_rows_steps_and_range(tmp_path):
   o = owner(tmp_path)
-  assert change(o, MODE, CONTROLLERS[1])
   row = rows(o)["FordLowSpeedFactor_ang"]
   assert (row.minimum, row.maximum, row.step, row.value) == (0.5, 1.5, 0.01, "1.0")
   assert not change(o, row.key, "1.005")
@@ -131,35 +130,41 @@ def test_no_rows_without_bluepilot_lateral(tmp_path, car):
 
 def test_safe_mode_refuses_controller_and_tuning_changes(tmp_path):
   o = owner(tmp_path)
-  save(o, MODE, b"2")
   save(o, "SafeMode", b"1")
   assert not rows(o)[MODE].available
   assert rows(o)[MODE].reason == "Safe Mode must be off"
-  assert not change(o, MODE, CONTROLLERS[1])
-  assert not change(o, "lane_change_factor_high_curv", "0.9")
+  assert not change(o, PINION, "On")
+  assert not change(o, "lane_change_factor_high_ang", "0.9")
 
 
 def test_a_request_from_before_its_dependency_changed_is_refused(tmp_path):
   o = owner(tmp_path)
-  save(o, MODE, b"2")
-  stale = rows(o)["lane_change_factor_high_curv"]
-  save(o, MODE, b"1")
-  assert not change(o, "lane_change_factor_high_curv", "0.9", row=stale)
-  assert saved(o, "lane_change_factor_high_curv") is None
+  stale = rows(o)["lane_change_factor_high_ang"]
+  save(o, MODE, b"3")
+  assert not change(o, "lane_change_factor_high_ang", "0.9", row=stale)
+  assert saved(o, "lane_change_factor_high_ang") is None
 
 
 def test_an_invalid_saved_value_repairs_to_the_default(tmp_path):
   o = owner(tmp_path)
-  save(o, MODE, b"2")
-  save(o, "lane_change_factor_high_curv", b"7")
-  row = rows(o)["lane_change_factor_high_curv"]
-  assert row.value == "Invalid saved value" and row.available and row.repair_value == "0.85"
+  save(o, "lane_change_factor_high_ang", b"7")
+  row = rows(o)["lane_change_factor_high_ang"]
+  assert row.value == "Invalid saved value" and row.available and row.repair_value == "1.0"
   assert change(o, row.key, row.repair_value)
-  assert saved(o, row.key) == b"0.85"
+  assert saved(o, row.key) == b"1.0"
+
+  # Corrupt FordPrefLateralControl also repairs cleanly to Stratosphere Controller (b"3")
+  save(o, MODE, b"bad")
+  bad_mode = rows(o)[MODE]
+  assert bad_mode.value == "Invalid saved value" and bad_mode.available
+  assert bad_mode.repair_value == "Stratosphere Controller"
+  assert change(o, MODE, bad_mode.repair_value)
+  assert saved(o, MODE) == b"3"
+  assert rows(o)[MODE].value == "Stratosphere Controller"
 
 
-@pytest.mark.parametrize("angle", (False, True))
-def test_real_library_gets_no_secondary_lane_positioning_even_with_legacy_saves(tmp_path, angle):
+@pytest.mark.parametrize("legacy_raw", (b"0", b"1", b"2", b"3"))
+def test_real_library_gets_no_secondary_lane_positioning_even_with_legacy_saves(tmp_path, legacy_raw):
   from opendbc.can import CANPacker
   from opendbc.car.ford import fordcan
   from opendbc.car.ford.values import DBC
@@ -170,7 +175,7 @@ def test_real_library_gets_no_secondary_lane_positioning_even_with_legacy_saves(
   o = owner(tmp_path)
   for key, value in HOST_SETTINGS.items():
     save(o, key, b"1" if isinstance(value, bool) else b"0.5")
-  save(o, MODE, b"1" if angle else b"2")
+  save(o, MODE, legacy_raw)
   save(o, "LaneCentering", b"1")
   save(o, "LaneCenterOffset", b"0.2")
   originals = {key: saved(o, key) for key in (*HOST_SETTINGS, "LaneCentering", "LaneCenterOffset")}
@@ -182,7 +187,7 @@ def test_real_library_gets_no_secondary_lane_positioning_even_with_legacy_saves(
   frame = FrameInputs(params=reader.read_settings())
   bp = BluePilotLateral(o.cp, CANPacker(DBC[o.cp.carFingerprint][Bus.pt]), fordcan.CanBus(o.cp))
   assert bp.update(frame, 0)
-  assert int(bp.curv.primary_lateral_control) == int(angle)
+  assert int(bp.curv.primary_lateral_control) == 1
   assert not bp.curv.enable_lane_positioning_curv and not bp.curv.enable_lane_full_mode_curv
   assert bp.curv.custom_path_offset_curv == bp.curv.LC_PID_gain_UI_curv == 0.0
   assert not bp.angle.enable_lane_positioning_ang
@@ -204,7 +209,6 @@ def test_real_native_and_galaxy_owners_share_the_options_page(tmp_path):
   from openpilot.starpilot.galaxy.settings import AuthorityContext, ContextSource, SettingsGateway
   from openpilot.starpilot.ui.feature_settings_owner import FeatureSettingsOwner
   o = owner(tmp_path)
-  save(o, MODE, b"2")
   native = FeatureSettingsOwner(o.params, vehicle_params=o.vehicle_params, vehicle_fingerprint=o.vehicle_fingerprint,
                                 authority=o.authority)
   root = native.snapshot('torque', parked=True, system_long=False, lateral_context=True, metric=False)
@@ -215,50 +219,42 @@ def test_real_native_and_galaxy_owners_share_the_options_page(tmp_path):
   gateway = SettingsGateway(o.params, source, clock=lambda: 10)
   try:
     page = gateway.page(FeaturePage.BLUEPILOT, 'session', b'generation')
-    assert page['title'] == 'BluePilot Controller Options'
+    assert page['title'] == 'Stratosphere Controller Options'
     assert any(r['label'] == 'Use Pinion Yaw Sensor' for r in page['rows'])
     assert not any('Center' in r['label'] or 'Offset' in r['label'] for r in page['rows'])
-    index = next(i for i, r in enumerate(page['rows']) if r['label'] == 'Human Turn Detection')
-    intent = gateway.preview(page['view'], index, 0, 'session', b'generation', value='Off')
+    assert not any('Human Turn' in r['label'] or 'Predicted Blend' in r['label'] for r in page['rows'])
+    index = next(i for i, r in enumerate(page['rows']) if r['label'] == 'Low Speed Factor')
+    intent = gateway.preview(page['view'], index, 0, 'session', b'generation', value='1.05')
     assert gateway.confirm(intent['intent'], 'session', b'generation')
-    assert saved(o, 'enable_human_turn_detection_curv') == b'0'
+    assert saved(o, 'FordLowSpeedFactor_ang') == b'1.05'
   finally:
     gateway.close()
 
 
-@pytest.mark.parametrize('car,default', [
-  (CAR.FORD_MUSTANG_MACH_E_MK1, 'StarPilot Controller'),
-  (CAR.FORD_EXPLORER_MK6, 'StarPilot Controller'),
-  (CAR.LINCOLN_AVIATOR_MK2, 'StarPilot Controller'),
-  (CAR.FORD_F_150_MK14, 'StarPilot Controller'),
-  (CAR.FORD_F_150_LIGHTNING_MK1, 'StarPilot Controller'),
-  (CAR.FORD_EXPEDITION_MK4, 'StarPilot Controller'),
-  (CAR.FORD_RANGER_MK2, 'StarPilot Controller'),
-  (CAR.FORD_ESCAPE_MK4, 'BluePilot Angle'),
+@pytest.mark.parametrize('car', [
+  CAR.FORD_MUSTANG_MACH_E_MK1,
+  CAR.FORD_EXPLORER_MK6,
+  CAR.LINCOLN_AVIATOR_MK2,
+  CAR.FORD_F_150_MK14,
+  CAR.FORD_F_150_LIGHTNING_MK1,
+  CAR.FORD_EXPEDITION_MK4,
+  CAR.FORD_RANGER_MK2,
+  CAR.FORD_ESCAPE_MK4,
 ])
-def test_vehicle_defaults_and_explicit_controller_choices(tmp_path, car, default):
+def test_all_angle_fords_use_stratosphere_controller_and_migrate_legacy_modes(tmp_path, car):
   from openpilot.starpilot.car.ford.bluepilot import BluePilotInputs, startup_params
   from openpilot.starpilot.car.ford.controller_selection import FordController
   o = owner(tmp_path, car)
-  assert rows(o)[MODE].value == rows(o)[MODE].default_value == default
-  save(o, MODE, b'0')
-  assert rows(o)[MODE].value == default
-  with patch('openpilot.starpilot.car.ford.bluepilot.messaging.SubMaster'):
-    reader = BluePilotInputs(o.params, o.cp)
-  assert next(p.value for p in reader.read_settings() if p.key == MODE) == b'1'
-  for label, raw, choice, vendor_mode in (
-    ('BluePilot Curvature', b'2', FordController.BLUEPILOT_CURVATURE, b'0'),
-    ('BluePilot Angle', b'1', FordController.BLUEPILOT_ANGLE, b'1'),
-    ('StarPilot Controller', b'3', FordController.STARPILOT, b'1'),
-  ):
-    assert change(o, MODE, label)
-    assert saved(o, MODE) == raw and rows(o)[MODE].value == label
+  assert rows(o)[MODE].value == rows(o)[MODE].default_value == 'Stratosphere Controller'
+  for raw in (b'0', b'1', b'2', b'3'):
+    save(o, MODE, raw)
+    assert rows(o)[MODE].value == 'Stratosphere Controller'
     assert startup_params(o.params, enabled=True)['disable_BP_lat_UI'] == '0'
     with patch('openpilot.starpilot.car.ford.bluepilot.messaging.SubMaster'):
       reader = BluePilotInputs(o.params, o.cp)
     settings = reader.read_settings()
-    assert reader.controller_choice == choice
-    assert next(p.value for p in settings if p.key == MODE) == vendor_mode
+    assert reader.controller_choice == FordController.STARPILOT
+    assert next(p.value for p in settings if p.key == MODE) == b'1'
   assert {k for k in rows(o) if k.endswith('_ang')} == {
     'FordLowSpeedFactor_ang', 'FordHighSpeedFactor_ang',
     'FordHighSpeedDampening_ang', 'lane_change_factor_high_ang',
@@ -272,4 +268,5 @@ def test_invalid_controller_cannot_silently_enable_library(tmp_path, raw):
   o = owner(tmp_path)
   save(o, MODE, raw)
   assert rows(o)[MODE].value == 'Invalid saved value'
+  assert rows(o)[MODE].repair_value == 'Stratosphere Controller'
   assert startup_params(o.params, enabled=True) == {'disable_BP_lat_UI': '1'}

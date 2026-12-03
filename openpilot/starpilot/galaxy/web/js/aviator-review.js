@@ -97,7 +97,6 @@ export const AviatorReviewPanel = {
       if (!this.data) return "Loading Ford angle review…"
       if (this.scan?.active && !this.review) return `Scanning your latest ${this.vehicleName} drive…`
       if (!this.review) {
-        if (this.data.controller?.curvatureMode) return "BluePilot Curvature selected"
         return this.data.autoLearnEnabled ? "Angle Auto-Tune active" : "Angle Auto-Tune ready"
       }
       const h = this.review.health || {}
@@ -110,10 +109,8 @@ export const AviatorReviewPanel = {
     },
     heroDescription() {
       if (!this.data) return "Reading Ford angle parameters and cached drive telemetry."
-      const mode = this.data.controller?.mode || "StarPilot Controller"
-      const autoText = this.data.controller?.curvatureMode
-        ? "Switch Ford Controller to StarPilot Controller or BluePilot Angle to enable live Angle Auto-Learn"
-        : (this.data.autoLearnEnabled ? "Continuous Angle Auto-Learn is on" : "Angle Auto-Learn is off")
+      const mode = this.data.controller?.mode || "Stratosphere Controller"
+      const autoText = this.data.autoLearnEnabled ? "Continuous Angle Auto-Learn is on" : "Angle Auto-Learn is off"
       if (!this.review) {
         return `${mode}. ${autoText}. Complete a drive and park to analyze curve tracking and lane centering.`
       }
@@ -382,7 +379,7 @@ export const AviatorReviewPanel = {
         <div class="gx-tuner__section-heading">
           <div>
             <h3 id="aviator-status-title">{{ vehicleName }} angle setup</h3>
-            <p>{{ data?.controller?.mode || 'StarPilot Controller' }} · {{ data?.controller?.curvatureMode ? 'Angle Auto-Learn paused in Curvature mode (switch to StarPilot Controller or BluePilot Angle)' : (data?.autoLearnEnabled ? 'Online Angle Auto-Learn active' : 'Online Angle Auto-Learn paused') }}</p>
+            <p>{{ data?.controller?.mode || 'Stratosphere Controller' }} · {{ data?.autoLearnEnabled ? 'Online Angle Auto-Learn active' : 'Online Angle Auto-Learn paused' }}</p>
           </div>
           <span class="gx-tuner__badge" :data-tone="data?.autoLearnEnabled ? 'saved' : 'neutral'">{{ data?.autoLearnEnabled ? 'Auto-Learn On' : 'Auto-Learn Off' }}</span>
         </div>

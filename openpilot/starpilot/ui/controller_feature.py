@@ -232,9 +232,9 @@ class ControllerFeature:
       fp = str(CP.carFingerprint)
       if fp in ('LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6'):
         model_name = 'Lincoln Aviator' if fp == 'LINCOLN_AVIATOR_MK2' else 'Ford Explorer'
-        reason = f'Continuously adapts {model_name} (CD6) steering feel factors as you drive. Turn off to lock your manual sliders.'
+        reason = f'Continuously adapts {model_name} (CD6) Stratosphere Controller feel factors as you drive. Turn off to lock your manual sliders.'
       else:
-        reason = 'Continuously adapts Ford angle steering feel factors as you drive (StarPilot Controller / BluePilot Angle). Turn off to lock your manual sliders.'
+        reason = 'Continuously adapts Ford Stratosphere Controller steering feel factors as you drive. Turn off to lock your manual sliders.'
     else:
       reason = 'StarPilot’s FLM tuning will attempt to automatically correct torque profiles as you drive.'
     return FeatureRow(LEARNING_OFF_KEY, 'Use StarPilot Auto Learn', value, preference.raw, ('Off', 'On') if valid else (),

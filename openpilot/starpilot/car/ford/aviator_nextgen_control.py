@@ -174,6 +174,77 @@ class AviatorPlantConfig:
 
 DEFAULT_AVIATOR_PLANT_CONFIG = AviatorPlantConfig()
 
+# 20 Hz CAN-FD Body-on-Frame Ford/Lincoln trucks & SUVs (F-150, F-150 Lightning, Expedition, Navigator, Ranger):
+# Same Nexteer T3T6 REPS architecture as CD6 running at 20 Hz (0x3D6 LateralMotionControl2), with c3 clothoid FF
+# strictly disabled (Panda ford.h enforces desired_curvature_rate == 0 on CAN-FD) and slightly stronger lagd fusion
+# to adapt automatically across wheelbase variants (e.g. 145" vs 157" F-150) and heavy EV/truck tire dynamics.
+CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
+  speed_bp_mps=(6.0, 10.0, 15.0, 22.0, 30.0),
+  dead_time_s=(0.24, 0.23, 0.22, 0.22, 0.21),
+  tau_s=(0.20, 0.19, 0.19, 0.20, 0.21),
+  lagd_blend=0.45,
+  lagd_max_dev_s=0.10,
+  smith_kp=0.30,
+  smith_ki=0.95,
+  smith_tau_r=0.45,
+  smith_max_rel_corr=0.24,
+  smith_max_rel_corr_hwy=0.14,
+  mpc_compensated_delay_s=0.22,
+  preview_entry_gain=0.50,
+  preview_exit_gain=0.34,
+  preview_max_abs=0.00048,
+  preview_lpf_tau_s=0.06,
+  enable_c3_clothoid_ff=False,
+)
+
+# 20 Hz CAN-FD unibody SUVs (Mustang Mach-E, Escape MK4.5):
+# Quicker unibody rack dynamics with robust Smith Predictor curve tracking, differential curve preview,
+# dead-straight 0.20 Hz anti-hunt damping, and c3 strictly disabled for CAN-FD 0x3D6 Panda compliance.
+CANFD_SUV_PLANT_CONFIG = AviatorPlantConfig(
+  speed_bp_mps=(6.0, 10.0, 15.0, 22.0, 30.0),
+  dead_time_s=(0.21, 0.20, 0.19, 0.19, 0.18),
+  tau_s=(0.17, 0.16, 0.16, 0.17, 0.18),
+  lagd_blend=0.45,
+  lagd_max_dev_s=0.10,
+  smith_kp=0.30,
+  smith_ki=0.95,
+  smith_tau_r=0.44,
+  smith_max_rel_corr=0.24,
+  smith_max_rel_corr_hwy=0.14,
+  mpc_compensated_delay_s=0.22,
+  preview_entry_gain=0.50,
+  preview_exit_gain=0.34,
+  preview_max_abs=0.00048,
+  preview_lpf_tau_s=0.06,
+  enable_c3_clothoid_ff=False,
+)
+
+_CD6_PLANT_CARS = frozenset(("LINCOLN_AVIATOR_MK2", "FORD_EXPLORER_MK6"))
+_CANFD_BOF_PLANT_CARS = frozenset((
+  "FORD_F_150_MK14",
+  "FORD_F_150_LIGHTNING_MK1",
+  "FORD_EXPEDITION_MK4",
+  "LINCOLN_NAVIGATOR_MK4",
+  "FORD_RANGER_MK2",
+))
+_CANFD_SUV_PLANT_CARS = frozenset((
+  "FORD_MUSTANG_MACH_E_MK1",
+  "FORD_ESCAPE_MK4_5",
+))
+FORD_NEXTGEN_CARS = _CD6_PLANT_CARS | _CANFD_BOF_PLANT_CARS | _CANFD_SUV_PLANT_CARS
+
+
+def plant_config_for(fingerprint: str) -> AviatorPlantConfig | None:
+  """Return the calibrated FOPDT plant config for CD6 (100 Hz) and CAN-FD Ford (20 Hz) platforms."""
+  fp = str(fingerprint or "")
+  if fp in _CD6_PLANT_CARS:
+    return DEFAULT_AVIATOR_PLANT_CONFIG
+  if fp in _CANFD_BOF_PLANT_CARS:
+    return CANFD_BOF_PLANT_CONFIG
+  if fp in _CANFD_SUV_PLANT_CARS:
+    return CANFD_SUV_PLANT_CONFIG
+  return None
+
 
 class AviatorPlantModel:
   """Speed-scheduled FOPDT internal model of the Lincoln Aviator Nexteer EPS."""
@@ -648,11 +719,17 @@ class AviatorNextGenLateral:
       self._lead_filt = damped
       lead_delta = 0.0
     else:
-      tau_pole = 0.03
-      tau_lead = 0.09 + self.config.damper_extra_lead_s * self.damper.hunt_intensity
+      # Keep discrete pole well below Nyquist at both 100 Hz (0.03 s) and 20 Hz (0.06 s)
+      # while preserving the exact same 0.06 s baseline phase lead (tau_lead - tau_pole).
+      tau_pole = max(0.03, 1.2 * self.dt)
+      tau_lead = tau_pole + 0.06 + self.config.damper_extra_lead_s * self.damper.hunt_intensity
       alpha_p = self.dt / (tau_pole + self.dt)
       prev_f = self._lead_filt
       filt = prev_f + alpha_p * (damped - prev_f)
+      # Bound smoothing lag on large sudden curvature steps (e.g. emergency swerve at 20 Hz)
+      # while keeping normal highway ripples (<=0.0005 rad/m) smoothly filtered.
+      max_pole_lag = max(0.0005, 0.45 / max(v_ego, 1.0) ** 2)
+      filt = _clip(filt, damped - max_pole_lag, damped + max_pole_lag)
       dfilt_dt = (filt - prev_f) / self.dt
       self._lead_filt = filt
       preview_blend = min(1.0, abs(preview_delta) / 0.00025) if has_model else 0.0

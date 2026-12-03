@@ -1,14 +1,15 @@
-"""StarPilot-owned Ford selection; BluePilot receives only its original mode values."""
+"""AviatorPilot unified Ford controller selection (Stratosphere Controller)."""
 from enum import IntEnum
 
-from opendbc.car.ford.values import CAR, FORD_NEXTEER_T3T6_CD6_CARS
+from opendbc.car.ford.values import FORD_ANGLE_CARS
 from openpilot.starpilot.saved_source import read_saved
 
 KEY = "FordPrefLateralControl"
-CHOICES = ("BluePilot Curvature", "BluePilot Angle", "StarPilot Controller")
-# Verified Nexteer T3T6/CD6 platforms + Mach-E default to StarPilot Controller so
-# verified EPS protections and universal Lane Centering 2.0 work cleanly out of the box.
-TUNED_CARS = frozenset((CAR.FORD_MUSTANG_MACH_E_MK1,)) | FORD_NEXTEER_T3T6_CD6_CARS
+CONTROLLER_LABEL = "Stratosphere Controller"
+CHOICES = (CONTROLLER_LABEL,)
+# Every angle-steering Ford & Lincoln platform uses Stratosphere Controller
+# (combining StarPilot angle control with AviatorPilot Next-Gen / EPS / Auto-Tune).
+TUNED_CARS = FORD_ANGLE_CARS
 
 
 class FordController(IntEnum):
@@ -18,22 +19,19 @@ class FordController(IntEnum):
 
 
 def default_controller(cp):
-  tuned = cp is not None and cp.brand == "ford" and cp.carFingerprint in TUNED_CARS
-  return FordController.STARPILOT if tuned else FordController.BLUEPILOT_ANGLE
+  return FordController.STARPILOT
 
 
 def read_controller(cp, params):
   raw, readable = read_saved(params, KEY, 16)
   if not readable:
     return None, raw, False
-  # Existing zero defaults become vehicle defaults; existing angle selections remain explicit.
-  selected = default_controller(cp) if raw in (None, b"0") else {
-    b"1": FordController.BLUEPILOT_ANGLE,
-    b"2": FordController.BLUEPILOT_CURVATURE,
-    b"3": FordController.STARPILOT,
-  }.get(raw)
+  # Seamlessly migrate all legacy valid saved values (0=default, 1=BluePilot Angle,
+  # 2=BluePilot Curvature, 3=StarPilot/Stratosphere) onto Stratosphere Controller while
+  # continuing to fail closed on corrupt/invalid bytes.
+  selected = default_controller(cp) if raw in (None, b"0", b"1", b"2", b"3") else None
   return selected, raw, True
 
 
 def encoded_choice(label):
-  return dict(zip(CHOICES, (b"2", b"1", b"3"), strict=True)).get(label)
+  return {CONTROLLER_LABEL: b"3"}.get(label)

@@ -110,9 +110,12 @@ PANDA_C3_ROC_100HZ = 40
 
 
 class PandaSafetyMirror:
-  """Bit-exact Python mirror of ford.h 100 Hz path_angle + c3 checks for zero-fault verification."""
+  """Bit-exact Python mirror of ford.h 100 Hz (CD6) or 20 Hz (CAN-FD) path_angle + c3 checks."""
 
-  def __init__(self) -> None:
+  def __init__(self, *, dt: float = 0.01, allow_c3: bool = True) -> None:
+    self.dt = float(dt)
+    self.cadence_scale = self.dt / 0.01
+    self.allow_c3 = bool(allow_c3)
     self.path_angle_last_can = 0
     self.c3_last_can = 0
     self.violations = 0
@@ -127,16 +130,22 @@ class PandaSafetyMirror:
         bad = True
         self.violation_reasons.append(f"path_angle_range({pa_can})")
       speed_chk = max(0.0, v_ego - 1.0)
-      max_pa_delta = int(_interp_1d(speed_chk, PANDA_PATH_ANGLE_ROC_X, PANDA_PATH_ANGLE_ROC_Y_100HZ) * PANDA_PATH_ANGLE_CAN_SCALE) + 1
+      roc_y = tuple(y * self.cadence_scale for y in PANDA_PATH_ANGLE_ROC_Y_100HZ)
+      max_pa_delta = int(_interp_1d(speed_chk, PANDA_PATH_ANGLE_ROC_X, roc_y) * PANDA_PATH_ANGLE_CAN_SCALE) + 1
       if abs(pa_can - self.path_angle_last_can) > max_pa_delta:
         bad = True
         self.violation_reasons.append(f"path_angle_roc({pa_can - self.path_angle_last_can} > {max_pa_delta})")
-      if abs(c3_can) > PANDA_C3_MAX_CAN:
-        bad = True
-        self.violation_reasons.append(f"c3_range({c3_can})")
-      if abs(c3_can - self.c3_last_can) > PANDA_C3_ROC_100HZ:
-        bad = True
-        self.violation_reasons.append(f"c3_roc({c3_can - self.c3_last_can} > {PANDA_C3_ROC_100HZ})")
+      if not self.allow_c3:
+        if c3_can != 0:
+          bad = True
+          self.violation_reasons.append(f"c3_disallowed({c3_can})")
+      else:
+        if abs(c3_can) > PANDA_C3_MAX_CAN:
+          bad = True
+          self.violation_reasons.append(f"c3_range({c3_can})")
+        if abs(c3_can - self.c3_last_can) > PANDA_C3_ROC_100HZ:
+          bad = True
+          self.violation_reasons.append(f"c3_roc({c3_can - self.c3_last_can} > {PANDA_C3_ROC_100HZ})")
     else:
       if pa_can != 0:
         bad = True
@@ -217,17 +226,19 @@ def run_curve_scenario(
   press_window: tuple[float, float] | None = None,
   nextgen: bool,
   config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG,
+  dt: float = 0.01,
 ) -> SimResult:
-  dt = 0.01
   n = int(round(duration_s / dt))
+  cadence_scale = dt / 0.01
   plant = AviatorFOPDTPlantSim(
     dt=dt, dead_time_s=plant_L, tau_s=plant_tau, dc_gain=plant_gain,
     c3_hw_gain=c3_hw_gain, crown_bias=crown_bias,
   )
-  safety = PandaSafetyMirror()
+  safety = PandaSafetyMirror(dt=dt, allow_c3=config.enable_c3_clothoid_ff)
   ng = AviatorNextGenLateral(dt=dt, config=config)
   lead = AviatorLeadConditioner(dt=dt)
   trim_old = AviatorCurvatureMicroTrim(dt=dt)
+  soft_roc_y = tuple(y * cadence_scale for y in SOFT_PATH_ANGLE_ROC_Y_100HZ)
 
   # 3-point nominal gain (matching starpilot_controller.py)
   pa_last = 0.0
@@ -267,7 +278,7 @@ def run_curve_scenario(
       pa_des = (k_clip + cl_trim) * v_ego * curv_factor_nom
 
     pa_des = _clip(pa_des, -0.5235, 0.5)
-    soft_roc = _interp_1d(v_ego, SOFT_PATH_ANGLE_ROC_X, SOFT_PATH_ANGLE_ROC_Y_100HZ)
+    soft_roc = _interp_1d(v_ego, SOFT_PATH_ANGLE_ROC_X, soft_roc_y)
     pa = _clip(pa_des, pa_last - soft_roc, pa_last + soft_roc)
     pa_last = pa
 
@@ -316,14 +327,16 @@ def run_pingpong_scenario(
   *,
   nextgen: bool,
   config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG,
+  dt: float = 0.01,
 ) -> dict[str, float]:
   """Simulate Drive 2 Seg #4 closed-loop 45 mph straightaway with aggressive LaneCentering."""
-  dt = 0.01
   v_ego = 20.0  # 45 mph
+  cadence_scale = dt / 0.01
+  soft_roc_y = tuple(y * cadence_scale for y in SOFT_PATH_ANGLE_ROC_Y_100HZ)
   plant = AviatorFOPDTPlantSim(dt=dt, dead_time_s=0.35, tau_s=0.09, dc_gain=1.0, crown_bias=0.00004)
   ng = AviatorNextGenLateral(dt=dt, config=config)
   lead = AviatorLeadConditioner(dt=dt)
-  safety = PandaSafetyMirror()
+  safety = PandaSafetyMirror(dt=dt, allow_c3=config.enable_c3_clothoid_ff)
 
   # Lateral kinematics: dy/dt = v * psi, dpsi/dt = v * kappa
   y_m = 0.18   # 18 cm initial lane offset disturbance (matches Drive 2 Seg #4 amplitude)
@@ -336,7 +349,7 @@ def run_pingpong_scenario(
   offsets_cm: list[float] = []
   late_offsets_cm: list[float] = []
 
-  for step in range(4000):  # 40 s
+  for step in range(int(round(40.0 / dt))):  # 40 s
     t = step * dt
     # Marginally damped 0.20 Hz LaneCentering loop calibrated to Drive 2 Seg #4 (+-20 cm wave)
     k_lc = _clip(-0.0030 * y_m - 0.0175 * psi, -0.0012, 0.0012)
@@ -350,7 +363,7 @@ def run_pingpong_scenario(
       c3 = 0.0
       pa_des = k_cond * v_ego
 
-    soft_roc = _interp_1d(v_ego, SOFT_PATH_ANGLE_ROC_X, SOFT_PATH_ANGLE_ROC_Y_100HZ)
+    soft_roc = _interp_1d(v_ego, SOFT_PATH_ANGLE_ROC_X, soft_roc_y)
     pa = _clip(pa_des, pa_last - soft_roc, pa_last + soft_roc)
     pa_last = pa
     safety.check(pa, c3, v_ego, enabled=True)
@@ -379,7 +392,11 @@ def run_pingpong_scenario(
   }
 
 
-def run_simulation_suite(config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG) -> dict[str, Any]:
+def run_simulation_suite(
+  config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG,
+  *,
+  dt: float = 0.01,
+) -> dict[str, Any]:
   """Run all 6 scenarios + 9-corner robustness torture matrix comparing Baseline vs Next-Gen."""
   def city_turn(t: float) -> float:
     if t < 2.0:
@@ -419,12 +436,12 @@ def run_simulation_suite(config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONF
 
   pairs = []
   for label, fn, kwargs in scenarios:
-    base = run_curve_scenario(label, fn, nextgen=False, config=config, **kwargs)
-    ng = run_curve_scenario(label, fn, nextgen=True, config=config, **kwargs)
+    base = run_curve_scenario(label, fn, nextgen=False, config=config, dt=dt, **kwargs)
+    ng = run_curve_scenario(label, fn, nextgen=True, config=config, dt=dt, **kwargs)
     pairs.append((base, ng))
 
-  pp_base = run_pingpong_scenario(nextgen=False, config=config)
-  pp_ng = run_pingpong_scenario(nextgen=True, config=config)
+  pp_base = run_pingpong_scenario(nextgen=False, config=config, dt=dt)
+  pp_ng = run_pingpong_scenario(nextgen=True, config=config, dt=dt)
 
   # 9-corner robustness torture matrix: +-120 ms delay error x +-25% plant gain error around calibrated model
   robustness = []
@@ -440,6 +457,7 @@ def run_simulation_suite(config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONF
         plant_gain=g,
         nextgen=True,
         config=config,
+        dt=dt,
       )
       robustness.append(res)
 

@@ -145,7 +145,7 @@ class BluePilotInputs:
   def __init__(self, params, cp=None):
     self.params = params
     self.cp = cp
-    self.controller_choice = FordController.BLUEPILOT_CURVATURE
+    self.controller_choice = FordController.STARPILOT
     self.current_inputs_valid = False
     self.auto_learn_enabled = False
     self.lane_centering_enabled = False

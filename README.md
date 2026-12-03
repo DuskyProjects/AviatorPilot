@@ -5,7 +5,7 @@
 [![Base](https://img.shields.io/badge/base-StarPilot_7.0.3_%2B_BluePilot_7.1-1f4b99)](https://github.com/DuskyProjects/AviatorPilot)
 [![Hardware](https://img.shields.io/badge/hardware-comma_3_%7C_3X_%7C_four-black)](https://comma.ai)
 
-**A daily-driver-first openpilot fork** built on **StarPilot `7.0.3`** (`openpilot 0.11.3`) and **BluePilot `7.1`**. Engineered for the **2020–24 Lincoln Aviator & Ford Explorer** and packed with universal steering, braking, and UI refinements for **every supported vehicle**.
+**A daily-driver-first openpilot fork** built on **StarPilot `7.0.3`** (`openpilot 0.11.3`) and **BluePilot `7.1`**. Engineered for **Lincoln Aviator, Ford Explorer, F-150, F-150 Lightning, and Mustang Mach-E** — and packed with universal steering, braking, and UI refinements for **every supported vehicle**.
 
 > ### Quick Install (Custom Software URL)
 > ```
@@ -25,14 +25,13 @@
 - **Stratosphere Web Companion + Zero-SSH Feedback:** Bright Day / deep Night web UI with one-tap **Give Feedback** — automatically attaches privacy-scrubbed logs, drive telemetry, and ECU firmware (with offline queue + phone cellular relay, no SSH/ADB needed).
 
 ### Ford, Lincoln & GM Extras
-- **Live Steering Auto-Tune (15 Angle-Steering Fords/Lincolns):** Adapts steering feel automatically across **StarPilot Controller** and **BluePilot Angle** (now including **2022–23 Lincoln Navigator**), with BluePilot **AngleSmoother** anti-weave and a parked **Your Steering** review dashboard in Stratosphere.
-- **2× Faster Delphi MRR Radar (`16.7 Hz`):** Uses all four radar scan modes instead of discarding half, cutting detection lag in half with reverse-to-drive unfreeze protection and silent-radar detection.
-- **No False *"Communication Issue"* Chimes:** Extends StarPilot's Ford late-input reconciliation to all qualified Ford/Lincoln models, plus smoother mild braking and hardened SYNC APIM GPS parsing.
-- **Verified Nexteer EPS Protections:** Firmware-verified overrun-wall, motor-current tapering, and true exterior body widths on **Aviator, Explorer, F-150, F-150 Lightning, Expedition, Navigator, Ranger**, and **2020–21 Silverado / Sierra 1500** (3× faster lockout recovery on GM T1XX).
+- **Unified `Stratosphere Controller` (15 Angle-Steering Fords/Lincolns):** One clean controller combining StarPilot angle steering, BluePilot **AngleSmoother** anti-weave, live **Auto-Tune**, and the parked **Your Steering** review dashboard (now including **2022–23 Lincoln Navigator**; legacy BluePilot Angle/Curvature saves migrate automatically).
+- **Next-Gen Lateral & Longitudinal on `F-150`, `Lightning`, `Mach-E` & CAN-FD Fords:** Brings Aviator's Filtered Smith Predictor, Model Curve Preview, and 0.20 Hz straightaway anti-hunt to 20 Hz CAN-FD Fords (strictly inside stock Panda `0x3D6` limits), alongside EV/10R80 longitudinal tuning, distance-controlled red-light stops, Mach-E/truck curb-safe body widths, highway following smoother, and clean cluster HUD (no TJA nags + audible FCW).
+- **Verified Nexteer EPS Protections:** Firmware-verified overrun-wall, motor-current tapering, proactive post-override recovery, and true exterior body widths on **Aviator, Explorer, F-150, F-150 Lightning, Expedition, Navigator, Ranger**, and **2020–21 Silverado / Sierra 1500** (3× faster lockout recovery on GM T1XX).
+- **2× Faster Delphi MRR Radar (`16.7 Hz`) & No False *"Communication Issue"* Chimes:** Uses all four radar scan modes with reverse-to-drive unfreeze protection, extends late-input reconciliation across Ford/Lincoln models, and hardens SYNC APIM GPS parsing.
 
 ### 2020–24 Lincoln Aviator & Ford Explorer (CD6)
-- **`100 Hz` Steering (5× Faster):** Matches Ford's native camera command cadence for crisper turn-in and lower steering lag.
-- **Next-Gen Lateral Stack:** Filtered Smith Predictor pinion feedback, curve preview, clothoid rate feedforward, and dead-straight anti-weave damping.
+- **`100 Hz` Steering (5× Faster):** Matches Ford's native camera command cadence with bounded `0x3D3` clothoid rate (`c3`) feedforward for crisper turn-in and lower steering lag.
 - **`10R60` Braking & Highway Following:** Progressive low-speed braking and immediate throttle release when highway traffic slows.
 
 ---
@@ -52,7 +51,7 @@
 ## Getting Started
 
 1. **Install** via `dusknoir.net/install` — recommended daily-driver defaults auto-enroll once on first boot without ever overwriting your later changes.
-2. **Drive** — **2020–24 Aviator & Explorer** auto-enable **StarPilot Controller (`100 Hz`)** and **Use Pinion Yaw Sensor** automatically on drive 1.
+2. **Drive** — all supported angle-steering Fords & Lincolns run **Stratosphere Controller** automatically (**`100 Hz`** + **Use Pinion Yaw Sensor** on CD6 Aviator/Explorer; **`20 Hz` Next-Gen** on F-150, Lightning, Mach-E, Expedition, Navigator, Ranger, and Escape MK4.5).
 3. **Review or Report Issues** — open **Stratosphere** from your phone (`http://<device-ip>:8082` or via StarPort) to inspect **Your Steering**, **Auto Mount & Radar Calibration**, or send sanitized logs via **Give Feedback** (even offline over your phone's cellular connection).
 
 ---
@@ -61,7 +60,7 @@
 <summary><strong>Pre-Configured Out-of-the-Box Defaults</strong></summary>
 
 - **All vehicles:** Bundled **Polaris Vega 2** driving model, Lane Centering (`80%` strength, `35%` E2E authority), Automatic Lane Changes (requires cruise, close gap), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Force Stops, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic offroad updates, sensible SLC offset presets, and Standard (`1.45 s`) following distance.
-- **2020–24 Aviator & Explorer (CD6):** **StarPilot Controller (`100 Hz`)**, **Use Pinion Yaw Sensor**, and **AngleSmoother (`1.6`)**.
+- **Angle-Steering Fords & Lincolns:** Unified **Stratosphere Controller** (`20 Hz` Next-Gen on CAN-FD; **`100 Hz`** + **Use Pinion Yaw Sensor** + **AngleSmoother (`1.6`)** on CD6 Aviator & Explorer).
 
 </details>
 

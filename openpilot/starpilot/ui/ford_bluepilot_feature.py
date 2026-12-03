@@ -1,8 +1,8 @@
-"""BluePilot lateral settings for Fords, shared by Galaxy and the native feature presentation.
+"""Stratosphere Controller lateral settings for Fords, shared by Galaxy and the native feature presentation.
 
 Ranges and the controller's defaults come from the library's manifest, so a setting can't drift from what the
-controller reads. Controller selection and Use Pinion Yaw Sensor change while parked; the sensor choice applies
-at the next vehicle startup. Other controller options change any time. Lane positioning belongs to StarPilot."""
+controller reads. Use Pinion Yaw Sensor changes while parked and applies at the next vehicle startup.
+Angle feel sliders change any time. Lane positioning belongs to StarPilot."""
 import math
 from importlib.resources import files
 from dataclasses import dataclass
@@ -11,7 +11,7 @@ from opendbc.bluepilot_lateral.core.values_ext import FORD_PINION_GEOMETRY_INDEX
 from opendbc.bluepilot_lateral.hosts.starpilot.safety_param import lateral_inputs_required
 from opendbc.bluepilot_lateral.params.manifest import SETTINGS
 from openpilot.starpilot.saved_source import read_saved
-from openpilot.starpilot.car.ford.controller_selection import (KEY as MODE, CHOICES as CONTROLLERS,
+from openpilot.starpilot.car.ford.controller_selection import (KEY as MODE, CONTROLLER_LABEL, CHOICES as CONTROLLERS,
                                                            default_controller, read_controller, encoded_choice)
 from openpilot.starpilot.saved_document import commit_exact
 from openpilot.starpilot.ui.feature_settings_state import SettingLevel, FeaturePage, FeatureRow
@@ -33,11 +33,6 @@ class Tuning:
 
 
 TUNING = (
-  Tuning("enable_human_turn_detection_curv", "Human Turn Detection", CURVATURE),
-  Tuning("lane_change_factor_high_curv", "Lane Change Factor", CURVATURE),
-  Tuning("custom_profile_curv", "Custom Tuning Profile", CURVATURE),
-  Tuning("pc_blend_ratio_low_C_UI_curv", "Predicted Blend, Low Curvature", CURVATURE, ("custom_profile_curv",)),
-  Tuning("pc_blend_ratio_high_C_UI_curv", "Predicted Blend, High Curvature", CURVATURE, ("custom_profile_curv",)),
   Tuning("FordLowSpeedFactor_ang", "Low Speed Factor", ANGLE, step=0.01),
   Tuning("FordHighSpeedFactor_ang", "High Speed Factor", ANGLE, step=0.01),
   Tuning("FordHighSpeedDampening_ang", "High Speed Straight Factor", ANGLE, step=0.01),
@@ -48,7 +43,7 @@ KEYS = frozenset((MODE, PINION, *TUNING_BY_KEY))
 
 
 def is_switch(key):
-  return MANIFEST[key].type is bool or key == "custom_profile_curv"
+  return MANIFEST[key].type is bool
 
 
 class FordBluePilotFeature:
@@ -86,7 +81,7 @@ class FordBluePilotFeature:
 
   def mode(self):
     number, _, _ = self.read(MODE)
-    return int(number) if number is not None else CURVATURE
+    return int(number) if number is not None else None
 
   def dependencies(self, key):
     safe, safe_readable = read_saved(self.owner.params, "SafeMode", 8)
@@ -110,21 +105,35 @@ class FordBluePilotFeature:
     parked_ok = parked and self.owner.authority("parked_preferences")
     default = self.default(key)
 
-    if key in (MODE, PINION):
-      labels = CONTROLLERS if key == MODE else SWITCH
-      return FeatureRow(key, "Ford Controller" if key == MODE else "Use Pinion Yaw Sensor",
-                        labels[int(number)] if number is not None else "Invalid saved value", raw, choices=labels,
+    if key == MODE:
+      valid = number is not None
+      return FeatureRow(
+        key,
+        "Ford Controller",
+        CONTROLLER_LABEL if valid else "Invalid saved value",
+        raw,
+        choices=() if valid else CONTROLLERS,
+        available=False if valid else (parked_ok and readable and safe_off),
+        capability=capability,
+        dependencies=dependencies or (),
+        default_value=CONTROLLER_LABEL,
+        repair_value="" if valid else CONTROLLER_LABEL,
+        reason=("Safe Mode must be off" if not safe_off else "" if (valid or parked) else "Change while parked"),
+        status=valid and safe_off,
+        level=SettingLevel.ADVANCED,
+      )
+
+    if key == PINION:
+      return FeatureRow(key, "Use Pinion Yaw Sensor",
+                        SWITCH[int(number)] if number is not None else "Invalid saved value", raw, choices=SWITCH,
                         available=parked_ok and readable and safe_off, capability=capability,
-                        dependencies=dependencies or (), default_value=labels[int(default)],
-                        repair_value="" if number is not None else labels[int(default)],
+                        dependencies=dependencies or (), default_value=SWITCH[int(default)],
+                        repair_value="" if number is not None else SWITCH[int(default)],
                         reason="Safe Mode must be off" if not safe_off else "" if parked else "Change while parked", level=SettingLevel.ADVANCED)
 
     tuning = TUNING_BY_KEY[key]
     current_mode = self.mode()
-    # All angle-capable Ford/Lincoln platforms unlock the 4 angle feel factors under StarPilot Controller (mode 2)
-    # as well as BluePilot Angle (mode 1). LKA_STEERING (Transit MK5) is already excluded by capability().
-    ford_angle_sp_tuning = (current_mode == 2 and tuning.mode == ANGLE)
-    if tuning.mode != current_mode and not ford_angle_sp_tuning:
+    if current_mode is None:
       return None
     needs = next((TUNING_BY_KEY[need].label for need in tuning.needs if self.read(need)[0] != 1.0), None)
     reason = ("Safe Mode must be off" if not safe_off else f"Turn on {needs} first" if needs else "")
@@ -155,7 +164,8 @@ class FordBluePilotFeature:
     if self.capability() is None:
       return ()
     if not options:
-      return (self.row(MODE, parked), FeatureRow("", "BluePilot Controller Options", BLUEPILOT_VERSION,
+      return (self.row(MODE, parked), FeatureRow("", "Stratosphere Controller Options",
+              "Tune angle steering feel, pinion yaw sensor, and cluster display",
               page=FeaturePage.BLUEPILOT, available=True))
     rows = (self.row(PINION, parked), *(self.row(tuning.key, parked) for tuning in TUNING))
     return tuple(row for row in rows if row is not None)
