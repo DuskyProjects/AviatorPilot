@@ -1,17 +1,13 @@
 # Roadmap
 
-This is the roadmap for the next major openpilot releases. Also check out
+Track active work, driver feedback, and upcoming improvements on **[DuskyProjects/AviatorPilot](https://github.com/DuskyProjects/AviatorPilot)**:
 
-* [Milestones](https://github.com/commaai/openpilot/milestones) for minor releases
-* [Projects](https://github.com/commaai/openpilot/projects?query=is%3Aopen) for shorter-term projects not tied to releases
-* [Bounties](https://comma.ai/bounties) for paid individual issues
-* [#current-projects](https://discord.com/channels/469524606043160576/1249579909739708446) in Discord for discussion on work-in-progress projects
+* [Open Issues & Driver Feedback](https://github.com/DuskyProjects/AviatorPilot/issues)
+* [Release Highlights](../../RELEASES.md)
 
-## openpilot 1.0
+## Current Focus Areas
 
-openpilot 1.0 will feature a fully end-to-end driving policy.
-
-* End-to-end longitudinal control in Chill mode
-* Driver monitoring with sleep detection
-* Rolling updates/releases pushed out by CI
-* [panda safety 1.0](https://github.com/orgs/commaai/projects/27)
+* **Multi-platform Ford & Lincoln refinement:** Continuing real-world telemetry validation for Lincoln Aviator / Ford Explorer (CD6 `100 Hz`), F-150 / F-150 Lightning / Expedition / Lincoln Navigator / Ranger (CAN-FD BOF `20 Hz`), Mustang Mach-E (GE1 `20 Hz`), and C2 platforms using Stratosphere feedback submissions.
+* **Curve Speed Controller & longitudinal polish:** Expanding real-world comfort tuning, map-ahead curve preview, slippery-road handling, and smooth stop-and-go / Force Stop calibration across ICE, hybrid, and EV powertrains.
+* **Universal daily-driver features:** Keeping curb-safe Lane Centering, Auto Mount & Radar Calibration, and Stratosphere web diagnostics rock-solid across all supported makes without regressing non-Ford or torque-steering vehicles.
+* **Upstream alignment:** Selectively porting verified fixes from StarPilot, BluePilot, and openpilot while preserving AviatorPilot's strict platform-gating and safety test coverage.

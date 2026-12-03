@@ -1,5 +1,13 @@
 # Source provenance
 
+## AviatorPilot
+
+**AviatorPilot** (`DuskyProjects/AviatorPilot`) is a daily-driver-focused fork built on top of **[openpilot](https://github.com/commaai/openpilot)** (`0.11.3`), **[StarPilot](https://github.com/StarPilotHQ/StarPilot)** (`7.0.3`, by firestar5683 and contributors), and **[BluePilot](https://github.com/BluePilotDev/bluepilot)** (`7.1`, principally by Alan Polk and contributors).
+
+AviatorPilot adds dedicated CD6 Lincoln Aviator / Ford Explorer `100 Hz` lateral control and `0x417`/`0x082`/`0x07E` EPS telemetry, Next-Gen Smith Predictor / Curve Preview / straightaway anti-hunt across CD6 and CAN-FD Fords, firmware-verified Nexteer T3T6 & GM T1XX EPS protections, continuous angle auto-tuning, Curve Speed Controller upgrades, Auto Mount & Radar Calibration, curb-safe Lane Centering, and the Stratosphere web companion + zero-SSH Give Feedback workflow.
+
+Upstream openpilot, StarPilot, BluePilot, and sunnypilot contributors retain full authorship of their work and do not maintain or endorse AviatorPilot. All inherited provenance notices are preserved below and in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Phone companions and Galaxy contributions
 
 [dirwin31](https://github.com/dirwin31/StarPilotAndroid) developed the Android companion and contributed StarPort setup, wireless adapter compatibility, connectivity fixes and diagnostics ([PR #273](https://github.com/StarPilotHQ/StarPilot/pull/273)). [natehuby76](https://github.com/natehuby76/StarPilotBT) developed the iOS companion and contributed Galaxy Bluetooth pairing, local Wi-Fi discovery and UI fixes, including the C4 menu reset ([PR #246](https://github.com/StarPilotHQ/StarPilot/pull/246)). Their work helped make phone integration and everyday use more reliable. The apps are maintained separately under their respective licenses.

@@ -16,15 +16,16 @@ SITE_DIR = DOCS_DIR / "_site"
 TEMPLATE_FILE = DOCS_DIR / "template.html"
 EXCLUDE_DIRS = {"_site", "__pycache__"}
 
-REPO_URL = "https://github.com/commaai/openpilot/"
+REPO_URL = "https://github.com/DuskyProjects/AviatorPilot/"
 
 # (title, target) pairs. target is a page path or an absolute URL.
 # A None target marks a section header.
 NAV: list[tuple[str, str | None]] = [
-  ("What is openpilot?", "index.md"),
+  ("What is AviatorPilot?", "index.md"),
   ("How-to", None),
   ("Turn the speed blue", "how-to/turn-the-speed-blue.md"),
   ("Connect to a comma 3X or four", "how-to/connect-to-comma.md"),
+  ("Laptop & device builds", "how-to/laptop-device-build.md"),
   ("Add support for a car", "how-to/car-port.md"),
   ("Concepts", None),
   ("Logs", "concepts/logs.md"),
@@ -33,13 +34,11 @@ NAV: list[tuple[str, str | None]] = [
   ("Contributing", None),
   ("Feedback", "contributing/feedback.md"),
   ("Roadmap", "contributing/roadmap.md"),
-  ("Contributing Guide →", "https://github.com/commaai/openpilot/blob/master/docs/CONTRIBUTING.md"),
+  ("Contributing Guide →", "https://github.com/DuskyProjects/AviatorPilot/blob/stable/docs/CONTRIBUTING.md"),
   ("Links", None),
-  ("Blog →", "https://blog.comma.ai"),
-  ("Bounties →", "https://comma.ai/bounties"),
-  ("GitHub →", "https://github.com/commaai"),
-  ("Discord →", "https://discord.comma.ai"),
-  ("X →", "https://x.com/comma_ai"),
+  ("AviatorPilot GitHub →", "https://github.com/DuskyProjects/AviatorPilot"),
+  ("Issues & Feedback →", "https://github.com/DuskyProjects/AviatorPilot/issues"),
+  ("Vehicle Compatibility →", "https://github.com/DuskyProjects/AviatorPilot/blob/stable/docs/VEHICLE_COMPATIBILITY.md"),
 ]
 
 GLOSSARY_DESCRIPTIONS = {
@@ -506,7 +505,7 @@ def build() -> None:
       "HOME_HREF": page_href(rel, "index.md"),
       "NAV": render_nav_html(rel),
       "BODY": body,
-      "EDIT_URL": html.escape(f"{REPO_URL}blob/master/docs/{edit_path}"),
+      "EDIT_URL": html.escape(f"{REPO_URL}blob/stable/docs/{edit_path}"),
     }.items():
       page_html = page_html.replace(f"{{{{{name}}}}}", value)
     out = SITE_DIR / ("" if route == "." else route) / "index.html"

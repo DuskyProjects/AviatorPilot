@@ -1,36 +1,29 @@
 # How to Give Feedback
 
-Feedback is one of the highest leverage ways to contribute to openpilot as a user.
+Driver feedback is the fastest way to improve steering, braking, and vehicle tuning in **AviatorPilot**.
 
-## Driving
+## One-Tap Feedback via Stratosphere (Recommended — No SSH Required)
 
-Got feedback about how your car drives?
-Join the community Discord, then use the form in `#submit-feedback`.
+1. Connect your phone to your comma device (`http://<device-ip>:8082` or via StarPort).
+2. Open **Stratosphere → Give Feedback**.
+3. Pick a category, severity, and short description of what happened vs. what you expected.
+4. Submit — Stratosphere automatically attaches a **privacy-scrubbed** diagnostic bundle:
+   - Vehicle fingerprint, specs, active tuning sliders, and learned mount & radar calibration
+   - Sanitized ECU firmware table (no VIN)
+   - Latest drive steering/curve/lane/fault telemetry summary (auto-analyzed on-device)
+   - Recent auto-tune history, crash logs, and control log tail
+   - Works even without Wi-Fi via the offline outbox or phone cellular relay.
 
-Before posting feedback, please ensure:
+> Privacy: VIN, device serial, dongle ID, GPS coordinates, Wi-Fi credentials, IP addresses, and auth tokens are stripped on-device before anything leaves your comma.
 
-- **openpilot is up to date** you should be on the latest openpilot release or nightly
-- **both road-facing cameras have a clear view** your windshield is clean, lenses are clean, etc.
-- **your device is mounted properly** your device must be mounted horizontally center and relatively high on the windshield
+## Manual GitHub Issues
 
-## Driver Monitoring
+You can also open an issue directly on [DuskyProjects/AviatorPilot](https://github.com/DuskyProjects/AviatorPilot/issues/new/choose) using the **Vehicle Driving Feedback & Diagnostics** or **Bug report** template (you can download and attach the sanitized `.json.gz` diagnostics bundle from Stratosphere).
 
-If you find DM annoying while being perfectly attentive, these are likely false positives and we want to fix them!
-In general, driver monitoring feedback is very actionable, and we can fix your complaint within a release cycle.
+Before reporting driving behavior issues, please check:
 
-To post your feedback:
+- **AviatorPilot is up to date** on `stable` (`dusknoir.net/install`)
+- **Windshield and camera lenses are clean**
+- **Device is firmly mounted** (AviatorPilot's Auto Mount Calibration learns small lateral offsets automatically once driven straight)
 
-1. Join the [community Discord](https://discord.comma.ai).
-2. If cabin camera recording is toggled off, temporarily enable cabin camera recording in the settings until you reproduce the issue.
-3. Using comma connect, identify the relevant segment and upload the segment's logs and cabin camera.
-4. Post the segment in the `#openpilot-experience` channel on Discord with a good description.
-
-Before posting feedback, please ensure:
-
-- **openpilot is up to date** you should be on the latest openpilot release or nightly
-- **the cabin camera has a clear view of the driver** ensure nothing blocks view of the driver (e.g. a cable), the lens is clean, etc.
-- **your device is mounted properly** your device must be mounted horizontally center and relatively high on the windshield
-
-## Other bugs
-
-Got an issue with something else? Open an issue on our [GitHub issue tracker](https://github.com/commaai/openpilot/issues/new/choose).
+Please do **not** send AviatorPilot bug reports to upstream comma.ai, StarPilot, or BluePilot support channels.

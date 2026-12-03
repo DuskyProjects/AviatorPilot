@@ -1,4 +1,7 @@
 # Limitations
+
+> These limitations apply to **AviatorPilot** as well as the underlying openpilot / StarPilot / BluePilot driver-assistance systems.
+
 ## Limitations of openpilot ALC and LDW
 
 openpilot ALC and openpilot LDW do not automatically drive the vehicle or reduce the amount of attention that must be paid to operate your vehicle. The driver must always keep control of the steering wheel and be ready to correct the openpilot ALC action at all times.

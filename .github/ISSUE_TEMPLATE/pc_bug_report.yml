@@ -1,22 +1,19 @@
-name: PC bug report
-description: For issues with running openpilot on PC
+name: Developer / PC build bug report
+description: Report an issue building, simulating, or running AviatorPilot developer tools on PC
 labels: ["PC"]
 body:
 
   - type: markdown
     attributes:
-      value: >
-        Before creating a **bug report**, please check the following:
-          * Ensure you're running the latest openpilot release.
-          * Ensure there isn't an existing issue for your bug. If there is, leave a comment on the existing issue.
-          * Ensure you're running stock openpilot. We cannot look into bug reports from forks.
-
-        If you're unsure whether you've hit a bug, check out the #installation-help channel in the [community Discord server](https://discord.comma.ai).
+      value: |
+        Use this template for desktop build (`./build`, `./dev`), simulator, replay, or unit test issues on **AviatorPilot**.
+        See [docs/how-to/laptop-device-build.md](https://github.com/DuskyProjects/AviatorPilot/blob/stable/docs/how-to/laptop-device-build.md) and [tools/STARPILOT_DEVELOPMENT.md](https://github.com/DuskyProjects/AviatorPilot/blob/stable/tools/STARPILOT_DEVELOPMENT.md) first.
 
   - type: textarea
+    id: description
     attributes:
       label: Describe the bug
-      description: Also include a description of how to reproduce the bug
+      description: Include the command you ran, expected result, and error output
     validations:
       required: true
 
@@ -24,19 +21,19 @@ body:
     id: os-version
     attributes:
       label: OS Version
-      placeholder: Ubuntu 24.04
+      placeholder: Ubuntu 24.04 / Windows 11 + Docker
     validations:
       required: true
 
   - type: input
     id: version
     attributes:
-      label: openpilot version or commit
-      placeholder: bd36f2ec8d3559909678eff2690c10a520938367
+      label: AviatorPilot branch or commit
+      placeholder: stable @ 8ec30e2629
     validations:
       required: false
 
   - type: textarea
+    id: extra
     attributes:
       label: Additional info
-

@@ -1,12 +1,18 @@
-# StarPilot Vehicle Compatibility
+# AviatorPilot Vehicle Compatibility
 
-Stable lists **483 driver-assistance configurations across 31 makes** and **34 dashcam-only configurations**. Model years, trims, markets, firmware, and hardware can affect compatibility. Listings refer to US-market configurations unless another market is named.
+AviatorPilot (`stable`) inherits full StarPilot `7.0.3` / openpilot `0.11.3` vehicle coverage (**484 driver-assistance configurations across 31 makes** and **34 dashcam-only configurations**), plus dedicated AviatorPilot tuning:
+
+- **CD6 `100 Hz` + Next-Gen Lateral & 10R60 Longitudinal:** 2020–24 Lincoln Aviator (`LINCOLN_AVIATOR_MK2`) and 2020–24 Ford Explorer (`FORD_EXPLORER_MK6`)
+- **CAN-FD `20 Hz` Next-Gen Lateral & Longitudinal:** Ford F-150 (2021–23), F-150 Lightning (2022–25), Mustang Mach-E (2021–24), Expedition (2022–24), **2022–23 Lincoln Navigator (`LINCOLN_NAVIGATOR_MK4`)**, Ranger (2024), and Escape (2023–24)
+- **Verified Nexteer GM T1XX EPS Upgrades:** 2020–21 Chevrolet Silverado 1500 & GMC Sierra 1500
+
+Model years, trims, markets, firmware, and hardware can affect compatibility. Listings refer to US-market configurations unless another market is named.
 
 **Lane centering min.** is the documented minimum steering speed. **Engage min.** is the documented minimum engagement speed. “No listed minimum” reflects the vehicle metadata. Factory cruise follows the vehicle’s own limits. **Resume from stop** reflects the documented configuration.
 
-**Optional Alpha Long** lets StarPilot control speed on eligible setups. It may disable factory Automatic Emergency Braking. Check the requirements for your exact trim and hardware before enabling it.
+**Optional Alpha Long** lets AviatorPilot control speed on eligible setups. It may disable factory Automatic Emergency Braking. Check the requirements for your exact trim and hardware before enabling it.
 
-Inventory source [Stable `5ae118400d`](https://github.com/StarPilotHQ/StarPilot/tree/5ae118400dc20c19eed04bc151069d7c37398967/opendbc_repo/opendbc/car) and [Testing `17aa81e6e9`](https://github.com/StarPilotHQ/StarPilot/tree/17aa81e6e9ffe31bd3ba06ce5ee635f8d5cd70cf/opendbc_repo/opendbc/car).
+Inventory source: [AviatorPilot `stable`](https://github.com/DuskyProjects/AviatorPilot/tree/stable/opendbc_repo/opendbc/car).
 
 ## Stable driver assistance
 
@@ -437,6 +443,7 @@ Inventory source [Stable `5ae118400d`](https://github.com/StarPilotHQ/StarPilot/
 | --- | --- | --- | --- | --- | --- | --- |
 | Aviator 2020-24 | Co-Pilot360 Plus | No listed minimum | Factory cruise / optional Alpha Long | No listed minimum | Yes | Ford Q3 connector |
 | Aviator Plug-in Hybrid 2020-24 | Co-Pilot360 Plus | No listed minimum | Factory cruise / optional Alpha Long | No listed minimum | Yes | Ford Q3 connector |
+| Navigator 2022-23 | Lincoln Co-Pilot360 2.0 | No listed minimum | Factory cruise / optional Alpha Long | No listed minimum | Yes | Ford Q4 connector |
 
 ### MAN
 
@@ -660,7 +667,7 @@ These configurations are additional to the Stable list. Development-only entries
 
 ## Dashcam only
 
-These configurations record drives. StarPilot steering and speed control are unavailable.
+These configurations record drives. AviatorPilot steering and speed control are unavailable.
 
 | Vehicle | Package or setup | Channel |
 | --- | --- | --- |
@@ -734,4 +741,4 @@ These configurations record drives. StarPilot steering and speed control are una
 
 <a id="compatibility-note-16"></a>16. Refers only to the MQB-based European B8 Passat, not the NMS Passat in the USA/China/Mideast markets.
 
-See the [StarPilot wiki](https://wiki.firestar.link/cars/support/) for vehicle-specific setup and tuning notes.
+See [README.md](../README.md) for AviatorPilot installation (`dusknoir.net/install`) and submit vehicle feedback or new firmware via **Stratosphere → Give Feedback** or [DuskyProjects/AviatorPilot Issues](https://github.com/DuskyProjects/AviatorPilot/issues).

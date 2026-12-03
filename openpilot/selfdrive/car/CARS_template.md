@@ -2,7 +2,7 @@
 
 # Supported Cars
 
-See the [full StarPilot vehicle compatibility list](VEHICLE_COMPATIBILITY.md) for Stable and Testing vehicle coverage, steering and speed control, and setup requirements. The table below is the upstream openpilot reference.
+See the [full AviatorPilot vehicle compatibility list](VEHICLE_COMPATIBILITY.md) for full fork vehicle coverage, steering and speed control, and setup requirements. The table below is the upstream openpilot reference.
 
 # $supported_count Supported Cars
 

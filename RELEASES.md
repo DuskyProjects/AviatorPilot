@@ -1,12 +1,15 @@
-# StarPilot 7.0 — Domathon development
+# AviatorPilot (`stable`)
+* Daily-driver-first fork built on StarPilot `7.0.3` (`openpilot 0.11.3`) and BluePilot `7.1`, with bundled **Polaris Vega 2** driving model and one-line install via `dusknoir.net/install`
+* Unified **Stratosphere Controller** for 15 angle-steering Ford & Lincoln models (including 2020–24 Lincoln Aviator, Ford Explorer, F-150, F-150 Lightning, Mustang Mach-E, Expedition, 2022–23 Lincoln Navigator, Ranger, and Escape)
+* **100 Hz** CD6 steering with bounded `0x3D3` clothoid feedforward (`c3`), **20 Hz Next-Gen** Smith Predictor / Curve Preview / 0.20 Hz straightaway anti-hunt on CAN-FD Fords, and continuous live auto-tuning
+* Firmware-verified Nexteer EPS protections on verified Ford T3T6/CD6 and 2020–21 GM T1XX Silverado/Sierra 1500 platforms
+* Curb-safe Lane Centering, distance-controlled Force Stops, upgraded Curve Speed Controller (comfort presets, weight prior, slippery slowdown, map-ahead preview, offline pre-training), Auto Mount & Radar Calibration, and zero-SSH Stratosphere Give Feedback
 
-The openpilot rebase is in progress. Domathon is not yet a completed StarPilot release, and feature or vehicle presence alone does not establish full parity with Dom.
-
-See the [project overview](README.md) for the current development entry points and the [history guide](docs/DEVELOPMENT_HISTORY.md) for the upstream boundary and feature organization. Release-specific support and validation will be recorded when a release is prepared.
+See [README.md](README.md) for highlights and setup, [docs/VEHICLE_COMPATIBILITY.md](docs/VEHICLE_COMPATIBILITY.md) for supported vehicles, and [CREDITS.md](CREDITS.md) for upstream provenance.
 
 # Upstream openpilot release history
 
-The entries below are retained upstream release notes. They describe openpilot releases, not completed StarPilot 7.0 milestones.
+The entries below are retained upstream openpilot release notes for historical reference.
 
 Version 0.11.3 (2026-XX-XX)
 ========================

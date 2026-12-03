@@ -1,12 +1,13 @@
-# What is openpilot?
+# What is AviatorPilot?
 
-[openpilot](http://github.com/commaai/openpilot) is an open source driver assistance system. Currently, openpilot performs the functions of Adaptive Cruise Control (ACC), Automated Lane Centering (ALC), Forward Collision Warning (FCW), and Lane Departure Warning (LDW) for a growing variety of [supported car makes, models, and model years](https://github.com/commaai/openpilot/blob/master/docs/CARS.md). In addition, while openpilot is engaged, a camera-based Driver Monitoring (DM) feature alerts distracted and asleep drivers. See more about [the vehicle integration](https://github.com/commaai/openpilot/blob/master/docs/INTEGRATION.md) and [limitations](https://github.com/commaai/openpilot/blob/master/docs/LIMITATIONS.md).
+**[AviatorPilot](https://github.com/DuskyProjects/AviatorPilot)** is a daily-driver-focused fork built on **StarPilot `7.0.3`** ([openpilot](https://github.com/commaai/openpilot) `0.11.3`) and **BluePilot `7.1`**, running on comma 3, comma 3X, and comma four hardware.
 
+It provides Adaptive Cruise Control (ACC), Automated Lane Centering (ALC), Forward Collision Warning (FCW), Lane Departure Warning (LDW), and camera-based Driver Monitoring (DM) across [supported car makes, models, and model years](VEHICLE_COMPATIBILITY.md) — with deep firmware-verified tuning for Lincoln Aviator, Ford Explorer, F-150, F-150 Lightning, Mustang Mach-E, Expedition, Lincoln Navigator, Ranger, and GM T1XX trucks, plus universal curb-safe Lane Centering, Curve Speed Controller upgrades, Force Stops, Auto Mount & Radar Calibration, and the Stratosphere web companion.
 
-## How do I use it?
+Install via Custom Software URL:
 
-openpilot is designed to be used on the comma four.
+```text
+dusknoir.net/install
+```
 
-## How does it work?
-
-In short, openpilot uses the car's existing APIs for the built-in [ADAS](https://en.wikipedia.org/wiki/Advanced_driver-assistance_system) system and simply provides better acceleration, braking, and steering inputs than the stock system.
+Before driving, read [Safety](SAFETY.md), [Limitations](LIMITATIONS.md), and [Stock Feature Integration](INTEGRATION.md).
