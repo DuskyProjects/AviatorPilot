@@ -21,7 +21,7 @@
 - **Curb-Safe Lane Centering:** Stops pushing toward curbs when a lane line fades or in outside-curbed curves, while damping tiny highway micro-weave near center and keeping 100% authority in freeway curves.
 - **Natural Stops & Hands-Free Takeoffs:** Smooth distance-controlled red-light stopping across all OP-long cars (no 1–3 mph creep), instant cruise-to-brake response, and automatic takeoffs behind departing traffic on radar cars.
 - **Auto Mount & Radar Calibration:** Quietly learns camera lateral mount offset, radar alignment, and hood length as you drive — view or reset anytime in **Stratosphere**.
-- **Weight-Aware Curves & Snappier `comma four`:** Scales gentle curve slowdown to vehicle curb weight, eliminates `V-ASM` blind-spot CPU bottlenecks (~40% faster inference), and moves slow thermal/power reads off the main loop.
+- **Smarter Curves & Snappier `comma four`:** Curve Speed Controller ships enabled with **Cornering Comfort** presets (`Relaxed` / `Normal` / `Spirited`), vehicle-weight-scaled cold-start priors, one-tap **Learn from Recent Drives** pre-training, **Slippery Road Slowdown** (ABS/ESC latch + Ford Slippery/Deep Conditions), and **Map-Ahead Curve Preview** (navigation route + offline map advisories), while eliminating `V-ASM` CPU bottlenecks (~40% faster inference) and moving slow thermal/power reads off the main loop.
 - **Stratosphere Web Companion + Zero-SSH Feedback:** Bright Day / deep Night web UI with one-tap **Give Feedback** — automatically attaches privacy-scrubbed logs, drive telemetry, and ECU firmware (with offline queue + phone cellular relay, no SSH/ADB needed).
 
 ### Ford, Lincoln & GM Extras
@@ -59,7 +59,7 @@
 <details>
 <summary><strong>Pre-Configured Out-of-the-Box Defaults</strong></summary>
 
-- **All vehicles:** Bundled **Polaris Vega 2** driving model, Lane Centering (`80%` strength, `35%` E2E authority), Automatic Lane Changes (requires cruise, close gap), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Force Stops, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic offroad updates, sensible SLC offset presets, and Standard (`1.45 s`) following distance.
+- **All vehicles:** Bundled **Polaris Vega 2** driving model, Curve Speed Controller + status indicator (`Normal` comfort, Slippery Road Slowdown & Map-Ahead Curve Preview on), Lane Centering (`80%` strength, `35%` E2E authority), Automatic Lane Changes (requires cruise, close gap), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Force Stops, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic offroad updates, sensible SLC offset presets, and Standard (`1.45 s`) following distance.
 - **Angle-Steering Fords & Lincolns:** Unified **Stratosphere Controller** (`20 Hz` Next-Gen on CAN-FD; **`100 Hz`** + **Use Pinion Yaw Sensor** + **AngleSmoother (`1.6`)** on CD6 Aviator & Explorer).
 
 </details>
@@ -77,6 +77,7 @@ AviatorPilot drives strictly through factory-supported steering (**LCA**) and cr
 ```bash
 # Run core AviatorPilot, curb guard, ForceStop, mount calibration & BluePilot port tests
 PYTHONPATH=.:opendbc_repo python3 -m unittest \
+  openpilot.starpilot.curve_speed.tests.test_curve_upgrades \
   openpilot.starpilot.lateral.tests.test_lane_centering \
   openpilot.starpilot.lateral.tests.test_lane_runtime \
   openpilot.starpilot.lateral.tests.test_mount_calibration \

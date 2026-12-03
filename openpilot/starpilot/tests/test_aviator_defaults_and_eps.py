@@ -63,9 +63,27 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       # User turns settings back off -> second startup must NEVER overwrite them
       params.put_bool("LaneCentering", False, block=True)
       params.put_bool("LoudBlindspotAlert", False, block=True)
+      params.put_bool("CurveSpeedController", False, block=True)
+      params.put_bool("ShowCSCStatus", False, block=True)
       self.assertFalse(enroll_aviator_defaults(params, storage_dir))
       self.assertFalse(params.get_bool("LaneCentering"))
       self.assertFalse(params.get_bool("LoudBlindspotAlert"))
+      self.assertFalse(params.get_bool("CurveSpeedController"))
+      self.assertFalse(params.get_bool("ShowCSCStatus"))
+
+      # Existing upgraded install (aviator-defaults-once already complete, no csc marker) enrolls CSC once
+      csc_marker_dir = storage_dir / "aviator-csc-defaults-once"
+      for marker_file in csc_marker_dir.glob("*.json"):
+        marker_file.unlink()
+      self.assertTrue(enroll_aviator_defaults(params, storage_dir))
+      self.assertTrue(params.get_bool("CurveSpeedController"))
+      self.assertTrue(params.get_bool("ShowCSCStatus"))
+      # Existing user LaneCentering=False stays untouched because aviator-defaults-once was already complete!
+      self.assertFalse(params.get_bool("LaneCentering"))
+      # Turning CSC back Off after additive enrollment is preserved forever.
+      params.put_bool("CurveSpeedController", False, block=True)
+      self.assertFalse(enroll_aviator_defaults(params, storage_dir))
+      self.assertFalse(params.get_bool("CurveSpeedController"))
 
   def test_universal_defaults_upgrade_stock_values_but_preserve_custom_and_metric(self):
     with tempfile.TemporaryDirectory() as root_str:

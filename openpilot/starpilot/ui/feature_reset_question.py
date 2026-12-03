@@ -15,4 +15,5 @@ def feature_reset_question(action_key, row):
               "slc_reset": f"Reset speed-limit offsets to zero? {row.value}. " +
                            "Saved SLC control may resume if its switch is On; the switch will not change.",
               "curve_reset": "Reset saved Curve learning? Your Curve Speed Controller On/Off choice will stay the same.",
+              "curve_pretrain": "Scan recent drives to pre-train Curve learning? Only manual cornering without a lead vehicle is used.",
               "reset_profiles": "Reset invalid saved Long Planner profiles to defaults?"}.get(action_key, long_confirm_question(row))

@@ -85,9 +85,16 @@ DESCRIPTIONS = {
   'profile:global_braking': 'Chooses the braking response used by personalities set to Use global preset.',
   'reset_profiles': 'Restores the default acceleration, braking and following curves and presets.',
   'CurveSpeedController': 'Adjusts cruise speed for curves ahead using available learned cornering preferences.',
+  'curve:comfort': ('Scales Curve Speed Controller and Gentle Curve Slowdown target cornering force. ' +
+                    'Relaxed slows earlier; Spirited carries more speed.'),
+  'curve:slippery': ('Reduces target cornering speed on slippery roads after ABS or traction intervention, ' +
+                     'or in Ford Slippery and Deep Conditions drive modes.'),
+  'curve:map_ahead': ('Uses active navigation route geometry and offline map curve advisories to slow early ' +
+                      'for blind curves beyond camera sight.'),
   'GentleCurveSlowdown': 'Gently slows for curves in End to End when Curve Speed Controller has no speed target.',
   'CurveSpeedControllerNoLead': 'Pauses curve-speed adjustments while following a lead vehicle.',
   'ShowCSCStatus': 'Shows when Curve Speed Controller is adjusting speed on the driving screen.',
+  'curve_pretrain': 'Scans recent closed drive logs while parked to pre-train Curve Speed Controller from your manual cornering.',
   'curve_reset': 'Deletes saved cornering learning so Curve Speed Controller can learn your preferences again.',
   'SpeedLimitController': 'Follows accepted limits plus offsets up to SET speed. Missing data uses the previous accepted limit.',
   'SLCOnEngage': ('Starts software cruise SET at the SLC limit plus offset. ' +

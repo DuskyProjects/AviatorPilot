@@ -60,10 +60,13 @@ class Envelope:
   binding_distance_m: float
 
 
-def evaluate(profile: CurveProfile, comfort: LearnedCurve, cruise_mps: float, *, weather_reduction: float = 0.0) -> Envelope:
+def evaluate(profile: CurveProfile, comfort: LearnedCurve, cruise_mps: float, *, weather_reduction: float = 0.0,
+             comfort_scale: float = 1.0) -> Envelope:
   """Approach envelope only. The caller must qualify freshness and ownership."""
-  if not finite_number(cruise_mps) or cruise_mps <= 0 or not finite_number(weather_reduction) or not 0 <= weather_reduction <= 1:
-    raise ValueError("invalid cruise or weather input")
+  if (not finite_number(cruise_mps) or cruise_mps <= 0 or
+      not finite_number(weather_reduction) or not 0 <= weather_reduction <= 1 or
+      not finite_number(comfort_scale) or not 0.5 <= comfort_scale <= 1.5):
+    raise ValueError("invalid cruise, weather, or comfort input")
   result = Envelope(float(cruise_mps), 0.0)
   for curvature, distance in zip(profile.curvatures, profile.distances, strict=True):
     magnitude = abs(curvature)
@@ -71,7 +74,7 @@ def evaluate(profile: CurveProfile, comfort: LearnedCurve, cruise_mps: float, *,
       magnitude *= 1.23
     magnitude = min(magnitude, MAX_CURVATURE)
     denominator = max(magnitude, 1e-4)
-    lateral = comfort.comfort(magnitude) * (1 - weather_reduction)
+    lateral = min(MAX_LATERAL_ACCEL, comfort.comfort(magnitude) * comfort_scale * (1 - weather_reduction))
     apex_speed = min(max(math.sqrt(lateral / denominator), MIN_SPEED), math.sqrt(MAX_LATERAL_ACCEL / denominator))
     allowed = math.sqrt(apex_speed**2 + (2 * APPROACH_DECEL) * distance)
     if allowed < result.speed_mps:

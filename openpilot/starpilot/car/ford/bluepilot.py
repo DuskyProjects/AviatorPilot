@@ -35,6 +35,7 @@ from opendbc.car.vehicle_model import calc_slip_factor
 from opendbc.bluepilot_lateral.core.carcontroller_ext import pinion_vehicle_model
 from opendbc.car.lateral import ISO_LATERAL_ACCEL
 from openpilot.starpilot.car.ford.controller_selection import FordController, read_controller
+from openpilot.starpilot.curve_speed.extra_prefs import FORD_SLIPPERY_MODES, write_ford_slippery_mode
 
 _F32_0_1 = np.float32(0.1)
 _F32_1600 = np.float32(1600.0)
@@ -349,6 +350,8 @@ class FordBluePilotController(BluePilotLateral):
     self.measured_history = deque([0] * 6, maxlen=6)
     self.measured_speed = 0
     self.measured_seen = False
+    self._slippery_mode_sent: bool | None = None
+    self._slippery_mode_sent_ns = 0
     self.native_pinion_model = pinion_vehicle_model(CP) if self.inputs.bp_pinion_curvature_enabled else None
     self.native_pinion_slip = (np.float32(calc_slip_factor(self.native_pinion_model))
                                if self.native_pinion_model is not None else np.float32(0.))
@@ -522,6 +525,14 @@ class FordBluePilotController(BluePilotLateral):
     )
 
   def step_lateral(self, CC, CS, actuators, apply_curvature_last):
+    if self._is_cd6:
+      slippery = int(getattr(CS, "chassis_drive_mode", 0)) in FORD_SLIPPERY_MODES
+      if slippery != self._slippery_mode_sent or (slippery and time.monotonic_ns() - self._slippery_mode_sent_ns >= 2_000_000_000):
+        now_ns = time.monotonic_ns()
+        if slippery or self._slippery_mode_sent is True:
+          write_ford_slippery_mode(slippery, now_ns)
+        self._slippery_mode_sent = slippery
+        self._slippery_mode_sent_ns = now_ns
     measured = self.inputs.get_current_curvature(CS)
     self.last_measured_curvature = measured if math.isfinite(measured) else 0.0
     self.lateral_active = bool(CC.latActive)

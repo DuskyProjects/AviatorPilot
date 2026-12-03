@@ -834,6 +834,7 @@ class StarShellSession(TeslaSpeedActions):
     if not ok:
       self._unavailable("Saved conditional choice may have changed; refresh settings" if
                         request.key.startswith("conditional:") else
+                        "No recent manual curves found or saved settings changed; refresh settings" if request.key == "curve_pretrain" else
                         "Curve learning was not verified; refresh saved settings" if request.key in
                         ("curve_reset",) else "Saved setting changed or is unavailable; refresh settings")
     return ok
@@ -1363,6 +1364,8 @@ class StarShellSession(TeslaSpeedActions):
       button = "Review"
     elif action_key == SETUP_ACTION:
       button = "Prepare"
+    elif action_key == "curve_pretrain":
+      button = "Scan"
     else:
       button = "Restore" if action_key.startswith("long_repair:") else "Reset"
     gui_app.push_widget(ConfirmDialog(question, button, callback=confirmed))

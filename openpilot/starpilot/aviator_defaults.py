@@ -37,8 +37,16 @@ UNIVERSAL_SCALAR_DEFAULTS: tuple[tuple[str, bytes, tuple[bytes, ...]], ...] = (
   ("LoudBlindspotAlert", b"1", (b"0",)),
   ("AlwaysAllowUploads", b"1", (b"0",)),
   ("UpdaterAutomaticDownloads", b"1", (b"0",)),
+  ("CurveSpeedController", b"1", (b"0",)),
+  ("ShowCSCStatus", b"1", (b"0",)),
   ("SLCOverrideMode", b"0", (b"1",)),
   ("SLCPriority3", b"Dashboard", (b"Off",)),
+)
+
+# Additive one-time enrollment for existing AviatorPilot installs upgraded before CSC defaults shipped.
+CURVE_SPEED_ADDITIVE_DEFAULTS: tuple[tuple[str, bytes, tuple[bytes, ...]], ...] = (
+  ("CurveSpeedController", b"1", (b"0",)),
+  ("ShowCSCStatus", b"1", (b"0",)),
 )
 
 # Applied ONLY after confirming a Ford CD6 platform (2020-24 Lincoln Aviator / Ford Explorer).
@@ -132,67 +140,75 @@ def enroll_aviator_defaults(params, storage) -> bool:
   with _params_lock(namespace):
     identity = {"version": 1, "namespace": str(namespace), "target": str(namespace.resolve(strict=True))}
     marker = storage / "aviator-defaults-once" / f"{digest(str(namespace).encode())}.json"
-    if _marker_complete(marker, identity):
-      return False
-
+    csc_marker = storage / "aviator-csc-defaults-once" / f"{digest(str(namespace).encode())}.json"
     changed = False
 
-    # 1. Scalar universal defaults (missing or untouched stock default only)
-    for key, target, stock_defaults in UNIVERSAL_SCALAR_DEFAULTS:
-      raw, readable = _read_optional(namespace / key)
-      if readable and (raw is None or raw in stock_defaults):
-        _write_param(namespace, key, target)
-        changed = True
+    if not _marker_complete(marker, identity):
+      # 1. Scalar universal defaults (missing or untouched stock default only)
+      for key, target, stock_defaults in UNIVERSAL_SCALAR_DEFAULTS:
+        raw, readable = _read_optional(namespace / key)
+        if readable and (raw is None or raw in stock_defaults):
+          _write_param(namespace, key, target)
+          changed = True
 
-    # 2. LaneChangePreferences (auto lane change + require cruise + close gap)
-    lc_raw, lc_readable = _read_optional(namespace / lc_prefs.KEY)
-    if lc_readable:
-      lc_untouched = (lc_raw is None) or (lc_prefs.decode(lc_raw) == lc_prefs.LaneChangePolicy())
-      if lc_untouched:
-        _write_param(namespace, lc_prefs.KEY, canonical_json(lc_prefs.to_value(SHIPPED_LANE_CHANGE_POLICY)))
-        changed = True
+      # 2. LaneChangePreferences (auto lane change + require cruise + close gap)
+      lc_raw, lc_readable = _read_optional(namespace / lc_prefs.KEY)
+      if lc_readable:
+        lc_untouched = (lc_raw is None) or (lc_prefs.decode(lc_raw) == lc_prefs.LaneChangePolicy())
+        if lc_untouched:
+          _write_param(namespace, lc_prefs.KEY, canonical_json(lc_prefs.to_value(SHIPPED_LANE_CHANGE_POLICY)))
+          changed = True
 
-    # 3. SentryMotionPreferences (enabled with 2.0s warning persistence)
-    sentry_raw, sentry_readable = _read_optional(namespace / sentry_prefs.KEY)
-    if sentry_readable:
-      sentry_untouched = (sentry_raw is None) or (sentry_prefs.decode(sentry_raw) == sentry_prefs.Preferences())
-      if sentry_untouched:
-        _write_param(namespace, sentry_prefs.KEY, sentry_prefs.encode(SHIPPED_SENTRY_PREFERENCES))
-        changed = True
+      # 3. SentryMotionPreferences (enabled with 2.0s warning persistence)
+      sentry_raw, sentry_readable = _read_optional(namespace / sentry_prefs.KEY)
+      if sentry_readable:
+        sentry_untouched = (sentry_raw is None) or (sentry_prefs.decode(sentry_raw) == sentry_prefs.Preferences())
+        if sentry_untouched:
+          _write_param(namespace, sentry_prefs.KEY, sentry_prefs.encode(SHIPPED_SENTRY_PREFERENCES))
+          changed = True
 
-    # 4. SLCOffsetSchedule (+5/+6 mph Imperial or +8/+10 km/h Metric; SLC itself remains Off)
-    slc_raw, slc_readable = _read_optional(namespace / "SLCOffsetSchedule")
-    if slc_readable:
-      slc_untouched = slc_raw is None
-      if slc_raw is not None:
-        try:
-          decoded = slc_offsets.decode(slc_raw)
-          slc_untouched = decoded in (slc_offsets.default_document(False), slc_offsets.default_document(True))
-        except ValueError:
-          slc_untouched = False
-      if slc_untouched:
-        metric_raw, metric_readable = _read_optional(namespace / "IsMetric")
-        is_metric = metric_readable and metric_raw == b"1"
-        if is_metric:
-          doc = slc_offsets.OffsetDocument(
-            slc_offsets.METRIC_BOUNDS,
-            tuple(v * slc_offsets.KPH_TO_MPS for v in SHIPPED_SLC_OFFSETS_KPH),
-          )
-        else:
-          doc = slc_offsets.OffsetDocument(
-            slc_offsets.IMPERIAL_BOUNDS,
-            tuple(v * slc_offsets.MPH_TO_MPS for v in SHIPPED_SLC_OFFSETS_MPH),
-          )
-        _write_param(namespace, "SLCOffsetSchedule", slc_offsets.encode(doc))
-        changed = True
+      # 4. SLCOffsetSchedule (+5/+6 mph Imperial or +8/+10 km/h Metric; SLC itself remains Off)
+      slc_raw, slc_readable = _read_optional(namespace / "SLCOffsetSchedule")
+      if slc_readable:
+        slc_untouched = slc_raw is None
+        if slc_raw is not None:
+          try:
+            decoded = slc_offsets.decode(slc_raw)
+            slc_untouched = decoded in (slc_offsets.default_document(False), slc_offsets.default_document(True))
+          except ValueError:
+            slc_untouched = False
+        if slc_untouched:
+          metric_raw, metric_readable = _read_optional(namespace / "IsMetric")
+          is_metric = metric_readable and metric_raw == b"1"
+          if is_metric:
+            doc = slc_offsets.OffsetDocument(
+              slc_offsets.METRIC_BOUNDS,
+              tuple(v * slc_offsets.KPH_TO_MPS for v in SHIPPED_SLC_OFFSETS_KPH),
+            )
+          else:
+            doc = slc_offsets.OffsetDocument(
+              slc_offsets.IMPERIAL_BOUNDS,
+              tuple(v * slc_offsets.MPH_TO_MPS for v in SHIPPED_SLC_OFFSETS_MPH),
+            )
+          _write_param(namespace, "SLCOffsetSchedule", slc_offsets.encode(doc))
+          changed = True
 
-    # 5. Scheduled offroad auto-install updates (midnight UTC, only if never configured)
-    try:
-      changed |= _enroll_auto_install(storage)
-    except (OSError, ValueError):
-      pass
+      # 5. Scheduled offroad auto-install updates (midnight UTC, only if never configured)
+      try:
+        changed |= _enroll_auto_install(storage)
+      except (OSError, ValueError):
+        pass
 
-    _write_complete_marker(storage, "aviator-defaults-once", namespace, identity)
+      _write_complete_marker(storage, "aviator-defaults-once", namespace, identity)
+
+    if not _marker_complete(csc_marker, identity):
+      for key, target, stock_defaults in CURVE_SPEED_ADDITIVE_DEFAULTS:
+        raw, readable = _read_optional(namespace / key)
+        if readable and (raw is None or raw in stock_defaults):
+          _write_param(namespace, key, target)
+          changed = True
+      _write_complete_marker(storage, "aviator-csc-defaults-once", namespace, identity)
+
     return changed
 
 

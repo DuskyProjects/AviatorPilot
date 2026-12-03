@@ -150,7 +150,8 @@ def _onroad_preference(page: str, key: str) -> bool:
   # multi-key reset/repair operations need the offroad transaction boundary;
   # their owners independently recheck that requirement at commit time.
   return bool(page not in ("starport_options", "power") and key and key != SETUP_ACTION and key not in (
-    VOACC_KEY, HOLD_KEY, DRIVER_MONITORING_RESET, CALIBRATION_RESET, "IsRhdDetected", "AlphaLongitudinalEnabled", "reset_profiles", "curve_reset", "slc_reset",
+    VOACC_KEY, HOLD_KEY, DRIVER_MONITORING_RESET, CALIBRATION_RESET, "IsRhdDetected", "AlphaLongitudinalEnabled", "reset_profiles",
+    "curve_reset", "curve_pretrain", "slc_reset",
     "conditional:reset", "conditional:manual_reset",
   ) and not is_long_confirm_action(key) and not key.startswith("torque_repair:"))
 
@@ -486,6 +487,8 @@ def _question(row: FeatureRow, request: FeatureSettingsRequest) -> str:
     return f"Reset speed-limit offsets to zero? {row.value}. Saved control may resume if its switch is on."
   if key == "curve_reset":
     return "Erase learned curve data? Curve Speed Controller keeps its current On or Off choice."
+  if key == "curve_pretrain":
+    return "Scan recent drives to pre-train Curve Speed Controller? Only manual cornering without a lead vehicle is used."
   if key.startswith("conditional:"):
     return conditional_question(request, row.label, row.unit)
   if key == "reset_profiles":
