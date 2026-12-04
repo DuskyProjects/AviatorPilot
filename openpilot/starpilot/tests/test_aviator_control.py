@@ -924,6 +924,7 @@ class AviatorControlUpgradesTest(unittest.TestCase):
   def test_nextgen_lead_pole_calms_20hz_jitter_and_cd6_highway_sweeper_gain(self):
     from types import SimpleNamespace
     from opendbc.bluepilot_lateral.core.carcontroller_ext import SharedLateralState
+    from opendbc.bluepilot_lateral.host_types import MODEL_T_IDXS
     from opendbc.car import gen_empty_fingerprint, structs
     from opendbc.car.ford.interface import CarInterface
     from opendbc.car.ford.values import CAR
@@ -932,13 +933,13 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     )
     from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
 
-    # 1. All Next-Gen configs speed-schedule lead pole (0.03 city -> 0.075 hwy) & highway preview LPF (0.08)
+    # 1. All Next-Gen configs speed-schedule lead pole (0.03 city -> 0.06 hwy) & responsive highway preview LPF
     for cfg in (DEFAULT_AVIATOR_PLANT_CONFIG, CANFD_BOF_PLANT_CONFIG, CANFD_SUV_PLANT_CONFIG):
       self.assertAlmostEqual(cfg.lead_pole_city_tau_s, 0.03, places=4)
-      self.assertAlmostEqual(cfg.lead_pole_hwy_tau_s, 0.075, places=4)
-      self.assertAlmostEqual(cfg.preview_lpf_hwy_tau_s, 0.08, places=4)
+      self.assertAlmostEqual(cfg.lead_pole_hwy_tau_s, 0.06, places=4)
+      self.assertLessEqual(cfg.preview_lpf_hwy_tau_s, 0.065)
 
-    # 20 Hz step input into 100 Hz Next-Gen conditioner must not spike > 1.35x step height
+    # 20 Hz step input into 100 Hz Next-Gen conditioner stays calm (< 1.75x step height) while leading curves
     ng = AviatorNextGenLateral(dt=0.01, config=DEFAULT_AVIATOR_PLANT_CONFIG)
     zeros = [0.0] * 33
     for _ in range(20):
@@ -947,8 +948,18 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       ng.condition_command(0.0002, 29.0, zeros, 0.44, bypass=False, lane_centering_enabled=True)
       for _ in range(5)
     )
-    self.assertGreater(peak, 0.00018)
-    self.assertLess(peak, 0.00028)
+    self.assertGreater(peak, 0.00020)
+    self.assertLess(peak, 0.00035)
+
+    # Smooth highway curve ramp must produce genuine POSITIVE phase lead (output ahead of input, never lagging!)
+    ng_ramp = AviatorNextGenLateral(dt=0.01, config=DEFAULT_AVIATOR_PLANT_CONFIG)
+    for step in range(80):
+      t_s = step * 0.01
+      k_in = 0.0010 * min(1.0, t_s / 0.80)
+      yr = [min(0.0012, k_in + 0.0010 * (tt / 0.80)) * 29.5 for tt in MODEL_T_IDXS]
+      out = ng_ramp.condition_command(k_in, 29.5, yr, 0.43, bypass=False, lane_centering_enabled=True)
+      if step == 50:
+        self.assertGreater(out, k_in + 0.00005, "Highway ramp must lead desired curvature, not lag behind it")
 
     # 2. CD6 highway sweeper mid-breakpoint tightens at 60+ mph while keeping straights & city unchanged
     fp = gen_empty_fingerprint()
@@ -977,18 +988,110 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
       return ctrl.curvature_factor
 
-    # Dead straight at 66 mph (<= 0.00035 rad/m) stays at calibrated ANGLE_GAIN_LINCOLN_AVIATOR[0] (0.96x)
-    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.00025), 0.96, places=3)
-    # Highway lane-centering / gentle sweeper band (0.0005 rad/m) begins ramping smoothly above 0.96x
-    self.assertGreater(eval_gain(cp_av, 29.5, 0.0005), 0.965)
-    # Gentle 66 mph highway sweeper (0.0015 rad/m) reaches full 1.05x mid_gain_calc
-    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.0015), 1.05, places=3)
+    # Dead straight at 66 mph (<= 0.00035 rad/m) stays at calibrated ANGLE_GAIN_LINCOLN_AVIATOR[0] (1.00x)
+    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.00025), 1.00, places=3)
+    # Highway lane-centering / gentle sweeper band (0.0005 rad/m) begins ramping smoothly above 1.00x
+    self.assertGreater(eval_gain(cp_av, 29.5, 0.0005), 1.005)
+    # Gentle 66 mph highway sweeper (0.0015 rad/m) reaches full 1.09x mid_gain_calc (1/0.920 measured plant)
+    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.0015), 1.09, places=3)
     # City speed (<= 13.5 m/s) preserves exact 0.0025 mid knee (1.0 -> 1.20)
     self.assertAlmostEqual(eval_gain(cp_av, 12.0, 0.0016), 1.10, places=2)
     self.assertAlmostEqual(eval_gain(cp_av, 12.0, 0.0025), 1.20, places=2)
     # Non-CD6 CAN-FD (F-150) remains unaffected at 0.0015 highway (mid knee still 0.0025)
     f150_g = eval_gain(cp_f150, 29.5, 0.0015)
     self.assertLess(f150_g, 1.02)
+
+  def test_lead_conditioner_exact_advance_opposing_torque_sign_and_autotuner_pinion_delay(self):
+    from types import SimpleNamespace
+    from opendbc.bluepilot_lateral.core.carcontroller_ext import SharedLateralState
+    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+
+    # 1. Exact backward-Euler AviatorLeadConditioner ramp advance = (TAU_LEAD - TAU_POLE) = 0.08 s
+    #    at BOTH 100 Hz (dt=0.01) and 20 Hz (dt=0.05) on an unsaturated ramp!
+    slope = 0.0025  # rad/m/s -> TAU_LEAD * slope = 0.000275 < MAX_LEAD (0.0005)
+    for dt in (0.01, 0.05):
+      cond = AviatorLeadConditioner(dt=dt)
+      out = 0.0
+      target = 0.0
+      for step in range(int(round(1.5 / dt))):
+        target = slope * step * dt
+        out = cond.update(target, speed=20.0, bypass=False)
+      self.assertAlmostEqual(out - target, (AviatorLeadConditioner.TAU_LEAD - AviatorLeadConditioner.TAU_POLE) * slope,
+                             delta=2e-6, msg=f"AviatorLeadConditioner ramp advance wrong at dt={dt}")
+
+    # 2. opposing_tq sign check: internal path_angle is +right while CS.out.steeringTorque is +left (CCW).
+    #    Opposing torque (steeringTorque > 0 when turning right, or < 0 when turning left) MUST throttle ROC,
+    #    while helping torque MUST NOT throttle ROC!
+    fp = gen_empty_fingerprint()
+    cp_av = CarInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp, [], True, False, False)
+
+    def run_torque_step(delta_dir: float, steer_tq: float):
+      v = 28.0
+      model = SimpleNamespace(
+        meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
+        orientationRate=SimpleNamespace(z=[0.0] * 33),
+        position=SimpleNamespace(x=[float(i) for i in range(33)]),
+        laneLines=[], laneLineProbs=[],
+      )
+      inputs = SimpleNamespace(
+        model=model, lp=SimpleNamespace(steeringAngleOffsetDeg=0.0), lateral_delay=0.43,
+        bp_pinion_curvature_enabled=True,
+        get_current_curvature=lambda _cs: 0.0,
+      )
+      shared = SharedLateralState()
+      ctrl = StarPilotFordController(cp_av, inputs, shared)
+      ctrl.use_nextgen_control = False
+      ctrl.micro_trim = None
+      ctrl.autotuner = None
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc.actuators.curvature = delta_dir * 0.0015
+      cs = SimpleNamespace(
+        out=structs.CarState.new_message(
+          canValid=True, vEgo=v, vEgoRaw=v, steeringTorque=steer_tq, steeringPressed=False,
+        ).as_reader(),
+        eps_current_amps=5.0, lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+      )
+      res = ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+      return abs(res.path_angle)
+
+    # Turning right (+1): opposing torque is +3.5 Nm (pulling left); helping torque is -3.5 Nm (pulling right)
+    step_right_opp = run_torque_step(+1.0, +3.5)
+    step_right_help = run_torque_step(+1.0, -3.5)
+    self.assertLess(step_right_opp, step_right_help * 0.85, "Opposing left torque failed to throttle right turn ROC")
+    # Turning left (-1): opposing torque is -3.5 Nm (pulling right); helping torque is +3.5 Nm (pulling left)
+    step_left_opp = run_torque_step(-1.0, -3.5)
+    step_left_help = run_torque_step(-1.0, +3.5)
+    self.assertLess(step_left_opp, step_left_help * 0.85, "Opposing right torque failed to throttle left turn ROC")
+
+    # 3. Autotuner delay alignment: pinion mode shifts valid lagd by -0.13 s (and falls back to 0.29 s when 0),
+    #    while yaw-mode Fords pass raw lagd untouched.
+    for pinion_en, raw_delay, expected_delay in ((True, 0.43, 0.30), (True, 0.0, 0.29), (False, 0.43, 0.43)):
+      seen_delays = []
+      model = SimpleNamespace(
+        meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
+        orientationRate=SimpleNamespace(z=[0.0] * 33),
+        position=SimpleNamespace(x=[float(i) for i in range(33)]),
+        laneLines=[], laneLineProbs=[],
+      )
+      inputs = SimpleNamespace(
+        model=model, lp=SimpleNamespace(steeringAngleOffsetDeg=0.0), lateral_delay=raw_delay,
+        bp_pinion_curvature_enabled=pinion_en,
+        get_current_curvature=lambda _cs: 0.0,
+      )
+      ctrl = StarPilotFordController(cp_av, inputs, SharedLateralState())
+      ctrl.autotuner = SimpleNamespace(observe=lambda **kw: seen_delays.append(kw["lateral_delay_s"]), enabled=False)
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cs = SimpleNamespace(
+        out=structs.CarState.new_message(canValid=True, vEgo=25.0, vEgoRaw=25.0).as_reader(),
+        eps_current_amps=5.0, lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+      )
+      for _ in range(5):  # 5 * 10 ms = 50 ms decimation tick
+        ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+      self.assertTrue(seen_delays)
+      self.assertAlmostEqual(seen_delays[-1], expected_delay, places=3)
 
 
 if __name__ == "__main__":

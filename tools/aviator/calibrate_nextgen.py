@@ -62,7 +62,7 @@ except ModuleNotFoundError:
       prev = self._filt
       filt = prev + alpha * (float(target) - prev)
       self._filt = filt
-      lead = _clip((self.TAU_LEAD - self.TAU_POLE) * ((filt - prev) / max(self.dt, 1e-4)), -self.MAX_LEAD, self.MAX_LEAD)
+      lead = _clip(self.TAU_LEAD * ((filt - prev) / max(self.dt, 1e-4)), -self.MAX_LEAD, self.MAX_LEAD)
       self.curvature = filt + lead
       return self.curvature
 

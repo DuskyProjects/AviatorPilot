@@ -160,10 +160,10 @@ ANGLE_GAIN_CANFD_SUV = (1.00, 1.05)
 # 1.00 straightaway baseline oscillated until damped while highway curves tracked ~1.10x.
 ANGLE_GAIN_MACH_E = (0.92, 1.10)
 # CD6 RWD/AWD platform (Lincoln Aviator MK2 / U611 & Ford Explorer MK6 / U625, Classic CAN):
-# Drive 16 highway telemetry (65 mph, n=2060) measured yk/cc = 0.67-0.75x in the 0.15-0.50e-3 band
-# at 0.90 baseline; 0.96 paired with Next-Gen lead-pole highway smoothing (0.075 s) restores crisp
-# highway lane-centering & gentle-sweeper authority without exciting 0.20 Hz sway.
-ANGLE_GAIN_LINCOLN_AVIATOR = (0.96, 1.15)
+# Drive 17 highway plant fit (69 mph, n=13905) measured actK*v = 0.920*(-pa) (1/0.920 = 1.087 unity)
+# and act/des = 0.72-0.78x in the 0.20-0.60e-3 small-correction band at 0.96 baseline; 1.00 baseline
+# restores highway lane-centering authority without exciting 0.20 Hz sway.
+ANGLE_GAIN_LINCOLN_AVIATOR = (1.00, 1.15)
 FORD_CD6_CARS = frozenset({
   "LINCOLN_AVIATOR_MK2",
   "FORD_EXPLORER_MK6",

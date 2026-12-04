@@ -105,6 +105,9 @@ class AviatorPlantConfig:
   # Blend weight on live lagd lateralDelay (clamped within +-0.08 s of nominal schedule)
   lagd_blend: float = 0.35
   lagd_max_dev_s: float = 0.08
+  # Physical tire-relaxation lag between rack pinion angle (0x07E) and chassis yaw (0x091 / lagd).
+  # Drive 17 FOPDT fit (n=45,197, R^2=0.96-0.98): pinion L+tau=280-300 ms vs yaw L+tau=480-520 ms.
+  pinion_sensor_offset_s: float = 0.13
 
   # Filtered Smith Predictor gains & safety envelope
   smith_kp: float = 0.34
@@ -127,21 +130,23 @@ class AviatorPlantConfig:
   mpc_compensated_delay_s: float = 0.24  # matches interface.py steerActuatorDelay = 0.24
   preview_t0_s: float = 0.05
   preview_min_look_s: float = 0.10
-  preview_max_look_s: float = 0.24
+  preview_max_look_s: float = 0.28
   preview_entry_gain: float = 0.58
   preview_exit_gain: float = 0.38
-  preview_deadzone: float = 0.00015   # rad/m straightaway noise floor
-  preview_max_abs: float = 0.00055    # rad/m hard clamp (prevents turn-in apex clipping)
-  preview_lpf_tau_s: float = 0.05     # crisp 20 Hz preview LPF at city speeds (<=16 m/s)
-  preview_lpf_hwy_tau_s: float = 0.08 # calmer horizon smoothing at highway speeds (>=24 m/s)
-  lead_pole_city_tau_s: float = 0.03  # crisp city turn-in pole (<=16 m/s)
-  lead_pole_hwy_tau_s: float = 0.075  # highway pole (>=24 m/s): cuts 20 Hz chatter ~25%, keeps ~99% 0.20 Hz phase margin
-  preview_min_speed_mps: float = 6.0  # Active down to ~13.4 mph for crisp low-speed city turn-in
+  preview_deadzone: float = 0.00015     # rad/m city straightaway noise floor (<=19 m/s)
+  preview_deadzone_hwy: float = 0.00010 # rad/m highway noise floor (>=25 m/s, Drive 17 straight p90=0.81e-4)
+  preview_max_abs: float = 0.00055      # rad/m hard clamp (prevents turn-in apex clipping)
+  preview_lpf_tau_s: float = 0.05       # crisp 20 Hz preview LPF at city speeds (<=16 m/s)
+  preview_lpf_hwy_tau_s: float = 0.06   # responsive horizon smoothing at highway speeds (>=24 m/s)
+  lead_pole_city_tau_s: float = 0.03    # crisp city turn-in pole (<=16 m/s)
+  lead_pole_hwy_tau_s: float = 0.06     # highway pole (>=24 m/s): calms 20 Hz steps with exact pole-cancelled lead
+  preview_min_speed_mps: float = 6.0    # Active down to ~13.4 mph for crisp low-speed city turn-in
   preview_apex_taper_lo: float = 0.008
   preview_apex_taper_hi: float = 0.014
-  # Preserve 100% derivative phase lead on straights (when preview_delta==0) to protect 0.20 Hz
-  # lane-centering phase margin; blend smoothly down to residual_lead_scale only during active preview.
-  residual_lead_scale: float = 0.35
+  # Preserve 100% derivative phase lead when preview_delta==0 (straights & gentle highway curves);
+  # taper net derivative lead to 0 during active preview while keeping exact pole cancellation
+  # (K_d = tau_pole) so preview and lead-lag never double-lead sharp ramps.
+  residual_lead_scale: float = 0.0
 
   # Road-curvature-aware 0.20 Hz straightaway ping-pong damper.
   # Threshold 0.00045 sits cleanly above real straight-highway modelV2 noise (p90 <= 0.00036)
@@ -168,10 +173,11 @@ class AviatorPlantConfig:
   c3_t0_s: float = 0.05
   c3_t1_s: float = 0.65               # ~10-18 m clothoid span ahead
   c3_min_dx_m: float = 5.0
-  c3_entry_gain: float = 0.60
+  c3_entry_gain: float = 0.65
   c3_exit_gain: float = 0.45
-  c3_deadzone: float = 0.000045       # 4.5e-5 1/m^2 (> p95 Drive 3 straightaway modelV2 noise)
-  c3_min_road_kappa: float = 0.00060  # keep c3 strictly 0 on dead-straight roads
+  c3_deadzone: float = 0.000045       # 4.5e-5 1/m^2 city/suburban noise floor (<=18.5 m/s)
+  c3_deadzone_hwy: float = 0.000019   # 1.9e-5 1/m^2 highway floor (>=25 m/s, > Drive 17 straight p99 1.83e-5)
+  c3_min_road_kappa: float = 0.00055  # keep c3 strictly 0 on dead-straight roads
   c3_max_abs: float = 0.00035         # 1400 CAN units (< 1600 Panda ceiling)
   c3_soft_roc_100hz: float = 0.000008  # 32 CAN units / 10ms (< 40 Panda ceiling)
   c3_lpf_tau_s: float = 0.08
@@ -200,7 +206,7 @@ CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
   preview_exit_gain=0.34,
   preview_max_abs=0.00048,
   preview_lpf_tau_s=0.06,
-  preview_lpf_hwy_tau_s=0.08,
+  preview_lpf_hwy_tau_s=0.065,
   enable_c3_clothoid_ff=False,
 )
 
@@ -223,7 +229,7 @@ CANFD_SUV_PLANT_CONFIG = AviatorPlantConfig(
   preview_exit_gain=0.34,
   preview_max_abs=0.00048,
   preview_lpf_tau_s=0.06,
-  preview_lpf_hwy_tau_s=0.08,
+  preview_lpf_hwy_tau_s=0.065,
   enable_c3_clothoid_ff=False,
 )
 
@@ -260,14 +266,20 @@ class AviatorPlantModel:
   def __init__(self, config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG):
     self.config = config
 
-  def dynamics(self, v_ego: float, lateral_delay_s: float = 0.0) -> tuple[float, float]:
-    """Return (dead_time_s, tau_s) at the current speed, gently fusing valid lagd estimates."""
+  def dynamics(self, v_ego: float, lateral_delay_s: float = 0.0, *, pinion_feedback: bool = False) -> tuple[float, float]:
+    """Return (dead_time_s, tau_s) at the current speed, gently fusing valid lagd estimates.
+
+    When pinion_feedback=True (0x07E steering pinion angle instead of 0x091 RCM chassis yaw),
+    subtract the physical tire-relaxation lag between pinion motion and chassis yaw so Smith's
+    internal model matches the actual sensor instead of lagging ~130 ms behind it.
+    """
     cfg = self.config
-    nom_l = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.dead_time_s)
+    sensor_shift = cfg.pinion_sensor_offset_s if pinion_feedback else 0.0
+    nom_l = max(0.08, _interp_1d(v_ego, cfg.speed_bp_mps, cfg.dead_time_s) - sensor_shift)
     tau = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.tau_s)
     if math.isfinite(lateral_delay_s) and 0.20 <= lateral_delay_s <= 0.60:
-      # lagd measures total yaw delay (~L + tau + ~0.04 s tire lag); subtract tau to isolate transport L.
-      est_l = _clip(lateral_delay_s - tau, nom_l - cfg.lagd_max_dev_s, nom_l + cfg.lagd_max_dev_s)
+      # lagd measures total yaw delay; subtract sensor_shift (pinion mode) and tau to isolate transport L.
+      est_l = _clip(lateral_delay_s - sensor_shift - tau, nom_l - cfg.lagd_max_dev_s, nom_l + cfg.lagd_max_dev_s)
       dead_time = (1.0 - cfg.lagd_blend) * nom_l + cfg.lagd_blend * est_l
     else:
       dead_time = nom_l
@@ -331,6 +343,7 @@ class AviatorSmithPredictor:
     *,
     clean: bool,
     road_kappa_max: float | None = None,
+    pinion_feedback: bool = False,
   ) -> float:
     cfg = self.config
     r = float(kappa_ref)
@@ -343,9 +356,11 @@ class AviatorSmithPredictor:
       self.reset(meas)
       self._initialized = True
 
-    dead_time_s, tau_s = self.plant.dynamics(v_ego, lateral_delay_s)
+    dead_time_s, tau_s = self.plant.dynamics(v_ego, lateral_delay_s, pinion_feedback=pinion_feedback)
 
-    # 1. Advance internal delay-free plant model using PREVIOUS tick's realized rack command.
+    # 1. Advance internal delay-free plant model using PREVIOUS tick's realized rack command
+    #    (exact ZOH: y_fast[k] = y_no_delay(k*dt), so ring[head-1-L/dt] == y_no_delay(k*dt - L) == y_real(k*dt)
+    #    at BOTH 100 Hz and 20 Hz without any cadence bias).
     a = math.exp(-self.dt / tau_s)
     self.y_fast = a * self.y_fast + (1.0 - a) * self._last_u_eff
     self._ring[self._head] = self.y_fast
@@ -353,7 +368,7 @@ class AviatorSmithPredictor:
     if self._count < self._buf_len:
       self._count += 1
 
-    # 2. Fractional-delay lookup of where the model predicts the rack should be RIGHT NOW.
+    # 2. Fractional-delay lookup of where the model predicts the sensor should be RIGHT NOW.
     lag_steps = int(round(dead_time_s / self.dt))
     self.y_delayed = self._lookup_delayed(dead_time_s) if self._count > lag_steps + 1 else meas
 
@@ -452,8 +467,11 @@ class AviatorPreviewFeedforward:
 
     dead_time_s, tau_s = self.plant.dynamics(v_ego, lateral_delay_s)
     # Residual lag beyond what openpilot's MPC steerActuatorDelay already pre-compensates.
-    # For FOPDT G(s) = e^{-Ls} / (tau*s + 1), low-frequency phase/group delay is L + tau.
-    t_look = _clip(dead_time_s + 0.90 * tau_s - cfg.mpc_compensated_delay_s, cfg.preview_min_look_s, cfg.preview_max_look_s)
+    # Extend horizon slightly on highways (+0.08 s above 28 m/s) where gentle sweepers ramp
+    # over 1.5-2.0 s and need a longer preview baseline to clear straightaway noise.
+    hwy_look_boost = _interp_1d(v_ego, (21.0, 28.0), (0.0, 0.08))
+    t_look = _clip(dead_time_s + 0.90 * tau_s - cfg.mpc_compensated_delay_s + hwy_look_boost,
+                   cfg.preview_min_look_s, cfg.preview_max_look_s)
     self.last_lookahead_s = t_look
 
     inv_v = 1.0 / max(v_ego, 1.0)
@@ -469,11 +487,12 @@ class AviatorPreviewFeedforward:
       return 0.0
 
     raw_delta = k_ahead - k0
-    if abs(raw_delta) <= cfg.preview_deadzone:
+    preview_dz = _interp_1d(v_ego, (19.0, 25.0), (cfg.preview_deadzone, cfg.preview_deadzone_hwy))
+    if abs(raw_delta) <= preview_dz:
       shaped = 0.0
     else:
       # Subtract deadzone cleanly so output transitions continuously from 0 without a step.
-      effective = math.copysign(abs(raw_delta) - cfg.preview_deadzone, raw_delta)
+      effective = math.copysign(abs(raw_delta) - preview_dz, raw_delta)
       # Asymmetric entry vs exit gain: stronger on curve deepening, gentle on apex unwind.
       entering = (abs(k_ahead) >= abs(k0)) or (k_ahead * k0 < 0.0)
       gain = cfg.preview_entry_gain if entering else cfg.preview_exit_gain
@@ -645,10 +664,11 @@ class AviatorClothoidRateFF:
 
     raw_c3 = (k1 - k0) / dx
     road_max_k = max(abs(k0), abs(k1))
-    if abs(raw_c3) <= cfg.c3_deadzone or road_max_k <= cfg.c3_min_road_kappa:
+    c3_dz = _interp_1d(v_ego, (18.5, 25.0), (cfg.c3_deadzone, cfg.c3_deadzone_hwy))
+    if abs(raw_c3) <= c3_dz or road_max_k <= cfg.c3_min_road_kappa:
       target = 0.0
     else:
-      eff = math.copysign(abs(raw_c3) - cfg.c3_deadzone, raw_c3)
+      eff = math.copysign(abs(raw_c3) - c3_dz, raw_c3)
       entering = (abs(k1) >= abs(k0)) or (k1 * k0 < 0.0)
       gain = cfg.c3_entry_gain if entering else cfg.c3_exit_gain
       target = _clip(eff * gain, -cfg.c3_max_abs, cfg.c3_max_abs)
@@ -736,13 +756,14 @@ class AviatorNextGenLateral:
       self._lead_filt = damped
       lead_delta = 0.0
     else:
-      # Speed-schedule lead pole: crisp 0.03 s at city speeds (zero added turn-in lag), tapering smoothly
-      # to 0.075 s at highway speeds (>=24 m/s) to cut 20 Hz step chatter ~25% across all models while
-      # preserving ~99% of 0.20 Hz straightaway phase margin (and staying well below Nyquist at 20 Hz).
+      # Speed-schedule lead pole: crisp 0.03 s at city speeds, tapering smoothly to 0.06 s on highways.
+      # Exact lead-lag transfer function H(s) = ((tau_pole + net_lead)*s + 1) / (tau_pole*s + 1):
+      # filt itself lags by tau_pole, so the derivative term MUST include tau_pole to cancel pole lag
+      # before adding the desired net phase lead (otherwise highway curves lag whenever tau_pole > net_lead).
       base_pole = _interp_1d(v_ego, (16.0, 24.0), (self.config.lead_pole_city_tau_s, self.config.lead_pole_hwy_tau_s))
       tau_pole = max(base_pole, 1.2 * self.dt)
-      base_lead = _interp_1d(road_kappa, (0.00035, 0.00060), (0.08, 0.06)) if road_kappa is not None else 0.06
-      tau_lead = tau_pole + base_lead + self.config.damper_extra_lead_s * self.damper.hunt_intensity
+      net_lead_curve = _interp_1d(v_ego, (18.5, 26.0), (0.040, 0.075))
+      base_lead = _interp_1d(road_kappa, (0.00035, 0.00060), (0.045, net_lead_curve)) if road_kappa is not None else 0.045
       alpha_p = self.dt / (tau_pole + self.dt)
       prev_f = self._lead_filt
       filt = prev_f + alpha_p * (damped - prev_f)
@@ -754,8 +775,9 @@ class AviatorNextGenLateral:
       self._lead_filt = filt
       preview_blend = min(1.0, abs(preview_delta) / 0.00025) if has_model else 0.0
       scale = 1.0 - preview_blend * (1.0 - self.config.residual_lead_scale)
-      hwy_lead_cap = _interp_1d(v_ego, (20.0, 27.0), (0.00048, 0.00032))
-      lead_delta = _clip((tau_lead - tau_pole) * dfilt_dt * scale, -hwy_lead_cap, hwy_lead_cap)
+      net_lead = base_lead * scale + self.config.damper_extra_lead_s * self.damper.hunt_intensity
+      hwy_lead_cap = _interp_1d(v_ego, (20.0, 27.0), (0.00052, 0.00045))
+      lead_delta = _clip((tau_pole + net_lead) * dfilt_dt, -hwy_lead_cap, hwy_lead_cap)
       damped = filt
 
     self._last_road_kappa_max = road_kappa
@@ -771,12 +793,14 @@ class AviatorNextGenLateral:
     lateral_delay_s: float = 0.0,
     *,
     clean: bool,
+    pinion_feedback: bool = False,
   ) -> float:
     """Closed-loop Filtered Smith Predictor curvature trim (rad/m)."""
     trim = self.smith.update(
       kappa_cmd, measured, v_ego, lateral_delay_s,
       clean=clean,
       road_kappa_max=getattr(self, "_last_road_kappa_max", None),
+      pinion_feedback=pinion_feedback,
     )
     self.last_smith_trim = trim
     return trim

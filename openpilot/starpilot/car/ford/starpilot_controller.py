@@ -200,7 +200,10 @@ class AviatorLeadConditioner:
     filt = prev_filt + alpha_pole * (float(target) - prev_filt)
     dfilt_dt = (filt - prev_filt) / max(self.dt, 1e-4)
     self._filt = filt
-    lead_delta = _clip((self.TAU_LEAD - self.TAU_POLE) * dfilt_dt, -self.MAX_LEAD, self.MAX_LEAD)
+    # Exact backward-Euler lead-lag H(s_b) = (TAU_LEAD*s_b + 1)/(TAU_POLE*s_b + 1):
+    # filt already lags by TAU_POLE, so multiplying dfilt_dt by TAU_LEAD yields true
+    # low-frequency advance (TAU_LEAD - TAU_POLE) = 0.08 s.
+    lead_delta = _clip(self.TAU_LEAD * dfilt_dt, -self.MAX_LEAD, self.MAX_LEAD)
     self.curvature = filt + lead_delta
     return self.curvature
 
@@ -685,11 +688,11 @@ class StarPilotFordController:
       # - Sharp turns/ramps (>=0.006): 1.34 city / 1.08 highway matches measured Nexteer EPS roll-off cleanly
       self.mid_gain_calc = _interp_1d(
         v_ego, _GAIN_SPEED_BP,
-        ((1.20 * self.low_speed_curv_factor), (1.05 * self.high_speed_curv_factor))
+        ((1.20 * self.low_speed_curv_factor), (1.09 * self.high_speed_curv_factor))
       )
       self.high_gain_calc = _interp_1d(
         v_ego, _GAIN_SPEED_BP,
-        ((1.34 * self.low_speed_curv_factor), (1.08 * self.high_speed_curv_factor))
+        ((1.34 * self.low_speed_curv_factor), (1.11 * self.high_speed_curv_factor))
       )
       cd6_low_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _CD6_LOW_CURV_BP)
       cd6_mid_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _CD6_MID_CURV_BP)
@@ -746,6 +749,7 @@ class StarPilotFordController:
       )
       closed_loop_trim = self.nextgen.compute_smith_trim(
         kappa_cmd, current_curvature, v_ego, _lat_delay, clean=trim_clean,
+        pinion_feedback=bool(getattr(self.inputs, 'bp_pinion_curvature_enabled', False)),
       )
       # Keep spatial c3 clothoid FF strictly on 100 Hz CD6 (Panda ford.h requires c3 == 0 on CAN-FD / 20 Hz).
       curvature_rate = self.nextgen.compute_c3_rate(
@@ -807,9 +811,11 @@ class StarPilotFordController:
       eps_amps = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
       if 35.0 < eps_amps < 135.0:
         _soft_roc *= _interp_1d(eps_amps, _EPS_AMPS_BP, _EPS_AMPS_SCALE)
-      # Verified Nexteer Ford T3T6/CD6 SteerReactnLimr 2D overrun-wall protection (Rte.c:1974-1985)
+      # Verified Nexteer Ford T3T6/CD6 SteerReactnLimr 2D overrun-wall protection (Rte.c:1974-1985):
+      # Internal path_angle is +right while CS.out.steeringTorque is +left (CCW), so
+      # delta_req * steeringTorque > 0 means the driver is actively opposing the steering request.
       delta_req = path_angle - self.shared.path_angle_last
-      opposing_tq = (max(0.0, -math.copysign(1.0, delta_req) * float(CS.out.steeringTorque))
+      opposing_tq = (max(0.0, math.copysign(1.0, delta_req) * float(CS.out.steeringTorque))
                      if abs(delta_req) > 1e-6 else 0.0)
       if opposing_tq > 0.5 or _pscm_lim == 3:
         sr = float(getattr(self.CP, 'steerRatio', 16.8))
@@ -934,13 +940,22 @@ class StarPilotFordController:
             width = right_y - left_y
             if 2.6 <= width <= 4.8:
               lane_error_m = (left_y + right_y) * 0.5 + self._lane_center_offset_m
+        raw_lat_delay = float(getattr(self.inputs, 'lateral_delay', 0.0))
+        if bool(getattr(self.inputs, 'bp_pinion_curvature_enabled', False)):
+          # Align pinion curvature feedback (0x07E) to rack lag rather than full chassis yaw lagd.
+          if math.isfinite(raw_lat_delay) and 0.25 <= raw_lat_delay <= 0.60:
+            sensor_delay = max(0.18, raw_lat_delay - 0.13)
+          else:
+            sensor_delay = 0.29
+        else:
+          sensor_delay = raw_lat_delay
         self.autotuner.observe(
           dt=obs_dt,
           lat_active=True,
           v_ego=v_ego,
           kappa_cmd=kappa_cmd,
           measured_curvature=current_curvature,
-          lateral_delay_s=float(getattr(self.inputs, 'lateral_delay', 0.0)),
+          lateral_delay_s=sensor_delay,
           steering_pressed=bool(CS.out.steeringPressed),
           steering_torque=float(CS.out.steeringTorque),
           human_turn=False,

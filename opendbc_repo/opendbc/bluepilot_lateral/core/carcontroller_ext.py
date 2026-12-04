@@ -113,7 +113,7 @@ class InputTracker:
     both inner lane lines, 3+ probs/stds); anything else is ignored and the previous inputs are
     kept, exactly as a stale SubMaster message was. That also makes fuzzed or partial inputs
     safe: the producer's valid flag is necessary but not trusted on its own."""
-    if li is self._last_li:
+    if li is getattr(self, '_last_li', None):
       return
     self._last_li = li
     if li.valid and lateral_inputs_complete(li):
@@ -125,7 +125,7 @@ class InputTracker:
       x = max(self.lp.stiffnessFactor, 0.1)
       sr = max(self.lp.steerRatio, 0.1)
       vm_params = (x, sr)
-      if vm_params != self._last_vm_params:
+      if vm_params != getattr(self, '_last_vm_params', None):
         self._last_vm_params = vm_params
         self.VM.update_params(x, sr)
 
