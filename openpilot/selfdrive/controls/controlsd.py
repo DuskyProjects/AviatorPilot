@@ -200,6 +200,7 @@ class Controls:
     self.lane_change_smoother = LaneChangeSmoother()
     self.lane_centering_host = LaneCenteringHost(
       self.params, settings_reader=(lambda: preferences.current.lane_centering) if preferences is not None else None,
+      cp=self.CP,
     ) if lane_runtime_supported(self.CP) else None
     self.torque_host = (
       TorqueHost(self.params, self.CP, allow_learning=(self.torque_learning_allowed if self.lateral_controller_selection.policy is not None else None))

@@ -57,6 +57,20 @@ CURB_BOTH_LINE_ENCROACH_MIN_EDGE_M = 2.25
 CURB_BOTH_LINE_ENCROACH_SAME_LINE_M = 1.45
 CURB_ESCAPE_MAX_CURV = 0.0010
 
+# Reversal-gated straightaway 0.20 Hz ping-pong damper (universal across all brands).
+# Zero effect on curves or one-sided steady road-crown/drift recoveries (0 reversals -> 0 damping);
+# activates only after >=3/4 alternating >=10 cm straightaway excursions within 14 s.
+PINGPONG_MIN_SPEED = 15.0
+PINGPONG_MAX_BASE_CURV = 0.00035
+PINGPONG_CLEAR_CURV = 0.00050
+PINGPONG_CURVE_CLEAR_S = 0.35
+PINGPONG_ERR_THRESH_M = 0.10
+PINGPONG_WINDOW_S = 14.0
+PINGPONG_MIN_SPACING_S = 0.50
+PINGPONG_MAX_ATTEN = 0.35
+PINGPONG_ATTACK_TAU_S = 0.6
+PINGPONG_DECAY_TAU_S = 4.0
+
 
 class ControlMode(StrEnum):
   OFF = "off"
@@ -383,6 +397,11 @@ class LaneCenteringController:
     else:
       self._highway_center_damping = clip_scalar(float(highway_center_damping), 0.0, 0.75)
     self._clearance_observation = None
+    self._pingpong_side = 0
+    self._pingpong_last_flip_t = -1e9
+    self._pingpong_reversals: deque[float] = deque(maxlen=16)
+    self._pingpong_curve_s = 0.0
+    self._pingpong_intensity = 0.0
 
   def reset(self) -> None:
     self._correction = 0.0
@@ -392,6 +411,42 @@ class LaneCenteringController:
     self._command_history.clear()
     self._geometry_cache = None
     self._tracker.reset()
+    self._pingpong_side = 0
+    self._pingpong_last_flip_t = -1e9
+    self._pingpong_reversals.clear()
+    self._pingpong_curve_s = 0.0
+    self._pingpong_intensity = 0.0
+
+  def _update_pingpong_intensity(self, position_error: float, speed: float, base: float, dt: float) -> float:
+    """Track genuine multi-reversal straightaway sway; 0.0 on curves & one-sided drift."""
+    if abs(base) > PINGPONG_CLEAR_CURV or speed < PINGPONG_MIN_SPEED:
+      self._pingpong_curve_s += dt
+      if self._pingpong_curve_s >= PINGPONG_CURVE_CLEAR_S:
+        self._pingpong_side = 0
+        self._pingpong_reversals.clear()
+        self._pingpong_intensity = 0.0
+      return self._pingpong_intensity
+    self._pingpong_curve_s = 0.0
+    if abs(base) <= PINGPONG_MAX_BASE_CURV and abs(position_error) >= PINGPONG_ERR_THRESH_M:
+      side = 1 if position_error > 0.0 else -1
+      if (self._pingpong_side != 0 and side != self._pingpong_side
+          and (self._position_clock - self._pingpong_last_flip_t) >= PINGPONG_MIN_SPACING_S):
+        self._pingpong_reversals.append(self._position_clock)
+        self._pingpong_last_flip_t = self._position_clock
+        self._pingpong_side = side
+      elif self._pingpong_side == 0:
+        self._pingpong_side = side
+        self._pingpong_last_flip_t = self._position_clock
+    while self._pingpong_reversals and (self._position_clock - self._pingpong_reversals[0]) > PINGPONG_WINDOW_S:
+      self._pingpong_reversals.popleft()
+    n_rev = len(self._pingpong_reversals)
+    desired = 1.0 if n_rev >= 4 else (0.55 if n_rev == 3 else 0.0)
+    tau = PINGPONG_ATTACK_TAU_S if desired > self._pingpong_intensity else PINGPONG_DECAY_TAU_S
+    alpha = 1.0 - math.exp(-dt / max(tau, 1e-3))
+    self._pingpong_intensity += alpha * (desired - self._pingpong_intensity)
+    if self._pingpong_intensity < 1e-4 and desired == 0.0:
+      self._pingpong_intensity = 0.0
+    return self._pingpong_intensity
 
   def _remember_command(self, curvature: float) -> None:
     source = self._clearance_observation
@@ -569,6 +624,10 @@ class LaneCenteringController:
             centered = clip_scalar((0.22 - abs(position_error)) / 0.08, 0.0, 1.0)
             straight = clip_scalar((0.0009 - abs(base)) / 0.0004, 0.0, 1.0)
             target *= 1.0 - self._highway_center_damping * highway * centered * straight
+          elif self._tracker.side is None:
+            hunt = self._update_pingpong_intensity(position_error, speed, base, dt)
+            if hunt > 0.0:
+              target *= 1.0 - PINGPONG_MAX_ATTEN * hunt
           target = clip_scalar(target + self._position_trim / speed / speed, -MAX_CORRECTION, MAX_CORRECTION)
         else:
           self._position_trim = 0.

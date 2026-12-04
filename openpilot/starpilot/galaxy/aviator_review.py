@@ -648,6 +648,12 @@ def analyze_route_segments(
     "medium": [0, 0.0, 0.0, 0.0],
     "sharp": [0, 0.0, 0.0, 0.0],
   }
+  # Speed-regime plant ID accumulators for multi-platform Ford calibration diagnostics
+  regimes: dict[str, list[float]] = {
+    "hwyStraight": [0, 0.0, 0.0, 0.0],
+    "hwyCurve": [0, 0.0, 0.0, 0.0],
+    "cityCurve": [0, 0.0, 0.0, 0.0],
+  }
   total_curve = [0, 0.0, 0.0, 0.0]
 
   # Lane centering accumulators
@@ -813,6 +819,20 @@ def analyze_route_segments(
                 acc[1] += aligned_cmd * actual_curv
                 acc[2] += aligned_cmd * aligned_cmd
                 acc[3] += err * err
+            # Speed-regime plant ID breakdown (works across all 15 angle Fords)
+            rname = None
+            if v_ego >= 24.5 and 0.00015 <= abs_cmd < 0.0005:
+              rname = "hwyStraight"
+            elif v_ego >= 24.5 and abs_cmd >= 0.0008:
+              rname = "hwyCurve"
+            elif 11.0 <= v_ego < 21.0 and abs_cmd >= 0.0012:
+              rname = "cityCurve"
+            if rname is not None:
+              racc = regimes[rname]
+              racc[0] += 1
+              racc[1] += aligned_cmd * actual_curv
+              racc[2] += aligned_cmd * aligned_cmd
+              racc[3] += err * err
 
             # Clean hands-free curve series (every 0.5 s) in 1/km (mrad/m)
             if t_s - last_clean_curv_t >= SERIES_CADENCE_S and seg_first_t is not None:
@@ -1025,6 +1045,11 @@ def analyze_route_segments(
       "rmseMrad": round(overall_rmse_mrad, 3) if overall_rmse_mrad is not None else None,
       "verdict": _bucket_verdict(overall_n, overall_ratio),
       "buckets": bucket_list,
+    },
+    "regimes": {
+      "hwyStraight": _format_bucket("hwyStraight", "Highway straight", "55+ mph", regimes["hwyStraight"]),
+      "hwyCurve": _format_bucket("hwyCurve", "Highway curves", "55+ mph", regimes["hwyCurve"]),
+      "cityCurve": _format_bucket("cityCurve", "City curves", "25 – 47 mph", regimes["cityCurve"]),
     },
     "laneCentering": {
       "samples": len(lane_offsets_cm),

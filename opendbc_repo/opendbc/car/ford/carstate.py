@@ -55,6 +55,10 @@ class CarState(CarStateBase):
     self.tja_hands_on_conf = False     # 0x3CC TjaHandsOnCnfdnc_B_Est
     self.pinion_checksum_valid = True
     self.engine_rpm = 0.0              # 0x204 EngVehicleSpThrottle EngAout_N_Actl
+    # Standstill RCM 0x091 yaw-rate bias tracker (zeros permanent sensor offset like -0.010 rad/s)
+    self._yaw_rate_bias = 0.0
+    self._yaw_standstill_frames = 0
+    self._yaw_standstill_accum = 0.0
 
   def get_car_gps(self):
     return self.car_gps_tracker.get()
@@ -79,8 +83,25 @@ class CarState(CarStateBase):
     # car speed
     ret.vEgoRaw = cp.vl["BrakeSysFeatures"]["Veh_V_ActlBrk"] * CV.KPH_TO_MS
     ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
-    ret.yawRate = cp.vl["Yaw_Data_FD1"]["VehYaw_W_Actl"]
     ret.standstill = cp.vl["DesiredTorqBrk"]["VehStop_D_Stat"] == 1
+    raw_yaw = float(cp.vl["Yaw_Data_FD1"]["VehYaw_W_Actl"])
+    # Auto-zero permanent standstill RCM 0x091 yaw bias (e.g. -0.010 rad/s on CD6 Aviator)
+    # after >=1.5 s continuous standstill so non-pinion Fords get unbiased yaw curvature.
+    if ret.standstill and abs(ret.vEgoRaw) < 0.05 and math.isfinite(raw_yaw) and abs(raw_yaw) <= 0.03:
+      self._yaw_standstill_frames += 1
+      if self._yaw_standstill_frames <= 150:
+        self._yaw_standstill_accum += raw_yaw
+        if self._yaw_standstill_frames == 150:
+          mean_bias = self._yaw_standstill_accum / 150.0
+          if 0.002 <= abs(mean_bias) <= 0.025:
+            self._yaw_rate_bias = mean_bias
+      else:
+        cand = 0.99 * self._yaw_rate_bias + 0.01 * raw_yaw
+        self._yaw_rate_bias = max(-0.025, min(0.025, cand)) if abs(cand) >= 0.0015 else 0.0
+    else:
+      self._yaw_standstill_frames = 0
+      self._yaw_standstill_accum = 0.0
+    ret.yawRate = raw_yaw - self._yaw_rate_bias
 
     # gas pedal & engine RPM (0x204 EngVehicleSpThrottle)
     eng_throttle = cp.vl["EngVehicleSpThrottle"]

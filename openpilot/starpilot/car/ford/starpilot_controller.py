@@ -645,7 +645,8 @@ class StarPilotFordController:
     # routinely, not just on genuine pothole/override divergence. Curvature mode has always clipped
     # here; this brings angle mode's actual steering intent in line with that proven behavior rather
     # than only clipping the value reported to panda (which would make the check a no-op).
-    current_curvature = self.inputs.get_current_curvature(CS)
+    _pinion_cs_fault = bool(getattr(self, '_pinion_cs_fault', False))
+    current_curvature = (-float(CS.out.yawRate) / max(v_ego, 0.1)) if _pinion_cs_fault else self.inputs.get_current_curvature(CS)
     self.shared.bp_curvature_deviation_limited = False
     if v_ego > 9:
       _kappa_cmd_pre_error_clip = kappa_cmd
@@ -746,6 +747,17 @@ class StarPilotFordController:
       # As the curve gets bigger, we will need a little boost to the signal to to not understeer
       self.curvature_factor = _interp_1d(_kappa_for_gain, _STD_CURV_BP, (self.low_gain_calc, self.high_gain_calc))
 
+    # Verified Nexteer T3T6/CD6 EPS health guards (MM532A 0x082 & MM533A 0x3CC):
+    # - SteMdule_D_Stat == 1 (Normal_Op_Limited_Assist) = SF009A thermal / SF019B power derate
+    # - SteMdule_U_Meas in [6.5, 11.2) V = valid low-voltage brownout (ignore 0.0 uninit / 18.75 invalid)
+    # - LaActDeny_B_Actl == True = CF065A FordCmdArbn actively denying lane assist
+    _eps_mod_stat = int(getattr(CS, 'eps_module_stat', 2)) if self._is_nexteer_eps else 2
+    _eps_volt = float(getattr(CS, 'eps_voltage_v', 0.0)) if self._is_nexteer_eps else 0.0
+    _eps_derated = bool(
+      self._is_nexteer_eps
+      and (_eps_mod_stat == 1 or (6.5 <= _eps_volt < 11.2) or bool(getattr(CS, 'la_act_deny', False)))
+    )
+
     closed_loop_trim = 0.0
     if self.nextgen is not None and self.use_nextgen_control:
       eps_amps_trim = abs(float(getattr(CS, 'eps_current_amps', 0.0))) if self._is_nexteer_eps else 0.0
@@ -754,6 +766,8 @@ class StarPilotFordController:
         and not self.lane_change
         and _pscm_lim == 0
         and not _in_hard_sat
+        and not _eps_derated
+        and not _pinion_cs_fault
         and not self.shared.bp_curvature_deviation_limited
         and not self.bp_angle_rate_limited
         and abs(float(CS.out.steeringTorque)) < 1.0
@@ -761,7 +775,7 @@ class StarPilotFordController:
       )
       closed_loop_trim = self.nextgen.compute_smith_trim(
         kappa_cmd, current_curvature, v_ego, _lat_delay, clean=trim_clean,
-        pinion_feedback=bool(getattr(self.inputs, 'bp_pinion_curvature_enabled', False)),
+        pinion_feedback=bool(getattr(self.inputs, 'bp_pinion_curvature_enabled', False) and not _pinion_cs_fault),
       )
       # Keep spatial c3 clothoid FF strictly on 100 Hz CD6 (Panda ford.h requires c3 == 0 on CAN-FD / 20 Hz).
       curvature_rate = self.nextgen.compute_c3_rate(
@@ -775,6 +789,8 @@ class StarPilotFordController:
         and not self.lane_change
         and _pscm_lim == 0
         and not _in_hard_sat
+        and not _eps_derated
+        and not _pinion_cs_fault
         and not self.shared.bp_curvature_deviation_limited
         and not self.bp_angle_rate_limited
         and abs(float(CS.out.steeringTorque)) < 1.0
@@ -817,6 +833,9 @@ class StarPilotFordController:
       # Slippery / Deep Conditions: soften steering rate slightly for low-mu stability
       _soft_roc *= 0.92
     if self._is_nexteer_eps:
+      if _eps_derated:
+        # Soft-taper rack slew during SF009A thermal / SF019B low-voltage Limited Assist or CF065A denial
+        _soft_roc *= 0.75
       # Verified Nexteer Ford T3T6/CD6 EPS motor-current guard (0x082 SteMdule_I_Est):
       # taper ROC smoothly before thermal/current wall (ignore 0xFFF = 140.75 A NoDataExists sentinel)
       eps_amps = abs(float(getattr(CS, 'eps_current_amps', 0.0)))
@@ -924,6 +943,8 @@ class StarPilotFordController:
         bool(CS.out.steeringPressed)
         or int(_pscm_lim) != 0
         or bool(_in_hard_sat)
+        or _eps_derated
+        or _pinion_cs_fault
         or bool(self.bp_angle_rate_limited)
         or bool(self.shared.bp_curvature_deviation_limited)
         or abs(float(CS.out.steeringTorque)) >= 1.0

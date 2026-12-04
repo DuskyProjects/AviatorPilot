@@ -342,6 +342,8 @@ class FordBluePilotController(BluePilotLateral):
     self._bp_angle_autotuner = AviatorAngleAutoTuner() if is_ford_angle_car(CP) else None
     self._bp_autotune_accum_dt = 0.0
     self._bp_autotune_dirty = False
+    self._bad_pinion_cs_count = 0
+    self._pinion_cs_fault = False
     self._cached_li_ref = None
     self._cached_li_complete = False
     self.lateral_active = False
@@ -472,10 +474,17 @@ class FordBluePilotController(BluePilotLateral):
     hard_sat = pscm_lim >= 2 or abs(float(self.shared.path_angle_last)) >= 0.45
     eps_amps_raw = float(getattr(CS, "eps_current_amps", 0.0)) if self._is_nexteer_eps else 0.0
     abs_amps = abs(eps_amps_raw)
+    eps_mod_stat = int(getattr(CS, "eps_module_stat", 2)) if self._is_nexteer_eps else 2
+    eps_volt = float(getattr(CS, "eps_voltage_v", 0.0)) if self._is_nexteer_eps else 0.0
+    eps_derated = bool(
+      self._is_nexteer_eps and (eps_mod_stat == 1 or (6.5 <= eps_volt < 11.2) or bool(getattr(CS, "la_act_deny", False)))
+    )
     self._bp_autotune_dirty |= (
       bool(CS.out.steeringPressed)
       or pscm_lim != 0
       or hard_sat
+      or eps_derated
+      or self._pinion_cs_fault
       or bool(self.angle.bp_angle_rate_limited)
       or bool(self.shared.bp_curvature_deviation_limited)
       or abs(float(CS.out.steeringTorque)) >= 1.0
@@ -489,6 +498,8 @@ class FordBluePilotController(BluePilotLateral):
     dirty = self._bp_autotune_dirty
     self._bp_autotune_accum_dt = 0.0
     self._bp_autotune_dirty = False
+    self._bad_pinion_cs_count = 0
+    self._pinion_cs_fault = False
     md = self.inputs.model
     lane_change = bool(md is not None and md.meta.laneChangeState in (1, 2, 3))
     lc_enabled = bool(getattr(self.inputs_source, "lane_centering_enabled", False))
@@ -538,11 +549,22 @@ class FordBluePilotController(BluePilotLateral):
           write_ford_slippery_mode(slippery, now_ns)
         self._slippery_mode_sent = slippery
         self._slippery_mode_sent_ns = now_ns
-    measured = self.inputs.get_current_curvature(CS)
+    # Active Nexteer 0x07E pinion checksum guard (MM531A): fall back cleanly to yaw curvature
+    # after >=3 consecutive bad checksum frames while pinion curvature mode is active.
+    if self.inputs.bp_pinion_curvature_enabled and not bool(getattr(CS, "pinion_checksum_valid", True)):
+      self._bad_pinion_cs_count = min(self._bad_pinion_cs_count + 1, 10)
+    else:
+      self._bad_pinion_cs_count = 0
+    self._pinion_cs_fault = self._bad_pinion_cs_count >= 3
+    if self._pinion_cs_fault:
+      measured = -float(CS.out.yawRate) / max(float(CS.out.vEgoRaw), 0.1)
+    else:
+      measured = self.inputs.get_current_curvature(CS)
     self.last_measured_curvature = measured if math.isfinite(measured) else 0.0
     self.lateral_active = bool(CC.latActive)
     if self.starpilot_selected:
       angle = cast("StarPilotFordController", self.angle)
+      angle._pinion_cs_fault = self._pinion_cs_fault
       if not self.starpilot_frame_valid or not angle.inputs_valid(CS, actuators):
         CC = structs.CarControl.new_message(latActive=False)
       angle.native_curvature_bounds = None

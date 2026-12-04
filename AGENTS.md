@@ -63,6 +63,9 @@ $$\kappa_{\text{PSCM}}(s) = \frac{1}{M_{\text{eff}}(v, |c_1|)} \cdot \frac{e^{-L
    - **Zero physical effect** in angle-primary mode ($\Delta R^2 = 0.00003$, $b = -0.014\text{ s}$). Keep `enable_c3_clothoid_ff=False` by default.
 6. **Nexteer EPS Hardware Protections (`eps-ford-t3t6`):**
    - `0x082 SteMdule_I_Est`: `0xFFF` (`NoDataExists`) decodes to `140.75 A` — ignore values `>= 135 A`!
+   - `0x082 SteMdule_D_Stat == 1` (`Normal_Op_Limited_Assist` = `SF009A`/`SF019B` thermal/power derate), `0x082 SteMdule_U_Meas in [6.5, 11.2) V` (brownout), and `0x3CC LaActDeny_B_Actl` (`CF065A` denial): taper ROC (`0.75x`), freeze Smith trim, and dirty AutoTune on all 7 Nexteer T3T6/CD6 models.
+   - `0x07E` checksum (`MM531A`): active fallback to yaw curvature + trim/autotune freeze after `>= 3` consecutive bad checksums while pinion curvature is active.
+   - `0x091` standstill yaw auto-zero: zeros permanent `0.002..0.025 rad/s` RCM offset after `>= 1.5 s` continuous standstill across all 16 Fords.
    - `SteerReactnLimr` (`Rte.c:1974-1985`): 2D `(VehSpd kph x opposing HwTq Nm)` handwheel velocity wall before overrun ramp-down.
 
 ---
@@ -81,8 +84,14 @@ $$\kappa_{\text{PSCM}}(s) = \frac{1}{M_{\text{eff}}(v, |c_1|)} \cdot \frac{e^{-L
 | **Ford Longitudinal** | ICE vs EV/Hybrid | — | — | ICE `ACCEL_MAX = 2.0 m/s²` takeoff avoids 10R60 1st-gear hang; keep EV/hybrid profiles separate |
 | **GM / Toyota / Hyundai** | T1XX Silverado, Camry Hybrid, Hyundai sealed | — | — | Strict platform-key gating; never modify stock/sealed brand defaults globally |
 
-### Critical Upstream Non-Bug (DO NOT "FIX")
-- `starpilotLateralState.laneCentering.appliedCorrection` logging `~0.050 / v²` (`0.053 mrad/m` @ 30 m/s) is a **reporting artifact** of `controlsd.py:745` (`baseline_curvature` clipped from `previous_curvature` by 1-tick jerk `5.0 * 0.01 / v²`). Actual `des - mod` applies **100.0%** of `LC req`. **Do NOT edit `controlsd.py` or `lane_centering.py` for this.**
+### Critical Upstream Non-Bugs & Sealed Contracts (DO NOT BREAK)
+- `starpilotLateralState.laneCentering.appliedCorrection` logging `~0.050 / v²` (`0.053 mrad/m` @ 30 m/s) is intentional 1-tick incremental reporting pinned by `test_lane_host.py:209` (`curvature - without_lane`); actual `des - mod` applies **100.0%** of `LC req`. **Do NOT alter `controlsd.py:745-750`.**
+- `FORD_PINION_WHEELBASE` & `CarSpecs` in `opendbc/car/ford/values.py` are row-locked to Panda C `ford_pinion_geometry` (`bluepilot_lateral/safety/ford.h`): never change Ford wheelbases/steerRatios in Python without synchronized Panda firmware updates.
+- `model_turn_assist_supported(CP)` is sealed to `HYUNDAI_IONIQ_6` (`test_turn_assist.py:160`); `ForceStopRuntime` already enables `distance_handoff=True` for standard openpilot-longitudinal vehicles (`test_force_stop_runtime.py:245`).
+- Universal cross-brand upgrades active across non-Ford vehicles:
+  - `LaneCenteringController` reversal-gated 0.20 Hz straightaway ping-pong damper (`>= 3/4` `±10 cm` reversals; `0.0` on curves & one-sided drift) + `UniversalLaneStrengthAutoTuner` (`openpilot/starpilot/lateral/lane_strength_autotune.py`, excluded on `FORD_ANGLE_CARS` to avoid double-ownership).
+  - `LatControlAngle`: FOPDT delay-aligned saturation detection (`lat_delay`-aware, zero false turn-entry saturation alerts on Nissan/Toyota TSS3/Subaru/Volvo/etc.).
+  - `LatControlTorque`: delay-scaled jerk lookahead (`clip(0.19, 0.55 * lat_delay, 0.35)`) — bit-for-bit `0.19 s` for `lat_delay <= 0.345 s`, timely turn-in FF for high-delay SUVs/trucks.
 
 ---
 

@@ -68,7 +68,24 @@ All 3 root causes were proven quantitatively on Drive 18 (`d18.npz`, 351,874 100
 
 ---
 
-## 5. Drive 19 Verification Checklist
+## 5. Wave 2 Multi-Vehicle Upgrades (Shipped Right After `e239174b1d`)
+
+- **All 7 Nexteer T3T6/CD6 Fords (`Aviator`, `Explorer`, `F-150`, `Lightning`, `Expedition`, `Navigator`, `Ranger`):**
+  - `F1`: Wired `0x082 SteMdule_D_Stat == 1` (`SF009A`/`SF019B` thermal/power Limited Assist), `0x082 SteMdule_U_Meas < 11.2 V` (brownout), and `0x3CC LaActDeny_B_Actl` (`CF065A` denial) into `starpilot_controller.py` & `bluepilot.py` (`0.75x` ROC taper, Smith freeze, AutoTune anti-windup).
+  - `F5`: Active `0x07E` pinion checksum fallback (`MM531A`) to yaw curvature + trim/autotune freeze after `>= 3` consecutive bad frames.
+- **All 16 Fords:**
+  - `F6`: Standstill RCM `0x091` yaw-rate auto-zeroing in `opendbc/car/ford/carstate.py` (`>= 1.5 s` standstill, `0.002..0.025 rad/s` bias band) removes permanent sensor bias (`-0.010 rad/s`) on non-pinion Fords.
+  - `F8`: Added speed-regime plant-ID breakdown (`hwyStraight`, `hwyCurve`, `cityCurve`) to `aviator_review.py` for all 15 angle Fords.
+- **All Unrelated / Non-Ford Brands (GM, Toyota/Lexus, HKG, Honda, VW, Tesla, Subaru, Mazda, Chrysler/Ram, Rivian, Volvo, Nissan, etc.):**
+  - `U2`: Added brand-agnostic [`lane_strength_autotune.py`](../openpilot/starpilot/lateral/lane_strength_autotune.py) wired into `LaneCenteringHost` (auto-backs off `0.20 Hz` straightaway ping-pong `-5%`, boosts persistent drift `+3%`, `1.20–1.95` Galaxy grid, async CAS writes, excluded on `FORD_ANGLE_CARS`).
+  - `U3`: Added reversal-gated straightaway 0.20 Hz ping-pong damper in [`lane_centering.py`](../openpilot/starpilot/lateral/lane_centering.py) (`>= 3/4` `±10 cm` reversals; `0.0` on curves & one-sided drift, preserving static `highway_center_damping`).
+  - `U4`: Added FOPDT delay-aligned saturation check in [`latcontrol_angle.py`](../openpilot/selfdrive/controls/lib/latcontrol_angle.py) across all 12 non-Ford angle brands (zero false turn-entry saturation alerts on `0.15–0.50 s` lagging EPS loops).
+  - `U5`: Added delay-scaled jerk lookahead (`clip(0.19, 0.55 * lat_delay, 0.35)`) in [`latcontrol_torque.py`](../openpilot/selfdrive/controls/lib/latcontrol_torque.py) for high-delay torque SUVs/trucks (`lat_delay > 0.345 s`), keeping fast/normal EPS cars bit-for-bit identical.
+- **Verified:** **217 / 217 Linux unit tests PASS** (`87` Aviator/Ford/Wave 2 + `130` upstream StarPilot lane centering/runtime tests).
+
+---
+
+## 6. Drive 19 Verification Checklist
 
 After Drive 19, pull a compact `.npz` locally and verify:
 1. **City turn centroid lag (`des -> pin_k`):** drops from `+180 ms` toward `< 100 ms` with zero exit oversteer.
