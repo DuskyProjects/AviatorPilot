@@ -102,38 +102,6 @@ AviatorPilot drives strictly through factory-supported lane-centering (**LCA**) 
 
 </details>
 
-<details>
-<summary><strong>For Developers: Architecture, Tests & Simulator</strong></summary>
-
-See [`AGENTS.md`](AGENTS.md) for verified sign laws, decoded Ford CD6 PSCM physics (`FIH_LA_function`), multi-vehicle platform gates, and deploy rules, and [`docs/HANDOFF.md`](docs/HANDOFF.md) for the complete drive-by-drive engineering ledger.
-
-```bash
-# Run core AviatorPilot, multi-vehicle Wave 2, ForceStop, curb guard & BluePilot port tests
-PYTHONPATH=.:opendbc_repo python3 -m unittest \
-  openpilot.starpilot.tests.test_aviator_nextgen \
-  openpilot.starpilot.tests.test_aviator_control \
-  openpilot.starpilot.tests.test_aviator_defaults_and_eps \
-  openpilot.starpilot.tests.test_aviator_autotune \
-  openpilot.starpilot.tests.test_aviator_review \
-  openpilot.starpilot.tests.test_bluepilot_upstream_ports \
-  openpilot.starpilot.tests.test_ford_ci_registration \
-  openpilot.starpilot.tests.test_wave2_multi_vehicle \
-  openpilot.starpilot.longitudinal.tests.test_force_stop \
-  openpilot.starpilot.longitudinal.tests.test_force_stop_runtime \
-  openpilot.starpilot.longitudinal.tests.test_vision_stop \
-  openpilot.starpilot.lateral.tests.test_lane_centering \
-  openpilot.starpilot.curve_speed.tests.test_curve_upgrades \
-  openpilot.starpilot.lateral.tests.test_mount_calibration -v
-
-# Run 100 Hz CD6 & 20 Hz Ford closed-loop simulator + Panda safety mirror check
-python3 tools/aviator/calibrate_nextgen.py --sim
-
-# Rebuild Panda H7 firmware on-device
-scons -u -j2 panda/board/obj/panda_h7.bin.signed panda/board/obj/version
-```
-
-</details>
-
 ---
 
 ## Credits & Third-Party Notices
