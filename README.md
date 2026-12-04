@@ -17,7 +17,7 @@ Originally engineered on a **Lincoln Aviator**, AviatorPilot now brings major re
 
 ---
 
-## Real-World Improvements *(Over Baseline)*
+## Real-World Improvements *(Over other tested forks)*
 
 Every number below is measured across **620,000+ frames of real road data** and closed-loop track benchmarks — no guesswork.
 
