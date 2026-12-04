@@ -7,7 +7,7 @@ from opendbc.car.ford.carcontroller import CarController
 from opendbc.car.ford.carstate import CarState
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.radar_interface import RadarInterface
-from opendbc.car.ford.values import CarControllerParams, DBC, Ecu, FordFlags, RADAR, FordSafetyFlags, CAR, FORD_CANFD_CARS, FORD_CLASSIC_CARS, FORD_CD6_CARS
+from opendbc.car.ford.values import CarControllerParams, DBC, Ecu, FordFlags, RADAR, FordSafetyFlags, CAR, FORD_CANFD_CARS, FORD_CLASSIC_CARS, FORD_CD6_CARS, FORD_EV_CARS
 from opendbc.car.interfaces import CarInterfaceBase
 
 TransmissionType = structs.CarParams.TransmissionType
@@ -37,10 +37,13 @@ class CarInterface(CarInterfaceBase):
 
   @staticmethod
   def get_pid_accel_limits(CP, current_speed, cruise_speed, *, faster_takeoffs=False):
-    # PCM doesn't allow acceleration near cruise_speed,
-    # so limit limits of pid to prevent windup
+    # PCM doesn't allow acceleration near cruise_speed, so limit PID to prevent windup.
+    # Ford ICE automatic transmissions (e.g. 10R60/10R80) calibrate their ACC shift schedule
+    # to CarControllerParams.ACCEL_MAX (2.0 m/s^2); commanding 3.5 m/s^2 triggers WOT shift-hold
+    # in 1st gear to near-redline. Allow ACCEL_MAX_TAKEOFF only on single-speed Ford EVs.
+    ev_takeoff = faster_takeoffs and CP.carFingerprint in FORD_EV_CARS
     max_accel = (float(np.interp(current_speed, [5., 10.], [ACCEL_MAX_TAKEOFF, CarControllerParams.ACCEL_MAX]))
-                 if faster_takeoffs else CarControllerParams.ACCEL_MAX)
+                 if ev_takeoff else CarControllerParams.ACCEL_MAX)
     ACCEL_MAX_VALS = [max_accel, 0.2]
     ACCEL_MAX_BP = [cruise_speed - 2., cruise_speed - .4]
     return CarControllerParams.ACCEL_MIN, np.interp(current_speed, ACCEL_MAX_BP, ACCEL_MAX_VALS)

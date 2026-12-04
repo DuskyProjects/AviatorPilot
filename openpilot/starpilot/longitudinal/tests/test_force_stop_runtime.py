@@ -241,15 +241,23 @@ class ForceStopRuntimeTests(ForceStopRuntimeFixture):
     pe_admitted = pe_candidate(pe_stock, enabled=True, is_release=False)
     pe_stock.openpilotLongitudinalControl = True
     stock.openpilotLongitudinalControl = True  # Sealed Hyundai profiles must still refuse incomplete configs.
-    # Standard openpilot-longitudinal vehicles (like Civic) use smooth universal distance braking.
-    for cp, expected in [(self.cp, True), (stock, False), (admitted, True), (pe_stock, False), (pe_admitted, True)]:
+    # Sealed Hyundai profiles retain full-approach distance_control; standard openpilot-longitudinal
+    # vehicles (like Civic, Ford, Kona) use smooth distance_handoff so MPC owns the far approach.
+    for cp, exp_ctrl, exp_handoff in [
+      (self.cp, False, True),
+      (stock, False, False),
+      (admitted, True, False),
+      (pe_stock, False, False),
+      (pe_admitted, True, False),
+    ]:
       self.cp = cp
       self.owner = ForceStopRuntime(self.params)
       with patch.object(self.owner.policy, 'step', wraps=self.owner.policy.step) as step:
         for tick in range(12):
           self.sample(Frame(tick))
         self.assertTrue(step.called)
-        self.assertEqual(step.call_args.args[1].distance_control, expected)
+        self.assertEqual(step.call_args.args[1].distance_control, exp_ctrl)
+        self.assertEqual(step.call_args.args[1].distance_handoff, exp_handoff)
 
   def test_committed_stop_survives_valid_mode_settings_and_traffic_changes(self):
     import json

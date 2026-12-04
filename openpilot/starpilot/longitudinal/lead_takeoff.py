@@ -6,6 +6,7 @@ This does not modify MPC costs, obstacles, trajectories or ordinary following.
 from dataclasses import dataclass
 import math
 
+from opendbc.car.ford.values import FORD_EV_CARS
 from opendbc.car.toyota.values import CAR as TOYOTA, ToyotaFlags
 from openpilot.starpilot.model_geometry import STANDSTILL_RELEASE_SPEED_MPS
 
@@ -190,11 +191,14 @@ def project(sm, cp, *, now_ns, drive_id, stop_plan, acceleration_max, mpc_accel,
     ego_speed = float(car.vEgo)
     if car.standstill and getattr(car, 'vEgoRaw', 0.0) == 0.0 and -STANDSTILL_RELEASE_SPEED_MPS <= ego_speed < 0.0:
       ego_speed = 0.0
+    fp = getattr(cp, "carFingerprint", "")
+    ford_ice = getattr(cp, "brand", "") == "ford" and fp not in FORD_EV_CARS
     return Frame(now_ns, int(sm.logMonoTime['modelV2']), drive_id, bool(eligible), bool(car.standstill),
                  ego_speed, float(model.action.desiredAcceleration), float(mpc_accel), float(acceleration_max),
                  float(follow_seconds), leads, bool(blocked or not light_current or stop_plan.takeoff_light or
                                                   stop_plan.forcing or stop_plan.should_stop or conflict),
-                 maximum_breakaway=(getattr(cp, "carFingerprint", "") != TOYOTA.TOYOTA_HIGHLANDER_TSS2 or
-                                    bool(getattr(cp, "flags", 0) & ToyotaFlags.HYBRID)))
+                 maximum_breakaway=(not ford_ice and
+                                    (fp != TOYOTA.TOYOTA_HIGHLANDER_TSS2 or
+                                     bool(getattr(cp, "flags", 0) & ToyotaFlags.HYBRID))))
   except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError, RuntimeError):
     return None

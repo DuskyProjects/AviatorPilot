@@ -57,17 +57,17 @@ RADAR_RLS_RIDGE_YAW = 4000.0
 RADAR_RLS_HUBER_DELTA_M = 0.25
 
 MAX_CAMERA_Y_OFFSET_M = 0.12  # +-12 cm (~4.7 in)
-RAW_LANE_MID_MAX_M = 0.35
+RAW_LANE_MID_MAX_M = 0.30
 MIN_LANE_WIDTH_M = 2.90
 MAX_LANE_WIDTH_M = 4.20
-CAMERA_Y_MIN_INTERVAL_S = 0.50
+CAMERA_Y_MIN_INTERVAL_S = 2.00  # 0.5 Hz max so 40-80 samples span multiple minutes/roads, not one 20 s stretch
 CAMERA_Y_WARMUP_SAMPLES = 40
 CAMERA_Y_FULL_SAMPLES = 80
-CAMERA_Y_MAX_IQR_M = 0.22
+CAMERA_Y_MAX_IQR_M = 0.12       # reject noisy/inconsistent human lane-position drift
+CAMERA_Y_MAX_HEADING_DRIFT_M = 0.15  # require parallel travel in lane (|mid(10m) - mid(0m)| <= 15 cm)
 CAMERA_Y_EMA_ALPHA = 0.008
-CAMERA_Y_HUBER_DELTA_M = 0.10
-CAMERA_Y_OVERRIDE_MIN_S = 2.0
-CAMERA_Y_DISENGAGE_SETTLE_S = 1.5
+CAMERA_Y_HUBER_DELTA_M = 0.08
+CAMERA_Y_DISENGAGE_SETTLE_S = 2.0
 
 CALIB_SHIFT_RESET_RAD = 0.020  # ~1.15 deg physical remount detection
 SAVE_MIN_INTERVAL_S = 30.0
@@ -396,7 +396,9 @@ class MountGeometryLearner:
         changed = True
 
     # 2. Lateral radar-to-camera alignment: dy = (-model_y) - raw_radar_y_rel = a + b * (d - D0)
-    if 10.0 <= raw_radar_d_rel <= 50.0 and abs(steering_angle_deg) <= 3.5 and abs(yaw_rate) <= 0.008:
+    # Require tight straight-road gating (|yaw| <= 0.004 rad/s, |steer| <= 2.0 deg, d <= 45 m)
+    # so curve foreshortening (0.5 * d^2 * kappa) cannot bias y0 into the clamp.
+    if 10.0 <= raw_radar_d_rel <= 45.0 and abs(steering_angle_deg) <= 2.0 and abs(yaw_rate) <= 0.004:
       dy = (-float(model_y)) - float(raw_radar_y_rel)
       if abs(dy) <= RAW_DY_MAX_M:
         # Huber-clamp measurement around current prediction once warmed up
@@ -441,41 +443,37 @@ class MountGeometryLearner:
     left_blinker: bool, right_blinker: bool, lane_change_active: bool,
     left_y: float, right_y: float, left_prob: float, right_prob: float,
     left_std: float, right_std: float, steering_pressed: bool = False,
+    heading_drift_m: float = 0.0,
   ) -> None:
-    """Learn lateral camera mount offset during open-loop straight human driving.
+    """Learn lateral camera mount offset strictly during clean disengaged straight human driving.
 
-    Accepts disengaged straight driving (after a short settle window following any
-    disengagement so sudden takeover maneuvers do not bias the estimate) as well as
-    sustained manual steering override while AOL is enabled (LaneCentering is reset
-    during driver_override, preserving zero closed-loop feedback).
+    Never learns during engaged steering overrides (drivers override specifically to correct
+    drift or dodge trucks/shoulders, which systematically biases lane_mid and creates false
+    off-center estimates on dead-centered mirror mounts). Requires parallel lane travel and
+    multi-minute consistency (2 s min sample interval, IQR <= 12 cm).
     """
     if not self.enabled or not _finite(now_s):
       return
     now_f = float(now_s)
     if lat_active:
       self._last_lat_active_s = now_f
-      if not steering_pressed:
-        self._override_start_s = None
-        return
-      if self._override_start_s is None or (now_f - self._last_override_seen_s) > 0.75:
-        self._override_start_s = now_f
-      self._last_override_seen_s = now_f
-      if (now_f - self._override_start_s) < CAMERA_Y_OVERRIDE_MIN_S:
-        return
-    else:
       self._override_start_s = None
-      if (now_f - self._last_lat_active_s) < CAMERA_Y_DISENGAGE_SETTLE_S:
-        return
+      return
+    self._override_start_s = None
+    if (now_f - self._last_lat_active_s) < CAMERA_Y_DISENGAGE_SETTLE_S:
+      return
     if left_blinker or right_blinker or lane_change_active:
       return
-    vals = (now_s, v_ego, steering_angle_deg, yaw_rate, left_y, right_y, left_prob, right_prob, left_std, right_std)
+    vals = (now_s, v_ego, steering_angle_deg, yaw_rate, left_y, right_y, left_prob, right_prob, left_std, right_std, heading_drift_m)
     if not all(_finite(v) for v in vals):
       return
     if now_f - self._last_camera_y_s < CAMERA_Y_MIN_INTERVAL_S:
       return
-    if v_ego < 12.0 or abs(steering_angle_deg) > 3.0 or abs(yaw_rate) > 0.005:
+    if v_ego < 12.0 or abs(steering_angle_deg) > 2.5 or abs(yaw_rate) > 0.004:
       return
-    if left_prob < 0.80 or right_prob < 0.80 or left_std > 0.25 or right_std > 0.25:
+    if left_prob < 0.88 or right_prob < 0.88 or left_std > 0.18 or right_std > 0.18:
+      return
+    if abs(float(heading_drift_m)) > CAMERA_Y_MAX_HEADING_DRIFT_M:
       return
     width = float(right_y) - float(left_y)
     if not (MIN_LANE_WIDTH_M <= width <= MAX_LANE_WIDTH_M):

@@ -73,7 +73,8 @@ _CD6_LOW_SPEED_VEFF_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 14.5)
 _CD6_LOW_SPEED_VEFF_VAL = (0.0, 5.5, 10.5, 13.5, 14.8, 14.8, 14.5)
 _GAIN_SPEED_BP = (13.5, 26.82)
 _CD6_CURV_BP = (0.0007, 0.0025, 0.006)
-_CD6_MID_CURV_BP = (0.0025, 0.0015)  # city keeps 0.0025 (99% lock-in); highway reaches 1.05x by 0.0015 sweepers
+_CD6_LOW_CURV_BP = (0.0007, 0.00035)  # city keeps 0.0007; highway ramps gently above 0.00035 so LC & sweepers track ~1.0x
+_CD6_MID_CURV_BP = (0.0025, 0.0015)   # city keeps 0.0025 (99% lock-in); highway reaches 1.05x by 0.0015 sweepers
 _STD_CURV_BP = (0.0007, 0.001)
 _SOFT_ROC_SPEED_BP = (9.0, 10.0, 15.0, 25.0)
 _SOFT_ROC_VALS = (0.055, 0.055, 0.0425, 0.009)
@@ -690,12 +691,13 @@ class StarPilotFordController:
         v_ego, _GAIN_SPEED_BP,
         ((1.34 * self.low_speed_curv_factor), (1.08 * self.high_speed_curv_factor))
       )
+      cd6_low_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _CD6_LOW_CURV_BP)
       cd6_mid_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _CD6_MID_CURV_BP)
-      if _kappa_for_gain <= 0.0007:
+      if _kappa_for_gain <= cd6_low_bp:
         self.curvature_factor = self.low_gain_calc
       elif _kappa_for_gain <= cd6_mid_bp:
         self.curvature_factor = (
-          self.low_gain_calc + (self.mid_gain_calc - self.low_gain_calc) * ((_kappa_for_gain - 0.0007) / (cd6_mid_bp - 0.0007))
+          self.low_gain_calc + (self.mid_gain_calc - self.low_gain_calc) * ((_kappa_for_gain - cd6_low_bp) / (cd6_mid_bp - cd6_low_bp))
         )
       elif _kappa_for_gain < 0.006:
         self.curvature_factor = (

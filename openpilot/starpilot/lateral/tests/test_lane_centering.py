@@ -1303,7 +1303,8 @@ class TestUniversalCurbGuard(unittest.TestCase):
     self.assertGreater(res.correction, 0.0)
 
   def test_both_lines_tapers_outward_curve_fight_near_road_edge(self):
-    # Right curve (+0.0016/m) with nearby left edge (-2.8 m, std=0.5 m): do not fight curve entry outward.
+    # Right curve (+0.0016/m) with nearby left edge (-2.8 m, std=0.5 m) and no inside encroachment:
+    # do not fight curve entry outward toward the close edge.
     controller = LaneCenteringController()
     for tick in range(25):
       m = model(left=-1.75, right=1.35)
@@ -1318,6 +1319,27 @@ class TestUniversalCurbGuard(unittest.TestCase):
         model_sample_id=1_000_000_000 + tick * 50_000_000, elapsed_seconds=0.05,
       ))
     self.assertEqual(res.correction, 0.0)
+
+  def test_both_lines_fights_inside_corner_cutting_with_clear_outside_room(self):
+    # Reproduces Drive 16 seg 6 left curve (-1.74/km) where car cuts inside left line (-0.95 m)
+    # while both painted lines are visible and outside edge has clear room (2.60-3.20 m):
+    # Lane Centering MUST push outward back toward lane center instead of allowing corner cutting.
+    for right_edge in (3.20, 2.60):
+      with self.subTest(right_edge=right_edge):
+        controller = LaneCenteringController()
+        for tick in range(25):
+          m = model(left=-0.95, right=1.80)
+          m.init('roadEdges', 2)
+          m.roadEdgeStds = [0.75, 0.65]
+          for edge, y in zip(m.roadEdges, (-4.2, right_edge), strict=True):
+            edge.x = XS
+            edge.y = [y] * len(XS)
+          res = controller.update(observation(
+            m.as_reader(), base_curvature=-0.0017, measured_curvature=-0.0015,
+            speed_mps=18.5, lateral_delay_s=0.42,
+            model_sample_id=1_000_000_000 + tick * 50_000_000, elapsed_seconds=0.05,
+          ))
+        self.assertGreater(res.correction, 0.0)
 
   def test_single_line_sharp_curve_never_pushes_outward_into_curb(self):
     # Reproduces 31 mph sharp left curve (-4.8/km) where car hugs inside left line (-0.86 m)

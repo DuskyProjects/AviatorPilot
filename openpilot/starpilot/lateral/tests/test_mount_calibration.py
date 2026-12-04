@@ -8,6 +8,7 @@ import unittest
 from openpilot.starpilot.lateral.mount_calibration import (
   CALIB_SHIFT_RESET_RAD,
   CAMERA_Y_FULL_SAMPLES,
+  CAMERA_Y_MIN_INTERVAL_S,
   CAMERA_Y_WARMUP_SAMPLES,
   DEFAULT_RADAR_TO_CAMERA_M,
   DX_FULL_SAMPLES,
@@ -136,7 +137,7 @@ class TestMountCalibration(unittest.TestCase):
     # centered car sees left_y = -1.88, right_y = +1.72  =>  lane_mid = -0.08  =>  camera_y_offset = +0.08
     t = 300.0
     for i in range(CAMERA_Y_FULL_SAMPLES + 10):
-      t += 0.6
+      t += CAMERA_Y_MIN_INTERVAL_S + 0.1
       jitter = 0.01 * math.sin(i * 0.3)
       learner.observe_straight_lanes(
         now_s=t, lat_active=False, v_ego=25.0, steering_angle_deg=0.2, yaw_rate=0.001,
@@ -154,8 +155,8 @@ class TestMountCalibration(unittest.TestCase):
     learner = MountGeometryLearner(fingerprint='TEST_CAR', path=self.path, async_save=False)
     t = 0.0
     for i in range(CAMERA_Y_WARMUP_SAMPLES + 20):
-      t += 0.6
-      # Alternating +-0.28 m weaving -> IQR > 0.22 m -> must refuse to commit
+      t += CAMERA_Y_MIN_INTERVAL_S + 0.1
+      # Alternating +-0.28 m weaving -> IQR > 0.12 m -> must refuse to commit
       mid = 0.28 if (i % 2 == 0) else -0.28
       learner.observe_straight_lanes(
         now_s=t, lat_active=False, v_ego=22.0, steering_angle_deg=0.0, yaw_rate=0.0,
@@ -208,25 +209,42 @@ class TestMountCalibration(unittest.TestCase):
     self.assertEqual(learner.geometry.radar_to_camera_samples, 0)
     self.assertFalse(learner.maybe_save(force=True))
 
-  def test_warmup_buffers_persist_across_restarts_and_aol_override_learns(self):
+  def test_warmup_buffers_persist_across_restarts_and_overrides_never_poison_camera_offset(self):
     from openpilot.starpilot.lateral.mount_calibration import (
       reset_saved_geometry, snapshot_geometry,
     )
     learner1 = MountGeometryLearner(fingerprint='HONDA_CIVIC', vin='VIN_CIVIC',
                                     path=self.path, async_save=False)
-    # Accumulate 20 samples via sustained manual override (AOL active)
+    # Engaged manual steering overrides MUST NEVER poison camera_y_offset_m (drivers override to
+    # correct drift or move away from trucks, which creates false off-center mount readings).
     t = 10.0
-    for _ in range(6):  # 2.5 s warm-up streak so override_min_s (2.0 s) is satisfied
-      t += 0.5
+    for _ in range(30):
+      t += CAMERA_Y_MIN_INTERVAL_S + 0.1
       learner1.observe_straight_lanes(
         now_s=t, lat_active=True, steering_pressed=True, v_ego=22.0, steering_angle_deg=0.1, yaw_rate=0.001,
         left_blinker=False, right_blinker=False, lane_change_active=False,
-        left_y=-1.86, right_y=1.74, left_prob=0.95, right_prob=0.95, left_std=0.08, right_std=0.08,
+        left_y=-1.60, right_y=2.00, left_prob=0.95, right_prob=0.95, left_std=0.08, right_std=0.08,
       )
-    for _ in range(18):
-      t += 0.6
+    self.assertEqual(learner1.geometry.camera_y_samples, 0)
+    self.assertAlmostEqual(learner1.geometry.effective_camera_y_offset_m, 0.0)
+
+    # Angled lane crossing (heading_drift_m > 0.15 m) MUST also be rejected
+    t += 5.0
+    for _ in range(10):
+      t += CAMERA_Y_MIN_INTERVAL_S + 0.1
       learner1.observe_straight_lanes(
-        now_s=t, lat_active=True, steering_pressed=True, v_ego=22.0, steering_angle_deg=0.1, yaw_rate=0.001,
+        now_s=t, lat_active=False, v_ego=22.0, steering_angle_deg=0.1, yaw_rate=0.001,
+        left_blinker=False, right_blinker=False, lane_change_active=False,
+        left_y=-1.86, right_y=1.74, left_prob=0.95, right_prob=0.95, left_std=0.08, right_std=0.08,
+        heading_drift_m=0.25,
+      )
+    self.assertEqual(learner1.geometry.camera_y_samples, 0)
+
+    # Accumulate 18 clean disengaged samples, persist partial warmup buffer across restart
+    for _ in range(18):
+      t += CAMERA_Y_MIN_INTERVAL_S + 0.1
+      learner1.observe_straight_lanes(
+        now_s=t, lat_active=False, v_ego=22.0, steering_angle_deg=0.1, yaw_rate=0.001,
         left_blinker=False, right_blinker=False, lane_change_active=False,
         left_y=-1.86, right_y=1.74, left_prob=0.95, right_prob=0.95, left_std=0.08, right_std=0.08,
       )
@@ -236,9 +254,9 @@ class TestMountCalibration(unittest.TestCase):
     # Restart on next drive: warmup buffer restores cleanly and finishes warmup instead of resetting to 1
     learner2 = MountGeometryLearner(fingerprint='HONDA_CIVIC', vin='VIN_CIVIC',
                                     path=self.path, async_save=False)
-    t = 100.0
+    t = 1000.0
     for _ in range(CAMERA_Y_FULL_SAMPLES):
-      t += 0.6
+      t += CAMERA_Y_MIN_INTERVAL_S + 0.1
       learner2.observe_straight_lanes(
         now_s=t, lat_active=False, v_ego=22.0, steering_angle_deg=0.1, yaw_rate=0.001,
         left_blinker=False, right_blinker=False, lane_change_active=False,

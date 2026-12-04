@@ -49,10 +49,12 @@ CURB_EDGE_MAX_STD = 1.20
 CURB_SINGLE_LINE_EDGE_M = 2.45
 CURB_SINGLE_LINE_CURVE_EDGE_M = 3.60
 CURB_SINGLE_LINE_CURVE_MIN = 0.00025
-CURB_BOTH_LINE_EDGE_M = 3.40
+CURB_BOTH_LINE_EDGE_M = 2.90
 CURB_BOTH_LINE_CURVE_START = 0.0007
 CURB_BOTH_LINE_CURVE_FULL = 0.0014
 CURB_VISIBLE_LINE_SAFE_M = 1.15
+CURB_BOTH_LINE_ENCROACH_MIN_EDGE_M = 2.25
+CURB_BOTH_LINE_ENCROACH_SAME_LINE_M = 1.45
 CURB_ESCAPE_MAX_CURV = 0.0010
 
 
@@ -308,18 +310,30 @@ def _limit_curb_push(model: Any, base: float, correction: float, speed: float, s
     if min_edge_gap >= CURB_SINGLE_LINE_CURVE_EDGE_M:
       return correction
 
-    # Safety escape: on straights / gentle curves (< 1.0/km), if the car is actually encroaching
-    # on the opposite visible painted line, keep the line-avoidance correction active.
-    # Never bypass curb protection during a sharp curve where outward push drives toward the curb.
+    # Safety escape: if the car is actually encroaching on the opposite visible painted line,
+    # keep the line-avoidance correction active:
+    # - In single-line mode, restrict escape to straights / gentle curves (< 1.0/km) so sharp curves
+    #   never push blindly toward an unlined curb.
+    # - In both-lines mode (both painted lane boundaries validated), allow anti-corner-cutting even
+    #   in curves whenever the car is encroaching on the inside line while the outside painted line
+    #   and outside road edge still retain clear room.
     opp_idx = 1 if push_right else 2
-    if abs(base) < CURB_ESCAPE_MAX_CURV and len(model.laneLines) > opp_idx and len(model.laneLineProbs) > opp_idx:
+    same_idx = 2 if push_right else 1
+    if len(model.laneLines) > max(opp_idx, same_idx) and len(model.laneLineProbs) > max(opp_idx, same_idx):
       opp_prob = _finite_number(model.laneLineProbs[opp_idx])
       if opp_prob is not None and opp_prob >= MIN_LANE_PROB:
         opp_path = _path(model.laneLines[opp_idx])
         if opp_path is not None:
           opp_near = _at(opp_path, max(0.0, float(opp_path[0][0])))
           if opp_near is not None and (-sign) * opp_near < CURB_VISIBLE_LINE_SAFE_M:
-            return correction
+            if abs(base) < CURB_ESCAPE_MAX_CURV:
+              return correction
+            if single_side is None and min_edge_gap >= CURB_BOTH_LINE_ENCROACH_MIN_EDGE_M:
+              same_prob = _finite_number(model.laneLineProbs[same_idx])
+              same_path = _path(model.laneLines[same_idx]) if (same_prob is not None and same_prob >= MIN_LANE_PROB) else None
+              same_near = _at(same_path, max(0.0, float(same_path[0][0]))) if same_path is not None else None
+              if same_near is not None and sign * same_near >= CURB_BOTH_LINE_ENCROACH_SAME_LINE_M:
+                return correction
 
     # Case A: single-line mode pushing toward the unlined/curbed side.
     if single_side is not None and edge_index != single_side:

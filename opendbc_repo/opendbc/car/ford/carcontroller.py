@@ -9,7 +9,7 @@ from opendbc.car.ford.aol import qualified as qualified_aol
 from opendbc.car.ford.stock_cruise import FordStockCruiseButton, qualified as stock_switch_qualified
 from opendbc.car.ford.aol import profile_word
 from opendbc.car.ford.values import (
-  CarControllerParams, FordFlags, CAR, FORD_ANGLE_CARS, FORD_CANFD_CARS, FORD_CD6_CARS, FORD_NEXTEER_T3T6_CD6_CARS,
+  CarControllerParams, FordFlags, CAR, FORD_ANGLE_CARS, FORD_CANFD_CARS, FORD_CD6_CARS, FORD_EV_CARS, FORD_NEXTEER_T3T6_CD6_CARS,
 )
 
 FORD_10SPEED_ICE_CARS = FORD_CD6_CARS | frozenset({
@@ -53,6 +53,21 @@ def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *
   creep_accel = np.interp(accel, [0., 0.2], [creep_accel, 0.])
   accel -= creep_accel
   return float(accel)
+
+
+def apply_ford_ice_rpm_shift_guard(gas: float, engine_rpm: float, v_ego: float, car_fingerprint: str) -> float:
+  """Prevent Ford ICE automatic transmissions from hanging in a low gear near redline under OP long.
+
+  Below ~49 mph (22 m/s), normal shifts complete well below 3,200 RPM. If engine RPM climbs past
+  3,500 RPM under positive ACC propulsion demand, smoothly taper AccPrpl_A_Rq toward 0.25 m/s^2 by
+  4,200 RPM so the PCM/TCM always receives a clean torque-lift upshift opportunity.
+  """
+  if car_fingerprint in FORD_EV_CARS or gas <= 0.25 or v_ego >= 22.0 or not math.isfinite(engine_rpm):
+    return float(gas)
+  if engine_rpm <= 3500.0:
+    return float(gas)
+  rpm_cap = float(np.interp(engine_rpm, [3500.0, 4200.0], [CarControllerParams.ACCEL_MAX, 0.25]))
+  return float(min(gas, rpm_cap))
 
 
 def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: float, car_fingerprint: str,
@@ -230,8 +245,11 @@ class CarController(CarControllerBase):
           fcw=fcw_alert or CS.out.stockFcw or CS.out.stockAeb,
         )
 
-      accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, ACCEL_MAX_TAKEOFF))
-      gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, ACCEL_MAX_TAKEOFF))
+      accel_max = ACCEL_MAX_TAKEOFF if self.CP.carFingerprint in FORD_EV_CARS else CarControllerParams.ACCEL_MAX
+      accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, accel_max))
+      gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, accel_max))
+      if CC.longActive:
+        gas = apply_ford_ice_rpm_shift_guard(gas, getattr(CS, "engine_rpm", 0.0), CS.out.vEgo, self.CP.carFingerprint)
 
       # Both gas and accel are in m/s^2, accel is used solely for braking
       if not CC.longActive or gas < CarControllerParams.MIN_GAS:

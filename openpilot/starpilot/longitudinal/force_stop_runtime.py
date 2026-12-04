@@ -268,9 +268,15 @@ class ForceStopRuntime:
                                             len(model.velocity.x) == len(model.position.x) and
                                             math.isfinite(model.velocity.x[-1])))
       distance_enabled = distance_braking_eligible(cp)
-      kona_handoff = distance_enabled and kona_eligible(cp)
-      tune = replace(vehicle_tune(str(cp.carFingerprint)), distance_control=distance_enabled and not kona_handoff,
-                     distance_handoff=kona_handoff)
+      # Preserve full-approach distance_control strictly for sealed Hyundai profiles (Ioniq 6 / Ioniq 5 PE).
+      # All other eligible OP-long vehicles (Kona, Ford, Honda, Toyota, GM, etc.) use smooth distance_handoff
+      # so MPC + model handle the 90 m -> 10 m approach without early brake slams, and distance_target
+      # takes over at the final stop-line handoff.
+      sealed_distance_control = str(cp.carFingerprint) in ('HYUNDAI_IONIQ_6', 'HYUNDAI_IONIQ_5_PE')
+      handoff_mode = distance_enabled and not sealed_distance_control
+      tune = replace(vehicle_tune(str(cp.carFingerprint)),
+                     distance_control=distance_enabled and sealed_distance_control,
+                     distance_handoff=handoff_mode)
       offset_ft = self.offset
       model_stop = frame.light or (self.policy.forcing and self.policy.from_light)
       if (offset_ft == 0 and cp.carFingerprint == GM.CHEVROLET_BOLT_ACC_2022_2023 and is_bolt_euv_longitudinal(cp) and

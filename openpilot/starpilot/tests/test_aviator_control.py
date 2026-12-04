@@ -378,7 +378,9 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     from openpilot.starpilot.longitudinal.force_stop_braking import eligible
 
     for fp_name in ("LINCOLN_AVIATOR_MK2", "FORD_EXPLORER_MK6"):
-      self.assertTrue(vehicle_tune(fp_name).distance_control)
+      tune = vehicle_tune(fp_name)
+      self.assertFalse(tune.distance_control)
+      self.assertTrue(tune.distance_handoff)
       cp = SimpleNamespace(
         carFingerprint=fp_name, openpilotLongitudinalControl=True,
         passive=False, dashcamOnly=False, notCar=False, longitudinalActuatorDelay=0.15,
@@ -507,13 +509,33 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     from opendbc.car.ford.values import CAR, CarControllerParams
     from openpilot.common.pid import PIDController
 
-    # 1. Ford faster_takeoffs ceiling stays 3.5 below 5 m/s, tapers to 2.0 by 10 m/s, and holds 0.2 near set speed
-    cp = SimpleNamespace(carFingerprint=CAR.LINCOLN_AVIATOR_MK2)
-    self.assertEqual(CarInterface.get_pid_accel_limits(cp, 0.0, 20.0, faster_takeoffs=True)[1], 3.5)
-    self.assertEqual(CarInterface.get_pid_accel_limits(cp, 5.0, 20.0, faster_takeoffs=True)[1], 3.5)
-    self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp, 10.0, 20.0, faster_takeoffs=True)[1],
-                           CarControllerParams.ACCEL_MAX, places=4)
-    self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp, 19.6, 20.0, faster_takeoffs=True)[1], 0.2, places=4)
+    # 1. Ford ICE automatics (Aviator, F-150) stay capped at CarControllerParams.ACCEL_MAX (2.0 m/s^2)
+    #    even with faster_takeoffs=True so the 10R60/10R80 never enters WOT 1st-gear shift-hold;
+    #    single-speed Ford EVs (Mach-E, Lightning) retain the 3.5 -> 2.0 takeoff taper.
+    for ice_fp in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_F_150_MK14):
+      cp_ice = SimpleNamespace(carFingerprint=ice_fp)
+      self.assertEqual(CarInterface.get_pid_accel_limits(cp_ice, 0.0, 20.0, faster_takeoffs=True)[1],
+                       CarControllerParams.ACCEL_MAX)
+      self.assertEqual(CarInterface.get_pid_accel_limits(cp_ice, 5.0, 20.0, faster_takeoffs=True)[1],
+                       CarControllerParams.ACCEL_MAX)
+      self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp_ice, 19.6, 20.0, faster_takeoffs=True)[1], 0.2, places=4)
+    for ev_fp in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1):
+      cp_ev = SimpleNamespace(carFingerprint=ev_fp)
+      self.assertEqual(CarInterface.get_pid_accel_limits(cp_ev, 0.0, 20.0, faster_takeoffs=True)[1], 3.5)
+      self.assertEqual(CarInterface.get_pid_accel_limits(cp_ev, 5.0, 20.0, faster_takeoffs=True)[1], 3.5)
+      self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp_ev, 10.0, 20.0, faster_takeoffs=True)[1],
+                             CarControllerParams.ACCEL_MAX, places=4)
+      self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp_ev, 19.6, 20.0, faster_takeoffs=True)[1], 0.2, places=4)
+
+    # 1b. Hardware RPM shift-hold failsafe: leaves normal shifts (<= 3500 RPM), EVs, and highway (>= 22 m/s)
+    #     untouched, and feathers AccPrpl_A_Rq down to 0.25 m/s^2 by 4200 RPM on low/mid-speed ICE holds.
+    from opendbc.car.ford.carcontroller import apply_ford_ice_rpm_shift_guard
+    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 2800.0, 10.0, CAR.LINCOLN_AVIATOR_MK2), 1.8, places=4)
+    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 3500.0, 10.0, CAR.LINCOLN_AVIATOR_MK2), 1.8, places=4)
+    self.assertLess(apply_ford_ice_rpm_shift_guard(1.8, 3900.0, 12.0, CAR.LINCOLN_AVIATOR_MK2), 1.1)
+    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4500.0, 13.0, CAR.LINCOLN_AVIATOR_MK2), 0.25, places=4)
+    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4500.0, 25.0, CAR.LINCOLN_AVIATOR_MK2), 1.8, places=4)
+    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4500.0, 12.0, CAR.FORD_MUSTANG_MACH_E_MK1), 1.8, places=4)
 
     # 2. PIDController must never trap stale positive integrator above a dynamically lowered pos_limit
     pid = PIDController(0.0, ([22.0, 32.0], [0.35, 0.48]), pos_limit=3.5, neg_limit=-3.5, rate=100)
@@ -662,7 +684,8 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     self.assertEqual([round(v, 3) for v in cp_f150.longitudinalTuning.kiV], [0.35, 0.48])
 
     for name in ("FORD_F_150_MK14", "FORD_F_150_LIGHTNING_MK1", "FORD_MUSTANG_MACH_E_MK1"):
-      self.assertTrue(vehicle_tune(name).distance_control, name)
+      self.assertTrue(vehicle_tune(name).distance_handoff, name)
+      self.assertFalse(vehicle_tune(name).distance_control, name)
 
     # 2. Gentle 10R80 rolling creep on F-150; EVs skip rolling creep while holding at standstill
     self.assertAlmostEqual(apply_creep_compensation(-0.01, 0.80, CAR.FORD_F_150_MK14, standstill=False, stopping=False), -0.17, places=2)
@@ -954,8 +977,10 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
       return ctrl.curvature_factor
 
-    # Dead straight at 66 mph stays strictly at calm ANGLE_GAIN_LINCOLN_AVIATOR[0] (0.90x) low_gain_calc
-    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.0005), 0.90, places=3)
+    # Dead straight at 66 mph (<= 0.00035 rad/m) stays at calibrated ANGLE_GAIN_LINCOLN_AVIATOR[0] (0.96x)
+    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.00025), 0.96, places=3)
+    # Highway lane-centering / gentle sweeper band (0.0005 rad/m) begins ramping smoothly above 0.96x
+    self.assertGreater(eval_gain(cp_av, 29.5, 0.0005), 0.965)
     # Gentle 66 mph highway sweeper (0.0015 rad/m) reaches full 1.05x mid_gain_calc
     self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.0015), 1.05, places=3)
     # City speed (<= 13.5 m/s) preserves exact 0.0025 mid knee (1.0 -> 1.20)

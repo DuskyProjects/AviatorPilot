@@ -7,6 +7,7 @@ import numpy as np
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
+from opendbc.car.ford.values import FORD_EV_CARS
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.starpilot.longitudinal.lead_takeoff_preferences import MAX_ACCEL as TAKEOFF_ACCEL_MAX
 from openpilot.common.constants import CV
@@ -74,9 +75,9 @@ _A_TOTAL_MAX_BP = [20., 40.]
 _TAKEOFF_TOTAL_BP = [0., 5., 10., 20., 40.]
 _TAKEOFF_TOTAL_MAX = [3.5, 3.5, 3.5, 1.7, 3.2]
 
-def get_max_accel(v_ego, faster_takeoffs=False):
+def get_max_accel(v_ego, faster_takeoffs=False, takeoff_max=TAKEOFF_ACCEL_MAX):
   max_accel = np.interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS)
-  return np.interp(v_ego, [5., 10.], [TAKEOFF_ACCEL_MAX, max_accel]) if faster_takeoffs else max_accel
+  return np.interp(v_ego, [5., 10.], [takeoff_max, max_accel]) if faster_takeoffs else max_accel
 
 def get_coast_accel(pitch):
   return np.sin(pitch) * -5.65 - 0.3  # fitted from data using xx/projects/allow_throttle/compute_coast_accel.py
@@ -85,9 +86,10 @@ def get_cruise_accel(e2e, v_cruise, v_ego, a_cruise_prev, angle_steers, CP, dt, 
                      profile: AppliedProfile | None = None,
                      base_brake_floor: float = A_CRUISE_MIN, selected_acceleration_max: float | None = None, faster_takeoffs: bool = False,
                      *, a_target_prev: float | None = None, ease_slc_braking: bool = False,
-                     speed_step: bool = False, downhill_error: float | None = None, gentle_settle: bool = False):
-  ceiling = TAKEOFF_ACCEL_MAX if faster_takeoffs else ACCEL_MAX
-  max_accel = ceiling if e2e else get_max_accel(v_ego, faster_takeoffs)
+                     speed_step: bool = False, downhill_error: float | None = None, gentle_settle: bool = False,
+                     takeoff_max: float = TAKEOFF_ACCEL_MAX):
+  ceiling = takeoff_max if faster_takeoffs else ACCEL_MAX
+  max_accel = ceiling if e2e else get_max_accel(v_ego, faster_takeoffs, takeoff_max=takeoff_max)
   if selected_acceleration_max is not None and not e2e:
     max_accel = selected_acceleration_max
   if profile is not None:
@@ -161,8 +163,12 @@ class LongitudinalPlanner:
     self.ioniq6_throttle_gate_enabled = ioniq6_long_eligible(CP)
     self.force_stop_distance_braking = distance_braking_eligible(CP)
     self.kona_distance_handoff = self.force_stop_distance_braking and kona_eligible(CP)
+    self.distance_handoff_only = (self.force_stop_distance_braking and
+                                  str(CP.carFingerprint) not in ('HYUNDAI_IONIQ_6', 'HYUNDAI_IONIQ_5_PE'))
     self.cd6_distance_braking = (self.force_stop_distance_braking and
                                  str(CP.carFingerprint) in ('LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6'))
+    self.ford_ice_accel_cap = (getattr(CP, 'brand', '') == 'ford' and
+                               str(CP.carFingerprint) not in FORD_EV_CARS)
     self.lane_change_gap = LaneChangeGap()
     self.experimental_release = ExperimentalRelease()
     self.lead_approach = LeadApproach(dt, CP.longitudinalActuatorDelay)
@@ -218,7 +224,7 @@ class LongitudinalPlanner:
     model_y_turn_takeoff = self.CP.carFingerprint == 'TESLA_MODEL_Y' and (
       sm['carState'].leftBlinker or sm['carState'].rightBlinker)
     faster_takeoffs = bool(faster_lead_takeoff and not model_y_no_lead_takeoff and not model_y_turn_takeoff)
-    accel_ceiling = TAKEOFF_ACCEL_MAX if faster_takeoffs else ACCEL_MAX
+    accel_ceiling = (ACCEL_MAX if self.ford_ice_accel_cap else TAKEOFF_ACCEL_MAX) if faster_takeoffs else ACCEL_MAX
     if self.max_accel_override is not None:
       accel_ceiling = min(accel_ceiling, self.max_accel_override)
     sample_now_ns = self.clock_ns() if now_ns is None else now_ns
@@ -547,10 +553,12 @@ class LongitudinalPlanner:
     self.a_cruise = get_cruise_accel(sm['selfdriveState'].experimentalMode, v_cruise, v_ego,
                                      cruise_seed, steer_angle_without_offset, self.CP, self.dt,
                                      accel_coast, self.allow_throttle, cruise_profile,
-                                     base_brake_floor=global_floor, selected_acceleration_max=selected_acceleration, faster_takeoffs=faster_takeoffs,
+                                     base_brake_floor=global_floor, selected_acceleration_max=selected_acceleration,
+                                     faster_takeoffs=faster_takeoffs,
                                      a_target_prev=self.output_a_target,
                                      ease_slc_braking=v_cruise == ceiling.effective_mps and not relevant_lead, speed_step=speed_step,
-                                     downhill_error=downhill_error, gentle_settle=gentle_settle)
+                                     downhill_error=downhill_error, gentle_settle=gentle_settle,
+                                     takeoff_max=accel_ceiling)
     if self.button_cruise is not None:
       button_target = self.button_cruise.sample(
         sm, now_ns=sample_now_ns, drive_id=drive_id, target_speed=v_cruise,
@@ -616,10 +624,13 @@ class LongitudinalPlanner:
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
     if (self.force_stop_distance_braking and self.force_stop_plan.forcing and self.force_stop_plan.obstacle_m is not None and
-        (not self.kona_distance_handoff or self.force_stop_plan.should_stop)):
+        (not self.distance_handoff_only or self.force_stop_plan.should_stop)):
       use_existing_brake = not self.ioniq6_throttle_gate_enabled and str(self.CP.carFingerprint) != 'HYUNDAI_IONIQ_5_PE'
       stop_target = distance_target(v_ego, sm['carState'].aEgo, self.force_stop_plan.obstacle_m, action_t,
                                     existing_brake=use_existing_brake)
+      if self.distance_handoff_only and stop_target > -2.2 and not self.fcw:
+        # Smooth non-emergency handoff onset so final stop-line braking never steps down abruptly.
+        stop_target = max(stop_target, min(a_prev, 0.0) - 1.8 * self.dt)
       candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
       # Universal radar queue pull-up: when slowly closing right behind a radar-confirmed
@@ -675,7 +686,7 @@ class LongitudinalPlanner:
       force_stop=self.force_stop_plan.forcing, traffic_mode=traffic_mode, accel_min=ACCEL_MIN)
     if faster_lead_takeoff:
       # Dom takeoff bypasses the standstill cruise slew, never its final bounds.
-      takeoff_max = accel_ceiling if sm['selfdriveState'].experimentalMode else get_max_accel(v_ego, faster_takeoffs)
+      takeoff_max = accel_ceiling if sm['selfdriveState'].experimentalMode else get_max_accel(v_ego, faster_takeoffs, takeoff_max=accel_ceiling)
       if selected_acceleration is not None and not sm['selfdriveState'].experimentalMode:
         takeoff_max = selected_acceleration
       if cruise_profile is not None:

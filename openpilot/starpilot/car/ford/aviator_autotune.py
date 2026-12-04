@@ -130,7 +130,7 @@ SPECS: dict[str, ParamSpec] = {
     default=1.5,          # 100% on StarPilot Galaxy Lane Centering Strength (0.015 per 1%)
     ui_min=0.5,
     ui_max=3.0,
-    auto_min=1.05,        # 70% floor (never weaken centering below 70% into corner clipping)
+    auto_min=1.20,        # 80% floor (never starve highway/curve centering into right-drift or corner cutting)
     auto_max=1.95,        # 130% ceiling
     step=0.015,           # exact 1% step grid anchored at 0.0 (feature_settings_owner.py)
     max_update=0.075,     # max 5% step per event
@@ -183,7 +183,7 @@ LANE_PINGPONG_STEP_DOWN = -0.075   # -5% on Galaxy Lane Centering Strength
 LANE_DROPOUT_GRACE_S = 1.5         # hold reversal history across brief dashed-line dropouts
 LANE_DRIFT_ERR_M = 0.15            # persistent >= 15 cm off-center on one side
 LANE_DRIFT_DEADBAND_M = 0.08
-LANE_DRIFT_HOLD_S = 6.0            # sustained 6 s clean drift with zero ping-pong
+LANE_DRIFT_HOLD_S = 4.5            # sustained 4.5 s clean drift with zero ping-pong
 LANE_DRIFT_STEP_UP = 0.045         # +3% on Galaxy Lane Centering Strength
 
 

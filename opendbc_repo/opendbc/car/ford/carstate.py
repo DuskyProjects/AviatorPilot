@@ -54,6 +54,7 @@ class CarState(CarStateBase):
     self.la_hands_off = False          # 0x3CC LaHandsOff_B_Actl
     self.tja_hands_on_conf = False     # 0x3CC TjaHandsOnCnfdnc_B_Est
     self.pinion_checksum_valid = True
+    self.engine_rpm = 0.0              # 0x204 EngVehicleSpThrottle EngAout_N_Actl
 
   def get_car_gps(self):
     return self.car_gps_tracker.get()
@@ -81,8 +82,11 @@ class CarState(CarStateBase):
     ret.yawRate = cp.vl["Yaw_Data_FD1"]["VehYaw_W_Actl"]
     ret.standstill = cp.vl["DesiredTorqBrk"]["VehStop_D_Stat"] == 1
 
-    # gas pedal
-    ret.gasPressed = cp.vl["EngVehicleSpThrottle"]["ApedPos_Pc_ActlArb"] / 100. > 1e-6
+    # gas pedal & engine RPM (0x204 EngVehicleSpThrottle)
+    eng_throttle = cp.vl["EngVehicleSpThrottle"]
+    ret.gasPressed = eng_throttle["ApedPos_Pc_ActlArb"] / 100. > 1e-6
+    rpm_val = eng_throttle.get("EngAout_N_Actl", 0.0)
+    self.engine_rpm = float(rpm_val) if math.isfinite(rpm_val) else 0.0
 
     # brake pedal
     ret.brakePressed = cp.vl["EngBrakeData"]["BpedDrvAppl_D_Actl"] == 2

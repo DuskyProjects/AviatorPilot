@@ -432,6 +432,13 @@ class RadarD:
         rl = md.laneLines[2]
         if len(ll.y) > 0 and len(rl.y) > 0:
           lc_active = str(md.meta.laneChangeState) not in ('off', '0')
+          mid0 = 0.5 * (float(ll.y[0]) + float(rl.y[0]))
+          heading_drift = 0.0
+          ll_x = getattr(ll, 'x', ())
+          rl_x = getattr(rl, 'x', ())
+          if len(ll_x) >= 6 and len(rl_x) >= 6 and len(ll.y) >= 6 and len(rl.y) >= 6:
+            mid10 = 0.5 * (float(np.interp(10.0, ll_x, ll.y)) + float(np.interp(10.0, rl_x, rl.y)))
+            heading_drift = mid10 - mid0
           learner.observe_straight_lanes(
             now_s=time.monotonic(),
             lat_active=bool(sm['carControl'].latActive),
@@ -448,6 +455,7 @@ class RadarD:
             right_prob=float(md.laneLineProbs[2]),
             left_std=float(md.laneLineStds[1]),
             right_std=float(md.laneLineStds[2]),
+            heading_drift_m=heading_drift,
           )
       learner.maybe_save()
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):

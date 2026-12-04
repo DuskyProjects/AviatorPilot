@@ -42,13 +42,16 @@ class StopTune:
 
 
 def vehicle_tune(fingerprint: str) -> StopTune:
+  if fingerprint in ('HYUNDAI_IONIQ_6', 'HYUNDAI_IONIQ_5_PE'):
+    return StopTune(distance_control=True)
   if fingerprint in (
-    'HYUNDAI_IONIQ_6', 'HYUNDAI_IONIQ_5_PE',
     'LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6',
     'FORD_F_150_MK14', 'FORD_F_150_LIGHTNING_MK1', 'FORD_MUSTANG_MACH_E_MK1',
     'FORD_EXPEDITION_MK4', 'LINCOLN_NAVIGATOR_MK4', 'FORD_RANGER_MK2', 'FORD_ESCAPE_MK4_5',
   ):
-    return StopTune(distance_control=True)
+    # Use distance_handoff (MPC + model own smooth far approach; distance_target finishes
+    # the final stop handoff cleanly without slamming brakes 90+ m before the light).
+    return StopTune(distance_handoff=True)
   if fingerprint == 'TOYOTA_CAMRY_TSS2':
     return StopTune(handoff_m=4.5, distance_bias_m=6.0)
   if fingerprint == 'HYUNDAI_ELANTRA_2021':

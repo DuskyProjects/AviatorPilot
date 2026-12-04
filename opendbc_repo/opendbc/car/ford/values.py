@@ -397,5 +397,10 @@ FORD_NEXTEER_T3T6_CD6_CARS = frozenset({
   CAR.LINCOLN_NAVIGATOR_MK4,
   CAR.FORD_RANGER_MK2,
 })
+# All-electric single-speed Ford platforms (no automatic transmission shift schedule).
+FORD_EV_CARS = frozenset({
+  CAR.FORD_MUSTANG_MACH_E_MK1,
+  CAR.FORD_F_150_LIGHTNING_MK1,
+})
 # All angle/curvature-steering Ford & Lincoln platforms (0x3D3 / 0x3D6), explicitly excluding LKA_STEERING (Transit MK5).
 FORD_ANGLE_CARS = frozenset(car for car in CAR if not (int(car.config.flags) & int(FordFlags.LKA_STEERING)))
