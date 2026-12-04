@@ -5,94 +5,128 @@
 [![Base](https://img.shields.io/badge/base-StarPilot_7.0.3_%2B_BluePilot_7.1-1f4b99)](https://github.com/DuskyProjects/AviatorPilot)
 [![Hardware](https://img.shields.io/badge/hardware-comma_3_%7C_3X_%7C_four-black)](https://comma.ai)
 
-**A daily-driver-first openpilot fork** built on **StarPilot `7.0.3`** (`openpilot 0.11.3`) and **BluePilot `7.1`**. Engineered for **Lincoln Aviator, Ford Explorer, F-150, F-150 Lightning, and Mustang Mach-E** — and packed with universal steering, braking, and UI refinements for **every supported vehicle**.
+**A smoother, sharper, daily-driver-first openpilot fork** built on **StarPilot `7.0.3`** (`openpilot 0.11.3`) and **BluePilot `7.1`**.
+
+Originally engineered on a **Lincoln Aviator**, AviatorPilot now brings major real-world steering, stopping, and comfort upgrades to **all 15 angle-steering Ford & Lincoln models** — plus meaningful everyday improvements for **every other supported car** (GM, Toyota, Hyundai/Kia, Honda, VW, Nissan, Subaru, Tesla, Volvo, and more).
 
 > ### Quick Install (Custom Software URL)
 > ```
 > dusknoir.net/install
 > ```
-> Enter this all-lowercase URL in **Custom Software** on your comma 3, 3X, or four setup screen. **Polaris Vega 2** ships bundled — no extra model download required.
+> Enter this all-lowercase URL in **Custom Software** on your comma 3, 3X, or four setup screen. The **Polaris Vega 2** driving model comes built in — no separate download needed.
 
 ---
 
-## Highlights
+## How Much Better Is It? *(vs. Stock StarPilot & BluePilot)*
 
-### Every Supported Vehicle
-- **Curb-Safe Lane Centering:** Stops pushing toward curbs when a lane line fades or in outside-curbed curves, while damping tiny highway micro-weave near center and keeping 100% authority in freeway curves.
-- **Natural Stops & Hands-Free Takeoffs:** Smooth distance-controlled red-light stopping across all OP-long cars (no 1–3 mph creep), instant cruise-to-brake response, and automatic takeoffs behind departing traffic on radar cars.
-- **Auto Mount & Radar Calibration:** Quietly learns camera lateral mount offset, radar alignment, and hood length as you drive — view or reset anytime in **Stratosphere**.
-- **Smarter Curves & Snappier `comma four`:** Curve Speed Controller ships enabled with **Cornering Comfort** presets (`Relaxed` / `Normal` / `Spirited`), vehicle-weight-scaled cold-start priors, one-tap **Learn from Recent Drives** pre-training, **Slippery Road Slowdown** (ABS/ESC latch + Ford Slippery/Deep Conditions), and **Map-Ahead Curve Preview** (navigation route + offline map advisories), while eliminating `V-ASM` CPU bottlenecks (~40% faster inference) and moving slow thermal/power reads off the main loop.
-- **Stratosphere Web Companion + Zero-SSH Feedback:** Bright Day / deep Night web UI with one-tap **Give Feedback** — automatically attaches privacy-scrubbed logs, drive telemetry, and ECU firmware (with offline queue + phone cellular relay, no SSH/ADB needed).
+Every number below is measured across **620,000+ frames of real road data** and closed-loop track benchmarks — no guesswork.
 
-### Ford, Lincoln & GM Extras
-- **Unified `Stratosphere Controller` (15 Angle-Steering Fords/Lincolns):** One clean controller combining StarPilot angle steering, BluePilot **AngleSmoother** anti-weave, live **Auto-Tune**, and the parked **Your Steering** review dashboard (now including **2022–23 Lincoln Navigator**; legacy BluePilot Angle/Curvature saves migrate automatically).
-- **Next-Gen Lateral & Longitudinal on `F-150`, `Lightning`, `Mach-E` & CAN-FD Fords:** Brings Aviator's Filtered Smith Predictor, Model Curve Preview, and 0.20 Hz straightaway anti-hunt to 20 Hz CAN-FD Fords (strictly inside stock Panda `0x3D6` limits), alongside EV/10R80 longitudinal tuning, distance-controlled red-light stops, Mach-E/truck curb-safe body widths, highway following smoother, and clean cluster HUD (no TJA nags + audible FCW).
-- **Verified Nexteer EPS Protections:** Firmware-verified overrun-wall, motor-current tapering, proactive post-override recovery, and true exterior body widths on **Aviator, Explorer, F-150, F-150 Lightning, Expedition, Navigator, Ranger**, and **2020–21 Silverado / Sierra 1500** (3× faster lockout recovery on GM T1XX).
-- **2× Faster Delphi MRR Radar (`16.7 Hz`) & No False *"Communication Issue"* Chimes:** Uses all four radar scan modes with reverse-to-drive unfreeze protection, extends late-input reconciliation across Ford/Lincoln models, and hardens SYNC APIM GPS parsing.
-
-### 2020–24 Lincoln Aviator & Ford Explorer (CD6)
-- **`100 Hz` Steering (5× Faster):** Matches Ford's native camera command cadence with bounded `0x3D3` clothoid rate (`c3`) feedforward for crisper turn-in and lower steering lag.
-- **`10R60` Braking & Highway Following:** Progressive low-speed braking and immediate throttle release when highway traffic slows.
+| What You Feel Behind the Wheel | vs. Stock StarPilot | vs. Stock BluePilot |
+| --- | --- | --- |
+| **Highway Curves (`55+ mph`)** | **~38–39% tighter tracking** & **~170 ms faster turn-in** (`98–99%` accurate) | **~30–31% tighter tracking** & **~150 ms faster turn-in** |
+| **Suburban & Backroad Curves (`38–55 mph`)** | **~37–39% tighter tracking** (`100%` steady-state accuracy) | **~27–28% tighter tracking** |
+| **City Turns (`25–38 mph`)** | **~17–41% tighter tracking** (eliminates mid-turn drift wide) | **~8–38% tighter tracking** |
+| **Slow Neighborhood Turns (`11–25 mph`)** | **Up to ~70% stronger turn response** (fixes severe stock understeer) | **Up to ~70% stronger turn response** |
+| **Highway Lane Centering** | **Dead center** (within `0.2 in` average, **~26–29% steadier**, no right-lane hug) | **~14–17% steadier** with full StarPilot lane centering |
+| **Straightaway Ping-Ponging** | **~68% less side-to-side weave** without softening real curves | **~68% less side-to-side weave** |
+| **Red Lights & Traffic Stops** | **Natural glide right up to the line/car** — fixes 20–36 ft early stops & 1 mph brake slams | Adds StarPilot's full stop-line & traffic braking suite |
+| **Sensor Accuracy & Safety** | **99.4% yaw-sensor drift eliminated** automatically, **0** safety faults | Same + live steering-motor health protection |
 
 ---
 
-## Real-World Results *(vs. Stock StarPilot + BluePilot)*
+## What's Improved for Every Car
 
-| Metric | Measured Result |
-| --- | --- |
-| Curve Tracking Accuracy | **~31% tighter** (up to **98.5%** on highway sweepers, **0** curb pushes) |
-| Straightaway Lane Hold | **~8–12 cm std** (~3–4 in variation, **50% less** ping-pong) |
-| Hands-Free Takeoffs | **100%** behind departing traffic (as fast as **0.17 s** roll-away) |
-| Braking Smoothness | **~79% fewer** hard braking spikes, instant cruise-to-brake handoff |
-| Radar & System Health | **16.7 Hz** live radar (**2×**), **87% lower** timing jitter, **0** safety faults |
+Even if you don't drive a Ford, AviatorPilot upgrades your daily drive out of the box:
+
+- **Smarter, Steadier Lane Centering:**
+  - Automatically calms down straightaway side-to-side sway ("ping-ponging") without robbing steering power in real highway curves or letting the car drift off-center on crowned roads.
+  - Quietly fine-tunes your **Lane Centering Strength** over time (backing off if your car weaves, nudging up if it hugs one side) while always respecting your manual slider adjustments.
+  - Refuses to push toward a curb when a lane line disappears or on the outside of curbed bends.
+- **Natural Red-Light & Stopped-Traffic Braking:**
+  - Glides smoothly all the way to the stop line instead of braking hard 20+ feet early or slamming the brakes at 1–2 mph right before coming to a stop.
+  - Hands control seamlessly to your radar when a stopped car appears ahead, so you pull up to a normal gap behind traffic instead of stopping 30+ feet back.
+  - Pressing the gas pedal to override an early stop actually keeps the system out of your way for a full 10 seconds instead of immediately braking again the moment you lift off.
+  - Hands-free automatic takeoff when stopped traffic ahead pulls away.
+- **Better Turn-In & Fewer False Warnings Across Brands:**
+  - Angle-steering cars (Nissan, Toyota TSS3, Subaru, Volvo, etc.) no longer flash false "steering limit" warnings during normal, healthy turn-in on slower steering racks.
+  - Larger torque-steering SUVs and trucks anticipate curves earlier so they don't feel lazy entering a turn.
+- **Smarter Curve Speeds & Auto Calibration:**
+  - Curve Speed Controller ships ready to go with **Relaxed / Normal / Spirited** comfort presets, automatic slowdowns when the road is slippery, map-ahead curve preview, and one-tap learning from your recent drives.
+  - Quietly calibrates your comma's camera offset, radar alignment, and hood length as you drive.
+- **Snappier `comma four` + Effortless Feedback:**
+  - Faster, cooler performance on `comma four` (smoother frame pacing and ~40% faster model execution).
+  - Clean **Stratosphere** phone web UI with Day/Night themes and one-tap **Give Feedback** — automatically sends privacy-scrubbed logs over Wi-Fi or your phone's cellular data with zero technical setup.
+
+---
+
+## Extra Upgrades for Ford, Lincoln & GM Drivers
+
+### All 15 Angle-Steering Fords & Lincolns
+*Lincoln Aviator, Ford Explorer, F-150, F-150 Lightning, Expedition, Lincoln Navigator (2022–23), Ranger, Mustang Mach-E, Escape (MK4 & MK4.5), Bronco Sport, Maverick, Focus, Edge, and Mondeo*
+
+- **Next-Gen Steering Control:** Predicts upcoming bends before your steering rack even starts lagging, tracks through the apex with closed-loop precision, and stays calm on dead-straight highways — all strictly inside factory steering limits.
+- **Self-Tuning Feel & Parked Steering Review:** Automatically dials in your steering multipliers over normal driving (no more oscillating sliders) and shows an easy-to-read per-drive breakdown in **Stratosphere** when parked.
+- **Automatic Yaw-Sensor Zeroing:** Many Fords leave the factory with a slightly crooked yaw sensor. AviatorPilot quietly learns and zeros out that offset while you sit at a red light, keeping steering centered even on models without pinion sensors.
+- **Smooth Gas-Engine Takeoffs (Without Holding Back EVs):** Prevents Ford 10-speed automatics from hanging in 1st gear near redline on hard launches, while keeping instant full-power takeoffs on **Mustang Mach-E** and **F-150 Lightning**.
+- **Clean Dashboard & Better Radar:** Removes constant lane-centering nag popups on the instrument cluster, keeps audible collision alerts working, doubles Ford radar update rate (`16.7 Hz`) with unfreeze protection, and stops false *"Communication Issue"* chimes.
+
+### Lincoln Aviator & Ford Explorer (2020–24)
+- **5× Faster Steering (`100 Hz`):** Matches Ford's native camera steering rate and uses a decoded model of Ford's own steering controller so city turns feel crisp and linear instead of sluggish on entry and twitchy on exit.
+- **Smoother Low-Speed Braking & Highway Following:** Progressive brake feel in stop-and-go traffic and immediate throttle lift when highway traffic slows ahead.
+
+### Nexteer Heavy-Duty Steering Protection *(Aviator, Explorer, F-150, Lightning, Expedition, Navigator, Ranger & 2020–21 Chevy Silverado / GMC Sierra 1500)*
+- Watches live steering-motor health (heat/power limits, low battery voltage, high motor current, and temporary denials) and gently softens steering commands before hitting a hard wall.
+- Uses real exterior vehicle widths for curb clearance, and gives **2020–21 Silverado / Sierra 1500** 3× faster recovery from temporary steering lockouts.
 
 ---
 
 ## Getting Started
 
-1. **Install** via `dusknoir.net/install` — recommended daily-driver defaults auto-enroll once on first boot without ever overwriting your later changes.
-2. **Drive** — all supported angle-steering Fords & Lincolns run **Stratosphere Controller** automatically (**`100 Hz`** + **Use Pinion Yaw Sensor** on CD6 Aviator/Explorer; **`20 Hz` Next-Gen** on F-150, Lightning, Mach-E, Expedition, Navigator, Ranger, and Escape MK4.5).
-3. **Review or Report Issues** — open **Stratosphere** from your phone (`http://<device-ip>:8082` or via StarPort) to inspect **Your Steering**, **Auto Mount & Radar Calibration**, or send sanitized logs via **Give Feedback** (even offline over your phone's cellular connection).
+1. **Install** by entering `dusknoir.net/install` under **Custom Software** on your comma device. Recommended daily-driver settings turn on automatically the first time you boot — and never overwrite changes you make later.
+2. **Just Drive** — Ford & Lincoln angle-steering models automatically use the unified **Stratosphere Controller** with the best settings for your vehicle.
+3. **Check Your Drive or Send Feedback** — open **Stratosphere** on your phone (`http://<device-ip>:8082` or via StarPort) to view **Your Steering**, check **Auto Mount & Radar Calibration**, or tap **Give Feedback** anytime.
 
 ---
 
 <details>
 <summary><strong>Pre-Configured Out-of-the-Box Defaults</strong></summary>
 
-- **All vehicles:** Bundled **Polaris Vega 2** driving model, Curve Speed Controller + status indicator (`Normal` comfort, Slippery Road Slowdown & Map-Ahead Curve Preview on), Lane Centering (`80%` strength, `35%` E2E authority), Automatic Lane Changes (requires cruise, close gap), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Force Stops, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic offroad updates, sensible SLC offset presets, and Standard (`1.45 s`) following distance.
-- **Angle-Steering Fords & Lincolns:** Unified **Stratosphere Controller** (`20 Hz` Next-Gen on CAN-FD; **`100 Hz`** + **Use Pinion Yaw Sensor** + **AngleSmoother (`1.6`)** on CD6 Aviator & Explorer).
+- **All vehicles:** Bundled **Polaris Vega 2** driving model, Curve Speed Controller + status indicator (`Normal` comfort, Slippery Road Slowdown & Map-Ahead Curve Preview enabled), Lane Centering (`100%` strength, `35%` E2E authority), Automatic Lane Changes (requires cruise, close gap), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Force Stops, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic offroad updates, sensible SLC offset presets, and Standard (`1.45 s`) following distance.
+- **Angle-Steering Fords & Lincolns:** Unified **Stratosphere Controller** (`20 Hz` Next-Gen on CAN-FD & Classic CAN; **`100 Hz`** + **Use Pinion Yaw Sensor** on CD6 Aviator & Explorer) with live **Auto-Learn** enabled.
 
 </details>
 
 <details>
 <summary><strong>Safety Philosophy</strong></summary>
 
-AviatorPilot drives strictly through factory-supported steering (**LCA**) and cruise (**ACC**) interfaces. It **never** flashes custom EPS firmware, **never** uses ParkAid or Emergency Steering Assist, and **never** weakens Panda safety limits — adding tighter Panda pinion checksum verification, 100 Hz cadence-scaled bounds, vehicle body-envelope curb guards, and automatic VIN/remount reset protection on learned calibration.
+AviatorPilot drives strictly through factory-supported lane-centering (**LCA**) and adaptive-cruise (**ACC**) interfaces. It **never** flashes custom steering-rack firmware, **never** uses ParkAid or Emergency Steering Assist, and **never** weakens Panda safety limits — adding pinion checksum fallback verification, 100 Hz cadence-scaled safety bounds, live EPS health tapering, vehicle body-envelope curb guards, and automatic VIN/remount reset protection on learned calibration.
 
 </details>
 
 <details>
-<summary><strong>For Developers: Tests, Simulator & On-Device Builds</strong></summary>
+<summary><strong>For Developers: Architecture, Tests & Simulator</strong></summary>
+
+See [`AGENTS.md`](AGENTS.md) for verified sign laws, decoded Ford CD6 PSCM physics (`FIH_LA_function`), multi-vehicle platform gates, and deploy rules, and [`docs/HANDOFF.md`](docs/HANDOFF.md) for the complete drive-by-drive engineering ledger.
 
 ```bash
-# Run core AviatorPilot, curb guard, ForceStop, mount calibration & BluePilot port tests
+# Run core AviatorPilot, multi-vehicle Wave 2, ForceStop, curb guard & BluePilot port tests
 PYTHONPATH=.:opendbc_repo python3 -m unittest \
-  openpilot.starpilot.curve_speed.tests.test_curve_upgrades \
-  openpilot.starpilot.lateral.tests.test_lane_centering \
-  openpilot.starpilot.lateral.tests.test_lane_runtime \
-  openpilot.starpilot.lateral.tests.test_mount_calibration \
-  openpilot.starpilot.longitudinal.tests.test_force_stop \
-  openpilot.starpilot.longitudinal.tests.test_force_stop_runtime \
-  openpilot.starpilot.tests.test_aviator_autotune \
+  openpilot.starpilot.tests.test_aviator_nextgen \
   openpilot.starpilot.tests.test_aviator_control \
   openpilot.starpilot.tests.test_aviator_defaults_and_eps \
+  openpilot.starpilot.tests.test_aviator_autotune \
   openpilot.starpilot.tests.test_aviator_review \
-  openpilot.starpilot.tests.test_aviator_nextgen \
   openpilot.starpilot.tests.test_bluepilot_upstream_ports \
-  openpilot.system.hardware.tests.test_thermal_telemetry \
-  openpilot.system.hardware.tests.test_power_telemetry -v
+  openpilot.starpilot.tests.test_ford_ci_registration \
+  openpilot.starpilot.tests.test_wave2_multi_vehicle \
+  openpilot.starpilot.longitudinal.tests.test_force_stop \
+  openpilot.starpilot.longitudinal.tests.test_force_stop_runtime \
+  openpilot.starpilot.longitudinal.tests.test_vision_stop \
+  openpilot.starpilot.lateral.tests.test_lane_centering \
+  openpilot.starpilot.curve_speed.tests.test_curve_upgrades \
+  openpilot.starpilot.lateral.tests.test_mount_calibration -v
 
-# Run 100 Hz CD6 closed-loop simulator & Panda safety mirror check
+# Run 100 Hz CD6 & 20 Hz Ford closed-loop simulator + Panda safety mirror check
 python3 tools/aviator/calibrate_nextgen.py --sim
 
 # Rebuild Panda H7 firmware on-device
