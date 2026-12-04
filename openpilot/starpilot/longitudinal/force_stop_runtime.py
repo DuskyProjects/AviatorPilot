@@ -179,7 +179,8 @@ class ForceStopRuntime:
       car, control, state, model = (sm[name] for name in ('carState', 'carControl', 'selfdriveState', 'modelV2'))
       if ((not self.enabled and not takeoff_enabled) or (takeoff_enabled and not self.takeoff_preferences_valid) or
           not identity[1] or any(identity[2:]) or drive_id <= 0 or not current or
-          not car.canValid or car.canTimeout or not (control.longActive or control.latActive) or
+          not car.canValid or car.canTimeout or
+          (not (control.longActive or control.latActive) and not (state.enabled and car.gasPressed and not car.brakePressed)) or
           sm['controlsState'].forceDecel or (traffic_mode is not False and not self.policy.forcing) or
           not 0 < model.timestampEof <= now_boot_ns or now_boot_ns - model.timestampEof > SOURCE_AGE_NS):
         self.reset()
@@ -240,9 +241,16 @@ class ForceStopRuntime:
       resume_requested = self.resume.consume(now_ns=now_ns, drive_id=drive_id, car_ns=int(sm.logMonoTime['carState']))
       # Keep model perception warm during AOL and a manual brake stop. Only
       # actual longitudinal ownership may produce a stop target or hold.
+      # When driver gas override drops longActive (99.9% of gas-override frames),
+      # preserve the 10 s override cooldown so ForceStop cannot immediately re-arm on pedal lift.
       if not control.longActive or not state.enabled or car.brakePressed:
+        gas_override = bool(car.gasPressed and state.enabled and not car.brakePressed)
+        was_active = bool(self.policy.forcing or self.policy.standstill_reason is not None)
+        preserved_until = (stamp + 10_000_000_000) if (gas_override and was_active) else self.policy.override_until_ns
         self.resume.reset()
         self.policy.reset()
+        if gas_override and preserved_until > stamp:
+          self.policy.override_until_ns = preserved_until
         self.plan = StopPlan()
         return self.plan
       vision_sign = self.vision_stop.observe_message(
@@ -268,15 +276,20 @@ class ForceStopRuntime:
                                             len(model.velocity.x) == len(model.position.x) and
                                             math.isfinite(model.velocity.x[-1])))
       distance_enabled = distance_braking_eligible(cp)
-      # Preserve full-approach distance_control strictly for sealed Hyundai profiles (Ioniq 6 / Ioniq 5 PE).
-      # All other eligible OP-long vehicles (Kona, Ford, Honda, Toyota, GM, etc.) use smooth distance_handoff
-      # so MPC + model handle the 90 m -> 10 m approach without early brake slams, and distance_target
-      # takes over at the final stop-line handoff.
+      # Preserve full-approach distance_control strictly for sealed Hyundai profiles (Ioniq 6 / Ioniq 5 PE),
+      # and preserve Kona's sealed distance_handoff behavior. All other OP-long vehicles (Ford, Honda,
+      # Toyota, GM, Subaru, VW, etc.) use smooth_handoff (moving preview tracking + STOP_RESERVE_M ceiling +
+      # 4.5 m handoff) so ForceStop stops smoothly at the line instead of 6+ m early.
+      base_tune = vehicle_tune(str(cp.carFingerprint))
       sealed_distance_control = str(cp.carFingerprint) in ('HYUNDAI_IONIQ_6', 'HYUNDAI_IONIQ_5_PE')
       handoff_mode = distance_enabled and not sealed_distance_control
-      tune = replace(vehicle_tune(str(cp.carFingerprint)),
+      smooth_handoff = handoff_mode and not kona_eligible(cp) and base_tune.distance_bias_m == 0.0
+      handoff_m = min(base_tune.handoff_m, 4.5) if smooth_handoff else base_tune.handoff_m
+      tune = replace(base_tune,
+                     handoff_m=handoff_m,
                      distance_control=distance_enabled and sealed_distance_control,
-                     distance_handoff=handoff_mode)
+                     distance_handoff=handoff_mode,
+                     smooth_handoff=smooth_handoff)
       offset_ft = self.offset
       model_stop = frame.light or (self.policy.forcing and self.policy.from_light)
       if (offset_ft == 0 and cp.carFingerprint == GM.CHEVROLET_BOLT_ACC_2022_2023 and is_bolt_euv_longitudinal(cp) and

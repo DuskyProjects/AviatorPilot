@@ -40,15 +40,16 @@ class StopTune:
   low_speed_hold_mps: float | None = None
   distance_control: bool = False
   distance_handoff: bool = False
+  smooth_handoff: bool = False
 
 
 def vehicle_tune(fingerprint: str) -> StopTune:
   if fingerprint in ('HYUNDAI_IONIQ_6', 'HYUNDAI_IONIQ_5_PE'):
     return StopTune(distance_control=True)
   if fingerprint in FORD_ANGLE_CARS:
-    # Use distance_handoff across all 15 angle-steering Ford/Lincoln models (MPC + model own smooth
-    # far approach; distance_target finishes the final stop handoff cleanly without early brake slams).
-    return StopTune(distance_handoff=True)
+    # Use smooth_handoff across all 15 angle-steering Ford/Lincoln models: preview tracking +
+    # STOP_RESERVE_M approach ceiling eliminate 6 m early stops while distance_target finishes the last 4.5 m.
+    return StopTune(handoff_m=4.5, distance_handoff=True, smooth_handoff=True)
   if fingerprint == 'TOYOTA_CAMRY_TSS2':
     return StopTune(handoff_m=4.5, distance_bias_m=6.0)
   if fingerprint == 'HYUNDAI_ELANTRA_2021':
@@ -135,6 +136,7 @@ class ForceStop:
     self.episode_ns = 0
     self.stop_requested = False
     self.preview_tracking = False
+    self.lead_yield_s = 0.0
     self.queue_sign_ns = 0
     self.queue_line = None
     self._clear_sign_estimate()
@@ -336,6 +338,21 @@ class ForceStop:
         self.light_clear_ns = 0
     else:
       self.light_clear_ns = 0
+    # Yield a light-only ForceStop to MPC lead0 if a confirmed in-lane lead near our stop line
+    # persists >= 0.5 s (avoids stopping 11 m short behind stopped queues while ignoring brief
+    # cross-traffic flickers and distant vehicles across an intersection).
+    lead_yield_ok = (not held and self.forcing and self.from_light and not self.sign_confirmed and
+                     not frame.standstill and not frame.sign and lead and
+                     frame.lead_distance_m <= self.distance + 14.0)
+    if lead_yield_ok:
+      self.lead_yield_s += dt
+      if self.lead_yield_s >= 0.5:
+        self.forcing = self.from_light = force = False
+        self.timer = 0
+        self.light_clear_ns = 0
+        self.lead_yield_s = 0.0
+    else:
+      self.lead_yield_s = 0.0
     if self.forcing and frame.standstill and not force:
       self.override_until_ns = now + 10_000_000_000
     if driver_release and force:
@@ -345,12 +362,13 @@ class ForceStop:
     approach = 0.0
     ceiling = None
     native_stop = False
+    preview_mode = tune.distance_control or tune.smooth_handoff
     if force and not overridden:
       if sign_path and not permitted:
         self.ranged_stop = True
       if self.entry_speed is None and not frame.standstill:
         self.entry_speed = speed
-        self.preview_tracking = tune.distance_control and frame.moving_preview
+        self.preview_tracking = preview_mode and frame.moving_preview
       self.forcing |= not frame.standstill or held
       if held:
         self.distance = 0
@@ -383,18 +401,19 @@ class ForceStop:
         if (self.ranged_stop and current_range is not None and math.isfinite(current_range) and current_range >= 0 and
             frame.vision_source_ns == self.vision_sample_ns and frame.sign):
           self.distance = min(self.distance, max(0., current_range))
-        if self.ranged_stop or tune.distance_control and self.stop_requested:
+        if self.ranged_stop or preview_mode and self.stop_requested:
           self.distance = min(self.distance, terminal_distance)
         effective = self.distance + offset + tune.distance_bias_m
         decel = SIGN_APPROACH_DECEL if frame.sign else MODEL_APPROACH_DECEL
         ceiling = math.sqrt(2 * decel * max(0, effective - tune.handoff_m))
         native_stop = ceiling <= .5
-        if tune.distance_control:
+        if preview_mode:
           ceiling = math.sqrt(2 * decel * max(0, effective - STOP_RESERVE_M))
     else:
       self.forcing = False
       self.entry_speed = None
       self.preview_tracking = False
+      self.lead_yield_s = 0.0
       self.sign_confirmed = False
       self.ranged_stop = False
       self._clear_standstill()
@@ -402,8 +421,9 @@ class ForceStop:
       if frame.light and permitted and not curved and not overridden:
         approach = horizon
         effective = approach + offset + tune.distance_bias_m
-        if effective > tune.handoff_m:
-          ceiling = math.sqrt(2 * MODEL_APPROACH_DECEL * (effective - tune.handoff_m))
+        reserve = STOP_RESERVE_M if preview_mode else tune.handoff_m
+        if effective > reserve:
+          ceiling = math.sqrt(2 * MODEL_APPROACH_DECEL * (effective - reserve))
     self.previously_enabled = frame.enabled
     self.stop_requested = bool(self.forcing and (self.stop_requested or native_stop))
     if self.forcing and not self.episode_ns:
@@ -418,7 +438,7 @@ class ForceStop:
     if tune.distance_control and self.forcing:
       obstacle = max(0.0,min(self.distance * .93 + offset + tune.distance_bias_m,
                              (self.distance + offset + tune.distance_bias_m) * .93))
-    should_stop = self.stop_requested if tune.distance_control else bool(self.forcing and ceiling is not None and ceiling <= .5)
+    should_stop = self.stop_requested if preview_mode else bool(self.forcing and ceiling is not None and ceiling <= .5)
     if tune.distance_handoff and should_stop and not frame.standstill:
       obstacle = max(0.0, self.distance * .93 + offset + tune.distance_bias_m)
     return StopPlan(now, ceiling, obstacle, self.forcing, should_stop,

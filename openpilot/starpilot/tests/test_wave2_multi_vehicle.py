@@ -335,6 +335,131 @@ class TestWave2MultiVehicle(unittest.TestCase):
       _, _, log_hi = lac_hi.update_standard(True, cs, vm, lp, False, k, False, lat_delay=0.50)
     self.assertGreater(log_hi.desiredLateralJerk, 0.15)
 
+  def test_d19_forcestop_smooth_handoff_lead_yield_gas_cooldown_and_creeping_cap(self):
+    import tempfile
+    from opendbc.car.ford.values import CAR as FORD_CAR
+    from opendbc.car.honda.interface import CarInterface as HondaInterface
+    from opendbc.car.honda.values import CAR as HONDA_CAR
+    from openpilot.common.params import Params
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.starpilot.longitudinal.force_stop import ForceStop, MODEL_APPROACH_DECEL, StopPlan, vehicle_tune
+    from openpilot.starpilot.longitudinal.force_stop_braking import STOP_RESERVE_M
+    from openpilot.starpilot.longitudinal.force_stop_runtime import ForceStopRuntime
+    from openpilot.starpilot.longitudinal.tests.test_force_stop import BASE, frame as stop_frame
+    from openpilot.starpilot.longitudinal.tests.test_force_stop_runtime import DRIVE, Frame as RuntimeFrame
+
+    # 1. Smooth handoff on Ford uses STOP_RESERVE_M ceiling + moving preview tracking (no 6 m early stop)
+    ford_tune = vehicle_tune(str(FORD_CAR.LINCOLN_AVIATOR_MK2))
+    self.assertTrue(ford_tune.distance_handoff and ford_tune.smooth_handoff)
+    self.assertAlmostEqual(ford_tune.handoff_m, 4.5)
+    fs = ForceStop()
+    for tick in range(40):
+      plan = fs.step(stop_frame(tick, speed_mps=8.0, horizon_m=27.0, moving_preview=True), ford_tune)
+    self.assertTrue(plan.forcing)
+    self.assertAlmostEqual(plan.tracked_distance_m, 27.0)
+    self.assertAlmostEqual(plan.speed_ceiling_mps, math.sqrt(2 * MODEL_APPROACH_DECEL * (27.0 - STOP_RESERVE_M)), places=5)
+    self.assertFalse(plan.should_stop)
+
+    # 2. Sustained close in-lane lead (>= 0.5 s, dRel <= d + 14 m) yields light-only ForceStop to MPC lead0,
+    #    while brief flicker (< 0.5 s), distant lead across intersection, and confirmed stop sign do NOT yield.
+    # 2a. Distant lead across intersection (d=27 m, lead=50 m > 27+14=41 m): stays committed!
+    for tick in range(40, 60):
+      plan = fs.step(stop_frame(tick, speed_mps=8.0, horizon_m=27.0, moving_preview=True,
+                                lead_present=True, lead_distance_m=50.0, lead_speed_mps=0.0), ford_tune)
+    self.assertTrue(plan.forcing)
+    # 2b. Confirmed close stopped lead (dRel=35 m <= 27+14=41 m) for 1 tick: stays committed (flicker safe)
+    plan_1tick = fs.step(stop_frame(60, speed_mps=8.0, horizon_m=27.0, moving_preview=True,
+                                    lead_present=True, lead_distance_m=35.0, lead_speed_mps=0.0), ford_tune)
+    self.assertTrue(plan_1tick.forcing)
+    # 2c. Sustained >= 0.5 s close stopped lead: yields cleanly to radar MPC!
+    for tick in range(61, 72):
+      plan = fs.step(stop_frame(tick, speed_mps=8.0, horizon_m=27.0, moving_preview=True,
+                                lead_present=True, lead_distance_m=35.0, lead_speed_mps=0.0), ford_tune)
+    self.assertFalse(plan.forcing)
+    # 2d. Confirmed stop sign NEVER yields to lead appearing!
+    fs_sign = ForceStop()
+    for tick in range(15):
+      fs_sign.step(stop_frame(tick, speed_mps=8.0, horizon_m=30.0, light=False, sign=True), ford_tune)
+    self.assertTrue(fs_sign.sign_confirmed)
+    for tick in range(15, 35):
+      p_sign = fs_sign.step(stop_frame(tick, speed_mps=8.0, horizon_m=25.0, light=False, sign=True,
+                                       lead_present=True, lead_distance_m=20.0, lead_speed_mps=0.0), ford_tune)
+    self.assertTrue(p_sign.forcing)
+
+    # 3. ForceStopRuntime preserves 10 s override cooldown when gasPressed drops longActive=False
+    with tempfile.TemporaryDirectory() as tmp:
+      params = Params(tmp)
+      params.put_bool("QOLLongitudinal", True, block=True)
+      params.put_bool("ForceStops", True, block=True)
+      cp = HondaInterface.get_non_essential_params(HONDA_CAR.HONDA_CIVIC)
+      rt = ForceStopRuntime(params)
+      for tick in range(40):
+        sm = RuntimeFrame(tick)
+        out = rt.sample(sm, cp, now_ns=sm.stamp + 1_000_000, now_boot_ns=sm.stamp + 2_001_000_000,
+                        drive_id=DRIVE, follow_seconds=1.45, traffic_mode=False)
+      self.assertTrue(out.forcing)
+      # Driver taps gas (drops longActive=False like Ford/most OP cars) for 5 ticks, then lifts
+      for tick in range(40, 45):
+        sm = RuntimeFrame(tick)
+        sm["carState"].gasPressed = True
+        sm["carControl"].longActive = False
+        out = rt.sample(sm, cp, now_ns=sm.stamp + 1_000_000, now_boot_ns=sm.stamp + 2_001_000_000,
+                        drive_id=DRIVE, follow_seconds=1.45, traffic_mode=False)
+        self.assertFalse(out.forcing)
+      # For 3 seconds after lifting gas, ForceStop MUST stay suppressed (10 s cooldown preserved!)
+      for tick in range(45, 105):
+        sm = RuntimeFrame(tick)
+        out = rt.sample(sm, cp, now_ns=sm.stamp + 1_000_000, now_boot_ns=sm.stamp + 2_001_000_000,
+                        drive_id=DRIVE, follow_seconds=1.45, traffic_mode=False)
+        self.assertFalse(out.forcing, f"ForceStop re-armed too early at tick {tick} after gas override!")
+
+      # 4. Creeping-speed distance_handoff_only cap: at 0.55 m/s (1.2 mph) & obstacle=0.1 m, never slam -3.5 m/s^2!
+      planner = LongitudinalPlanner(cp, init_v=0.55, init_a=-1.1)
+      sm_creep = RuntimeFrame(110, horizon=0.1)
+      sm_creep["carState"].vEgo = 0.55
+      sm_creep["carState"].aEgo = -1.1
+      sm_creep["modelV2"].action.desiredAcceleration = -0.5
+      planner.update(
+        sm_creep, now_ns=sm_creep.stamp + 1_000_000, drive_id=DRIVE,
+        force_stop_provider=lambda _f, s=sm_creep.stamp: StopPlan(s, 0.0, 0.1, True, True, 0.1, 0.0, 0.32),
+      )
+      self.assertGreaterEqual(planner.output_a_target, -1.6, f"Creeping slam detected: {planner.output_a_target}")
+
+      # 5. Sealed Kona distance_handoff (smooth_handoff=False) retains exact legacy ceiling/should_stop parity
+      from dataclasses import replace as dc_replace
+      k_legacy, k_cand = ForceStop(), ForceStop()
+      k_tune = vehicle_tune("HYUNDAI_KONA_EV_2ND_GEN")
+      for f_obj in (k_legacy, k_cand):
+        f_obj.forcing = True
+        f_obj.distance = f_obj.distance_cap = 6.2
+      sample = stop_frame(20, speed_mps=3.58, horizon_m=23.1, light=True)
+      p_leg = k_legacy.step(sample, k_tune)
+      p_cnd = k_cand.step(sample, dc_replace(k_tune, distance_handoff=True))
+      self.assertEqual(p_leg.should_stop, p_cnd.should_stop)
+      self.assertEqual(p_leg.tracked_distance_m, p_cnd.tracked_distance_m)
+      self.assertEqual(p_leg.speed_ceiling_mps, p_cnd.speed_ceiling_mps)
+
+  def test_d19_cd6_small_signal_lookahead_and_dc_removed_u3_damper(self):
+    from openpilot.starpilot.car.ford.starpilot_controller import (
+      _CD6_LOOKAHEAD_HI_M, _CD6_LOOKAHEAD_HI_T_S, _CD6_LOOKAHEAD_LO_M, _CD6_LOOKAHEAD_LO_T_S, _CD6_LOOKAHEAD_V_BP,
+    )
+    from openpilot.starpilot.lateral.lane_centering import LaneCenteringController
+
+    # CD6 straightaway M_lo stays below curve M_hi and tracks calibrated 0.83*v tail above 32 m/s
+    self.assertLess(_CD6_LOOKAHEAD_LO_T_S, 0.90)
+    self.assertAlmostEqual(_CD6_LOOKAHEAD_HI_T_S, 1.085, places=4)
+    self.assertAlmostEqual(_CD6_LOOKAHEAD_LO_M[-1], _CD6_LOOKAHEAD_V_BP[-1] * _CD6_LOOKAHEAD_LO_T_S, places=2)
+    for lo, hi in zip(_CD6_LOOKAHEAD_LO_M, _CD6_LOOKAHEAD_HI_M, strict=True):
+      self.assertLessEqual(lo, hi)
+
+    # U3 DC-removed ping-pong damper catches +-11 cm oscillation around a +5 cm road-crown offset
+    lc = LaneCenteringController()
+    for step in range(1800):
+      t = step * 0.01
+      lc._position_clock = t
+      intensity = lc._update_pingpong_intensity(0.05 + 0.11 * math.sin(2.0 * math.pi * 0.20 * t), speed=29.0, base=0.0001, dt=0.01)
+    self.assertGreater(intensity, 0.80)
+
 
 if __name__ == "__main__":
   unittest.main()

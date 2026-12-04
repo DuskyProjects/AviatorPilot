@@ -48,10 +48,9 @@ Ground truth was decoded empirically from **Drive 18** (`n = 264,401` clean 100 
 
 $$\kappa_{\text{PSCM}}(s) = \frac{1}{M_{\text{eff}}(v, |c_1|)} \cdot \frac{e^{-L s}}{\tau s + 1} \cdot c_1(s)$$
 
-1. **Pure-Pursuit Lookahead Half-Distance $M_{\text{eff}} = L_d / 2$:**
-   - **$v < 18\text{ m/s}$ (<40 mph):** **100% linear** in `c1` (`0.002..0.150 rad`) with a **flat lookahead floor $M_{\text{eff}} \approx 20.0\text{–}20.5\text{ m}$ ($L_d \approx 41\text{ m}$)** — **ZERO curvature cliff**.
-   - **$18\text{–}25\text{ m/s}$ (40–55 mph):** $M_{\text{eff}} \approx 22.5\text{–}25.0\text{ m}$.
-   - **$v \ge 29\text{ m/s}$ ($\ge 65\text{ mph}$):** **$0.98 \cdot v$** straight (`|kappa| <= 0.00035`) blending smoothly to **$1.085 \cdot v$** curves (`|kappa| >= 0.00120`), with **linear constant lookahead time above `32 m/s`** (never clamp at `32 m/s`!).
+1. **Pure-Pursuit Lookahead Half-Distance $M_{\text{eff}} = L_d / 2$ (Drive 18 + Drive 19, `n = 624,619` frames):**
+   - **On-center straightaways (`|kappa| <= 0.00040`):** Linear Ackermann regime is **12–19% shorter** than loaded curves: true $M_{\text{plant}} \approx 18.5\text{ m}$ (34 mph) $\to 19.6\text{ m}$ (41 mph) $\to 25.8\text{ m}$ (60 mph) $\to 26.6\text{ m}$ (70 mph). Set `_CD6_LOOKAHEAD_LO_M` to **`~0.94–0.95x` of $M_{\text{plant}}$** (`18.1 / 19.3 / 24.4 / 25.4 / 26.56 m`, tail **`0.83 * v`** above `32 m/s`) so 0.10–0.30 Hz AC gain stays `< 1.00x` (`0.93–0.97x`, zero ping-pong!) while preserving dead-center DC tracking (`+0.4 cm`).
+   - **Curves (`|kappa| >= 0.00120`):** Loaded tire slip gradient adds ~15–20%: **`20.5–20.8 m`** flat `< 40 mph` (zero curvature cliff!) $\to$ **`23.2–26.2 m`** (40–55 mph) $\to$ **`1.085 * v`** (`>= 65 mph`, linear constant-time tail above `32 m/s`, never clamp!).
 2. **Rack Dynamics (`0x3D3 -> 0x07E` pinion):**
    - Clean 1st-order FOPDT: **$L = 160\text{ ms}$, $\tau = 180\text{ ms}$ ($L + \tau = 340\text{ ms}$)** across 25–72 mph. 2nd-order adds only $\Delta R^2 = 0.0004$.
 3. **Tire Relaxation (`0x07E` pinion $\to$ unbiased `0x091` yaw):**
@@ -89,7 +88,8 @@ $$\kappa_{\text{PSCM}}(s) = \frac{1}{M_{\text{eff}}(v, |c_1|)} \cdot \frac{e^{-L
 - `FORD_PINION_WHEELBASE` & `CarSpecs` in `opendbc/car/ford/values.py` are row-locked to Panda C `ford_pinion_geometry` (`bluepilot_lateral/safety/ford.h`): never change Ford wheelbases/steerRatios in Python without synchronized Panda firmware updates.
 - `model_turn_assist_supported(CP)` is sealed to `HYUNDAI_IONIQ_6` (`test_turn_assist.py:160`); `ForceStopRuntime` already enables `distance_handoff=True` for standard openpilot-longitudinal vehicles (`test_force_stop_runtime.py:245`).
 - Universal cross-brand upgrades active across non-Ford vehicles:
-  - `LaneCenteringController` reversal-gated 0.20 Hz straightaway ping-pong damper (`>= 3/4` `±10 cm` reversals; `0.0` on curves & one-sided drift) + `UniversalLaneStrengthAutoTuner` (`openpilot/starpilot/lateral/lane_strength_autotune.py`, excluded on `FORD_ANGLE_CARS` to avoid double-ownership).
+  - `LaneCenteringController` reversal-gated 0.20 Hz straightaway ping-pong damper (`>= 3/4` `±9 cm` DC-removed AC reversals; `0.0` on curves & one-sided drift) + `UniversalLaneStrengthAutoTuner` (`openpilot/starpilot/lateral/lane_strength_autotune.py`, excluded on `FORD_ANGLE_CARS` to avoid double-ownership).
+  - `ForceStop` `smooth_handoff` across Ford and all non-sealed/non-Kona/non-Camry OP-long vehicles (`moving_preview` tracking, `STOP_RESERVE_M` approach ceiling, `4.5 m` handoff, sustained `>= 0.5 s` close in-lane lead yield `dRel <= d + 14 m`, 10 s gas-override cooldown preserved across `longActive=False`, creeping `< 2.5 m/s` kinetic decel cap in `longitudinal_planner.py`).
   - `LatControlAngle`: FOPDT delay-aligned saturation detection (`lat_delay`-aware, zero false turn-entry saturation alerts on Nissan/Toyota TSS3/Subaru/Volvo/etc.).
   - `LatControlTorque`: delay-scaled jerk lookahead (`clip(0.19, 0.55 * lat_delay, 0.35)`) — bit-for-bit `0.19 s` for `lat_delay <= 0.345 s`, timely turn-in FF for high-delay SUVs/trucks.
 
@@ -101,12 +101,14 @@ $$\kappa_{\text{PSCM}}(s) = \frac{1}{M_{\text{eff}}(v, |c_1|)} \cdot \frac{e^{-L
 2. **`opposing_tq` sign inversion** (`-delta_req * steeringTorque` instead of `+delta_req * steeringTorque`): throttled helping torque and ignored opposing torque. Test BOTH `+3.5` and `-3.5 Nm` for left and right turns.
 3. **`MountCalibration` sign & biased CAN yaw gate**: never bypass clean-highway straightaway gating or invert roll sign.
 4. **Smith Predictor ZOH 1-tick delay shift**: internal `y_delayed` MUST match a true ZOH FOPDT plant to `< 1e-12` at both `100 Hz` and `20 Hz`.
-5. **`AviatorPingPongDamper` false-firing starvation**: `peak_thresh=0.00008 / max_road_kappa=0.00045 / n_rev>=2` false-fired on 62% of highway straights and 45% of gentle curves, starving centering to `0.85x`. Keep thresholds `>= 0.00018 / <= 0.00030 / n_rev>=3,4` and keep regression test 4c.
+5. **`AviatorPingPongDamper` false-firing starvation vs under-damping**: `0.00008 / 0.00045 / n_rev>=2` false-fired on 62% of highway straights (starving centering); `0.00018 / 0.00030` missed 0.15–0.18 mrad/m straight weave (7.6% active on Drive 19 ping-pong segments). Keep at **`peak_thresh=0.00015 / max_road_kappa=0.00035 / n_rev>=3,4`** (`<= 0.3%` curve activity, `0.0` on 0.00014 ripples & 0.00040 curves — test 4c passes!).
 6. **Unfiltered `AviatorAngleAutoTuner` rack-LPF bias & `cmd_d` oscillation mismatch**: comparing unfiltered `cmd_d` against rack-LPF `measured` biased `gain_ratio` down 8–15% (17 writes/drive, `FordLowSpeedFactor_ang=1.09`), and passing `cmd_d` to `_observe_straight_oscillation` false-fired 4 `oscillation` cuts on a `1.00x` car. Always:
    - Pass transport dead-time `L` (`max(0.12, lagd - 0.27)` pinion; `max(0.15, lagd - 0.15)` yaw).
    - Filter `cmd_d -> cmd_f` via `RACK_LPF_TAU_S = 0.18 s`.
    - Pass `cmd_f` to **both** `_observe_gain_bucket` and `_observe_straight_oscillation`.
-7. **High-speed `_interp_1d` endpoint clamping (`v > 32 m/s`)**: clamping `lookahead_m` at 32 m/s starved curvature above 72 mph. Always scale linearly (`0.98*v` / `1.085*v`) above `32 m/s`.
+7. **High-speed `_interp_1d` endpoint clamping (`v > 32 m/s`)**: clamping `lookahead_m` at 32 m/s starved curvature above 72 mph. Always scale linearly (`0.83*v` straight / `1.085*v` curve) above `32 m/s`.
+8. **Over-hot CD6 straightaway `M_lo` (`0.98 * v`) causing 0.10–0.30 Hz ping-pong**: Drive 19 Bode analysis proved true on-center CD6 `M_plant` is 12–19% shorter than steady-curve `M_plant` (`19.6 m @ 41 mph`, `26.6 m @ 70 mph`); commanding `22.8 / 31.36 m` pushed straightaway AC gain to `1.12–1.16x` (`RMS 1.17–1.28x`), causing limit-cycle ping-ponging. Always verify straightaway 0.10–0.30 Hz Bode `|H(des->pin)| < 1.00x` (`0.93–0.97x`).
+9. **`ForceStop` early stops & creeping `-3.50 m/s²` slams**: Drive 19 exposed 4 compounding bugs: (a) `distance_handoff` lacked `preview_tracking` and subtracted `handoff_m=6.0 m` from approach `ceiling` (stopping 20+ ft short of `mdl_x`), (b) `force_stop_runtime.py:243` reset `override_until_ns` when `gasPressed` dropped `longActive=False` (99.9% of gas overrides), (c) committed `from_light` stops never yielded to sustained close radar leads (stopping 36 ft behind stopped cars), and (d) `distance_target` divided by `remaining=0.01 m` at 1.2 mph, bypassing the `-2.2` jerk guard to slam `-3.50 m/s²`. Keep all 4 guards intact and preserve sealed Ioniq 6 / Ioniq 5 PE / Kona / Camry / OTHER contracts.
 
 ---
 

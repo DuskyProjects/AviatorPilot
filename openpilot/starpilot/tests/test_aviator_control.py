@@ -992,24 +992,24 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
       return ctrl.curvature_factor
 
-    # Decoded Ford CD6 Pure-Pursuit Lookahead Inverse M_eff(v, |kappa|):
-    # - Highway straight at 66 mph (<= 0.00035 rad/m): ~28.98 m -> 0.982x v_ego
-    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.00025), 28.977 / 29.5, places=3)
+    # Decoded Ford CD6 Pure-Pursuit Lookahead Inverse M_eff(v, |kappa|) (Drive 18 + Drive 19 calibrated):
+    # - Highway straight at 66 mph (<= 0.00040 rad/m): ~25.59 m -> 0.868x v_ego (0.94-0.96x small-signal M_plant)
+    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.00025), 25.5933 / 29.5, places=3)
     # - Highway gentle sweeper (0.00075 rad/m): smoothly blends toward curve lookahead
     g_mid = eval_gain(cp_av, 29.5, 0.00075)
-    self.assertGreater(g_mid, 1.02)
-    self.assertLess(g_mid, 1.06)
+    self.assertGreater(g_mid, 0.94)
+    self.assertLess(g_mid, 1.00)
     # - Highway curve at 66 mph (>= 0.0012 rad/m): ~32.04 m -> 1.086x v_ego
     self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.0015), 32.037 / 29.5, places=3)
     # - High-speed Autobahn continuity (> 32 m/s): linear constant-time lookahead (no endpoint dropoff!)
-    self.assertAlmostEqual(eval_gain(cp_av, 38.0, 0.00020), 0.980, places=3)
+    self.assertAlmostEqual(eval_gain(cp_av, 38.0, 0.00020), 0.830, places=3)
     self.assertAlmostEqual(eval_gain(cp_av, 38.0, 0.00150), 1.085, places=3)
-    # - City speed (12.0 m/s): flat ~20.1-20.6 m lookahead across straight & curves (zero arbitrary cliff!)
+    # - City speed (12.0 m/s): calm ~17.9 m on-center -> ~20.6 m curve lookahead (smooth Ackermann->slip blend)
     g_city_str = eval_gain(cp_av, 12.0, 0.00020)
     g_city_crv = eval_gain(cp_av, 12.0, 0.00250)
-    self.assertAlmostEqual(g_city_str * 12.0, 20.07, delta=0.15)
+    self.assertAlmostEqual(g_city_str * 12.0, 17.91, delta=0.15)
     self.assertAlmostEqual(g_city_crv * 12.0, 20.61, delta=0.15)
-    self.assertLess(abs(g_city_crv - g_city_str), 0.06)
+    self.assertLess(abs(g_city_crv - g_city_str), 0.25)
     # Non-CD6 Next-Gen highway curve breakpoints:
     # - BOF (F-150 0.95/0.95) stays flat at 0.95 across straight & highway curves
     # - Mach-E (0.92/1.10) & C2/CD4 (Escape MK4 1.00/1.15) stay calm on straights (<=0.0005),

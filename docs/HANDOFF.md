@@ -29,7 +29,8 @@ Ultra-terse engineering handoff. Read [`AGENTS.md`](../AGENTS.md) first for sign
 | **12–14** | `8ec30e2629`..`56091d50b5` | Better highway feel, still subtle sweeper softness; Mach-E & autotune polish | Tuned highway lead pole & CD6 sweeper knee; added `OSC_UP_BLOCK_S` & 120 s persist throttle |
 | **15–16** | `864c2ccf44` | Ford ICE 1st-gear hang on takeoff; red-light early braking; highway right-drift; mount calibration | Raised Ford ICE takeoff `ACCEL_MAX=2.0 m/s²` (10R60 hang solved — confirmed 0 hangs in Drive 18); fixed Force-Stop & MountCalibration |
 | **17** | `475c53ab4a`..`e9a97ccc8d` | Much better overall, slow speeds best; user demanded multi-vehicle audit + triple-checking all math | Caught 4 real math bugs (`tau_pole > net_lead`, `opposing_tq` sign, Smith ZOH 1-tick shift, pinion-vs-yaw `0.13 s` Smith alignment); rolled Next-Gen out to all 15 angle Fords + multi-brand defaults |
-| **18** (`00000018--af7e9be8d5`, 59 min) | Running `e9a97ccc8d` | *"much better, but lags on turns and still focuses to right side of lane; slow speed doing best; took control 2nd half to offset left"* | **Full forensic decode of Ford CD6 `FIH_LA_function` ($R^2=0.973$, 264k frames)** exposed the final 3 root causes below — fixed cleanly in this release |
+| **18** (`00000018--af7e9be8d5`, 59 min) | Running `e9a97ccc8d` | *"much better, but lags on turns and still focuses to right side of lane; slow speed doing best; took control 2nd half to offset left"* | **Full forensic decode of Ford CD6 `FIH_LA_function` ($R^2=0.973$, 264k frames)**: deployed Lookahead Inverse, damper fix, FOPDT-LPF AutoTune (`e239174b1d`) + Wave 2 multi-vehicle upgrades (`f6160356e3`) |
+| **19** (`00000019--ba4c09d9c6`, 61 min) | Running `f6160356e3` | *"ping pongs and stopping way too early many times"* | **Confirmed massive wins:** right-drift 100% gone (`+0.4 cm` dead center!), city curve RMSE `-62%`, hwy curves `0.997x`, standstill yaw bias `-99.4%`, 0 faults. **Found & fixed 2 exact regressions:** (1) CD6 straightaway `M_lo` `+12–16%` over-gain (`1.12–1.16x` @ 0.10–0.30 Hz) + damper too high (`0.00018`); (2) 4 compounding `ForceStop` bugs (`handoff_m=6m` + no `preview_tracking`, gas override wiping 10 s cooldown on `longActive=False`, no sustained close-lead yield -> 36 ft short stops, `-3.50 m/s²` slam at 1.2 mph) |
 
 ---
 
@@ -85,10 +86,32 @@ All 3 root causes were proven quantitatively on Drive 18 (`d18.npz`, 351,874 100
 
 ---
 
-## 6. Drive 19 Verification Checklist
+## 6. Drive 19 Forensic Findings & Fixes (Current Release)
 
-After Drive 19, pull a compact `.npz` locally and verify:
-1. **City turn centroid lag (`des -> pin_k`):** drops from `+180 ms` toward `< 100 ms` with zero exit oversteer.
-2. **Highway straightaway centering & right-focus:** `car_pos` mean within `±5 cm` (hands-free without manual left tug); straightaway gain `>= 0.94x`; damper active `< 5%` on straights / `< 2%` on gentle curves.
-3. **AutoTune calm:** `/data/starpilot/aviator-autotune-history.jsonl` has `<= 3` writes for a clean drive, zero `oscillation` false-fires, zero `FordLowSpeedFactor_ang` upward creep.
-4. **Longitudinal:** Remains 0 1st-gear hangs, clean braking.
+**Confirmed Wins in Drive 19 (`f6160356e3` vs Drive 18 `e9a97ccc8d`, `n = 360,218` 100 Hz frames):**
+- **Right-of-lane drift 100% eliminated:** Highway straights `mean = +0.5 cm` (`p10 = -10.5`, `p90 = +10.2 cm`); Suburban `mean = +0.1 cm`; All straights `mean = +0.4 cm`.
+- **City curve RMSE cut `-62%`:** `1.199 -> 0.455` (`RMSE_fopdt 0.941 -> 0.488`); Low-speed RMSE `6.767 -> 4.970 (-27%)`; Highway curves `Gain_RMS = 0.997x`, `FordHighSpeedFactor_ang` held `1.00` (0 writes).
+- **Zero faults & Wave 2 verified live:** `0` steer/panda faults, `0` `LaActDeny`, `min_V = 12.25 V`, standstill RCM `0x091` yaw bias `-0.01003 -> -0.00006 rad/s` (**99.4% zeroed**!).
+
+**Root Cause #1 — Straightaway Ping-Ponging (Lateral):**
+- 0.10–0.30 Hz Bode transfer analysis across Drive 18 + Drive 19 (`n = 624k` frames) proved Ford CD6's on-center small-signal `M_plant` (`18.5 / 19.6 / 25.8 / 26.6 m`) is **12–19% shorter** than steady curves (`21.0 / 22.9 / 30.5 / 32.8 m`). Commanding `M_lo = 20.2 / 22.8 / 28.5 / 31.36 m` (`0.98 * v`) pushed straightaway AC gain to **`1.155x` @ 41 mph** (`RMS 1.205x`) and **`1.102x` @ 70 mph** (`RMS 1.172x`), creating sustained 0.12–0.23 Hz limit cycles while `AviatorPingPongDamper` (`0.00018 / 0.00030`) fired on only `7.6%` of ping-pong segments.
+- **Fixes:**
+  - Calibrated `_CD6_LOOKAHEAD_LO_M` to **`~0.94–0.95x` of true small-signal `M_plant`** (`18.1 / 19.3 / 24.4 / 25.4 / 26.56 m`, tail `0.83 * v`, `curv_lo = 0.00040`) while keeping `_CD6_LOOKAHEAD_HI_M` (`1.085 * v`) 100% untouched. Verified on BOTH `d18.npz` & `d19.npz`: `SUB 1.125 -> 0.953x`, `HWY2 1.127 -> 0.967x`, `hwyC/cityC 0.97–0.98x`, `+1.0 deg` more phase margin.
+  - Tuned `AviatorPingPongDamper` to `0.00015 / 0.00035` (`<= 0.3%` on curves, `0.0` on `0.00014` ripples / `0.00040` curves).
+  - Upgraded universal `U3` (`lane_centering.py`) with 12 s DC removal (`PINGPONG_ERR_THRESH_M = 0.09 m`) so non-Ford brands also damp weave around mild road-crown offsets.
+
+**Root Cause #2 — Stopping Way Too Early & `-3.50 m/s²` Low-Speed Slams (`ForceStop`):**
+- Every non-ForceStop stop in Drive 19 (`segs 44, 46, 55`) was smooth (`-0.78..-1.04 m/s²`) and stopped at `4.5–5.3 m`; ALL 4 bad stops (`segs 9, 40, 48, 58`) were caused by 4 compounding `ForceStop` bugs:
+  1. `distance_handoff` lacked `moving_preview` tracking and subtracted `handoff_m = 6.0 m` from approach `ceiling` -> ratcheted `3–7 m` short and braked `-2.0..-2.45 m/s²` to stop **20+ ft before `mdl_x`** (`segs 9, 40, 58`). **Fix:** added `StopTune.smooth_handoff` (`moving_preview` + `STOP_RESERVE_M` approach ceiling + `4.5 m` handoff) for Ford & all non-sealed/non-Kona/non-Camry OP-long cars.
+  2. `force_stop_runtime.py:243` called `self.policy.reset()` whenever `gasPressed` dropped `longActive = False` (**99.9% of gas-override frames**), wiping the 10 s `override_until_ns` cooldown so `seg 9` re-armed 3 s after gas tap! **Fix:** preserve `override_until_ns = stamp + 10 s` across `gasPressed` while `longActive == False`.
+  3. Committed `from_light` stops never yielded when a stopped radar lead locked in front (`seg 48`: 8 full seconds locked at `69.9 -> 11.0 m`, still stopped **36 ft short**!). **Fix:** yield light-only ForceStop to MPC `lead0` after `>= 0.5 s` continuous close lead (`dRel <= d + 14.0 m`; ignores 1-tick flickers, distant across-intersection cars, and never abandons stop signs).
+  4. `distance_target` divided by `remaining = 0.01 m` at `1.2 mph`, bypassing `-2.2` jerk guard and slamming **`-3.50 m/s²`** (`segs 9 & 48`). **Fix:** kinetic creeping-speed decel floor (`-1.2 -> -1.5 -> -2.4 m/s²` over `0..1..2.5 m/s`) + smooth `-2.0 m/s³` onset guard in `longitudinal_planner.py`.
+
+---
+
+## 7. Drive 20 Verification Checklist
+
+After Drive 20, pull a compact `.npz` locally and verify:
+1. **Ping-pong eliminated:** straightaway 0.10–0.30 Hz Bode `|H(des->pin)|` in `0.90–0.99x` across 30–75 mph; `pos_cm` mean still within `±3 cm` (zero right-drift return!), `pos_std` drops cleanly on 40–70 mph straights.
+2. **Curves still sharp:** city curve RMSE stays `< 0.50`, highway curve gain `0.97–1.01x`.
+3. **Stops smooth & accurate:** zero `11 m` (36 ft) short stops behind radar leads, zero `-3.50 m/s²` creeping slams at `< 3 mph`, zero ForceStop re-arming within 10 s of gas tap, natural red-light glide right up to stop line.

@@ -628,9 +628,13 @@ class LongitudinalPlanner:
       use_existing_brake = not self.ioniq6_throttle_gate_enabled and str(self.CP.carFingerprint) != 'HYUNDAI_IONIQ_5_PE'
       stop_target = distance_target(v_ego, sm['carState'].aEgo, self.force_stop_plan.obstacle_m, action_t,
                                     existing_brake=use_existing_brake)
-      if self.distance_handoff_only and stop_target > -2.2 and not self.fcw:
-        # Smooth non-emergency handoff onset so final stop-line braking never steps down abruptly.
-        stop_target = max(stop_target, min(a_prev, 0.0) - 1.8 * self.dt)
+      if self.distance_handoff_only and not self.fcw:
+        # At creeping speeds (< 2.5 m/s), distance_target divides by remaining -> 0.01 m and slams -3.5 m/s^2
+        # even at 1.2 mph where -1.35 m/s^2 stops in < 10 cm. Cap creeping decel by kinetic need and smooth onset.
+        if v_ego < 2.5:
+          stop_target = max(stop_target, -float(np.interp(v_ego, [0.0, 1.0, 2.5], [1.2, 1.5, 2.4])))
+        if stop_target > -2.4 or v_ego < 2.5:
+          stop_target = max(stop_target, min(a_prev, 0.0) - 2.0 * self.dt)
       candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
       # Universal radar queue pull-up: when slowly closing right behind a radar-confirmed

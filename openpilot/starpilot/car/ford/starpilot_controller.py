@@ -66,18 +66,19 @@ _BLIP_MAX_PATH_ANGLE = 0.10  # rad
 _AVIATOR_RECOVERY_RAMP_FRAMES = 10  # 0.5 s @ 20 Hz using ramp_type=3 (Immediate) after stall-blip recovery
 
 # Decoded Ford CD6 Nexteer T3T6 PSCM (FIH_LA_function) Pure-Pursuit lookahead half-distance M_eff(v):
-# Drive 18 100 Hz system-ID (n=264,401 clean frames, R^2=0.973) proved Ford's CD6 PSCM executes
-# kappa = c1 / M_eff(v) with a flat ~20.0-20.5 m lookahead half-distance (L_d ~ 41 m) across ALL
-# curvatures below 40 mph, transitioning to ~0.98*v (highway straight) -> ~1.085*v (highway curves).
-# Inverting M_eff(v) directly replaces both the old 14.8 m low-speed v_eff cap and the arbitrary
-# 1.0 -> 1.20 -> 1.34 city curvature cliff that caused 25-34% entry understeer and exit oversteer.
+# Drive 18 + Drive 19 100 Hz system-ID (n=624,619 frames, Bode 0.10-0.30 Hz + steady curves) proved:
+# - On-center / straightaway small-signal M_plant is 12-19% shorter than steady-curve M_plant
+#   (18.5 m @ 15 m/s, 19.6 m @ 18.5 m/s, 25.8 m @ 26.8 m/s, 26.6 m @ 31.5 m/s; linear Ackermann vs
+#   loaded tire slip gradient in curves). Setting M_lo to ~0.94-0.95x of true small-signal M_plant
+#   eliminates Drive 19's +12-16% straightaway ping-pong over-gain while preserving dead-center DC
+#   tracking (+0.4 cm) and keeping steady-curve M_hi (1.085*v) at 0.99-1.01x perfection.
 _CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 17.5, 20.0, 24.5, 29.0, 32.0)
-_CD6_LOOKAHEAD_LO_M = (0.0, 6.0, 13.0, 18.5, 20.0, 20.2, 22.8, 25.0, 28.5, 31.36)
+_CD6_LOOKAHEAD_LO_M = (0.0, 6.0, 12.5, 17.2, 17.8, 18.1, 19.3, 24.4, 25.4, 26.56)
 _CD6_LOOKAHEAD_HI_M = (0.0, 6.0, 13.0, 18.5, 20.5, 20.8, 23.2, 26.2, 31.5, 34.72)
 _CD6_LOOKAHEAD_HI_V_MAX = 32.0
-_CD6_LOOKAHEAD_LO_T_S = 0.98
+_CD6_LOOKAHEAD_LO_T_S = 0.83
 _CD6_LOOKAHEAD_HI_T_S = 1.085
-_CD6_LOOKAHEAD_CURV_LO = 0.00035
+_CD6_LOOKAHEAD_CURV_LO = 0.00040
 _CD6_LOOKAHEAD_CURV_HI = 0.00120
 _GAIN_SPEED_BP = (13.5, 26.82)
 _NEXTGEN_LOW_CURV_BP = (0.0007, 0.0005)   # non-CD6 Next-Gen: calm straightaways at both city & highway

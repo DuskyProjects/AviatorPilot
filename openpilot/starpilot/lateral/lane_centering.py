@@ -64,7 +64,8 @@ PINGPONG_MIN_SPEED = 15.0
 PINGPONG_MAX_BASE_CURV = 0.00035
 PINGPONG_CLEAR_CURV = 0.00050
 PINGPONG_CURVE_CLEAR_S = 0.35
-PINGPONG_ERR_THRESH_M = 0.10
+PINGPONG_ERR_THRESH_M = 0.08
+PINGPONG_DC_TAU_S = 8.0
 PINGPONG_WINDOW_S = 14.0
 PINGPONG_MIN_SPACING_S = 0.50
 PINGPONG_MAX_ATTEN = 0.35
@@ -398,6 +399,7 @@ class LaneCenteringController:
       self._highway_center_damping = clip_scalar(float(highway_center_damping), 0.0, 0.75)
     self._clearance_observation = None
     self._pingpong_side = 0
+    self._pingpong_dc = 0.0
     self._pingpong_last_flip_t = -1e9
     self._pingpong_reversals: deque[float] = deque(maxlen=16)
     self._pingpong_curve_s = 0.0
@@ -412,6 +414,7 @@ class LaneCenteringController:
     self._geometry_cache = None
     self._tracker.reset()
     self._pingpong_side = 0
+    self._pingpong_dc = 0.0
     self._pingpong_last_flip_t = -1e9
     self._pingpong_reversals.clear()
     self._pingpong_curve_s = 0.0
@@ -419,6 +422,8 @@ class LaneCenteringController:
 
   def _update_pingpong_intensity(self, position_error: float, speed: float, base: float, dt: float) -> float:
     """Track genuine multi-reversal straightaway sway; 0.0 on curves & one-sided drift."""
+    alpha_dc = dt / (PINGPONG_DC_TAU_S + dt)
+    self._pingpong_dc += alpha_dc * (position_error - self._pingpong_dc)
     if abs(base) > PINGPONG_CLEAR_CURV or speed < PINGPONG_MIN_SPEED:
       self._pingpong_curve_s += dt
       if self._pingpong_curve_s >= PINGPONG_CURVE_CLEAR_S:
@@ -427,8 +432,9 @@ class LaneCenteringController:
         self._pingpong_intensity = 0.0
       return self._pingpong_intensity
     self._pingpong_curve_s = 0.0
-    if abs(base) <= PINGPONG_MAX_BASE_CURV and abs(position_error) >= PINGPONG_ERR_THRESH_M:
-      side = 1 if position_error > 0.0 else -1
+    ac_err = position_error - self._pingpong_dc
+    if abs(base) <= PINGPONG_MAX_BASE_CURV and abs(ac_err) >= PINGPONG_ERR_THRESH_M:
+      side = 1 if ac_err > 0.0 else -1
       if (self._pingpong_side != 0 and side != self._pingpong_side
           and (self._position_clock - self._pingpong_last_flip_t) >= PINGPONG_MIN_SPACING_S):
         self._pingpong_reversals.append(self._position_clock)

@@ -152,14 +152,15 @@ class AviatorPlantConfig:
 
   # Road-curvature-aware 0.20 Hz straightaway ping-pong damper.
   # Drive 18 proved 0.00008 / 0.00045 false-fired on 62% of highway straights and 45% of gentle curves,
-  # starving LaneCentering to 0.85x. Raising peak_thresh to 0.00018, restricting road_kappa to <=0.00030,
-  # and requiring >=3/4 alternating reversals drops Drive 18 false-firing to ~1% while preserving full
-  # 0.20 Hz carsickness hunting suppression via 32% AC attenuation + 0.24 s phase-lead boost.
+  # starving LaneCentering to 0.85x; Drive 19 proved 0.00018 / 0.00030 missed 0.15-0.18 mrad/m straight
+  # weave (active only 7.6% on ping-pong segments). Tuning to 0.00015 / 0.00035 with >=3/4 alternating
+  # reversals keeps Drive 18/19 curve interference at <=0.3% and subtle 0.00014 ripples untouched (0.0)
+  # while catching real straightaway hunting with 32% AC attenuation + 0.24 s phase-lead boost.
   damper_min_speed_mps: float = 13.0
-  damper_max_road_kappa: float = 0.00030
+  damper_max_road_kappa: float = 0.00035
   damper_max_cmd_kappa: float = 0.00120
   damper_dc_tau_s: float = 10.0
-  damper_peak_thresh: float = 0.00018
+  damper_peak_thresh: float = 0.00015
   damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
   damper_max_atten: float = 0.32      # attenuates genuine >=0.18 mrad/m 0.20 Hz hunting without starving straights
