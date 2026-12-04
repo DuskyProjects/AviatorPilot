@@ -32,8 +32,9 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       for key, target, _ in UNIVERSAL_SCALAR_DEFAULTS:
         self.assertEqual(Path(params.get_param_path(key)).read_bytes(), target, key)
 
-      # Standard personality stays untouched (not forced to Aggressive)
+      # Standard personality and stock 100% LaneCenteringStrength (1.5) stay untouched across all brands
       self.assertFalse(Path(params.get_param_path("LongitudinalPersonality")).exists())
+      self.assertFalse(Path(params.get_param_path("LaneCenteringStrength")).exists())
       # Car-specific / personal settings are never enrolled universally
       for excluded in (
         "FordPrefLateralControl", "FordPrefSteerAngleCurvature",
@@ -338,13 +339,12 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     for c2_fp in (FORD_CAR.FORD_ESCAPE_MK4, FORD_CAR.FORD_BRONCO_SPORT_MK1, FORD_CAR.FORD_FOCUS_MK4, FORD_CAR.FORD_MAVERICK_MK1):
       self.assertEqual(default_controller(SimpleNamespace(brand="ford", carFingerprint=c2_fp)), FordController.STARPILOT, str(c2_fp))
 
-    # 2. Official exterior body dimensions valid for all verified Ford T3T6/CD6 & GM T1XX vehicles, None for unverified
-    for car_fp in FORD_NEXTEER_T3T6_CD6_CARS:
+    # 2. Official OEM exterior body dimensions valid for ALL 16 Ford/Lincoln platforms & verified GM T1XX
+    for car_fp in FORD_CAR:
       body = interface_dimensions(FordInterface, SimpleNamespace(carFingerprint=car_fp))
       self.assertIsNotNone(body, str(car_fp))
       self.assertTrue(body.valid, str(car_fp))
-      self.assertGreaterEqual(body.width, 1.9)
-    self.assertIsNone(interface_dimensions(FordInterface, SimpleNamespace(carFingerprint=FORD_CAR.FORD_ESCAPE_MK4)))
+      self.assertGreaterEqual(body.width, 1.8)
 
     for gm_fp in GM_NEXTEER_T1XX_CARS:
       body = interface_dimensions(GMInterface, SimpleNamespace(carFingerprint=gm_fp))
@@ -589,6 +589,81 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
           self.assertEqual(row.label, "Use StarPilot Auto Learn")
         else:
           self.assertIsNone(row, str(car_cp.carFingerprint))
+
+  def test_all_15_angle_fords_longitudinal_cluster_and_force_stop_parity(self):
+    from collections import defaultdict
+    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car.ford import fordcan
+    from opendbc.car.ford.carcontroller import CarController as FordCarController
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR as FORD_CAR, DBC as FORD_DBC, FORD_ANGLE_CARS, FORD_EV_CARS
+    from openpilot.starpilot.longitudinal.force_stop import vehicle_tune
+
+    fp = gen_empty_fingerprint()
+    captured = {}
+
+    class _FakePacker:
+      def make_can_msg(self, name, bus, values):
+        captured[name] = dict(values)
+        return (0, b"", bus)
+
+    hud = SimpleNamespace(
+      leftLaneDepart=False, rightLaneDepart=False, leftLaneVisible=True, rightLaneVisible=False,
+      leadVisible=True, leadDistanceBars=3,
+    )
+
+    for car_fp in FORD_CAR:
+      cp = FordInterface.get_params(car_fp, fp, [], True, False, False)
+      # 1. Smooth speed-scheduled kiV on ALL non-EV Fords; 0.3 on EV Fords
+      if car_fp in FORD_EV_CARS:
+        self.assertEqual(len(cp.longitudinalTuning.kiV), 1, str(car_fp))
+        self.assertAlmostEqual(cp.longitudinalTuning.kiV[0], 0.3, places=5, msg=str(car_fp))
+      else:
+        self.assertEqual(list(cp.longitudinalTuning.kiBP), [22., 32.], str(car_fp))
+        self.assertEqual(len(cp.longitudinalTuning.kiV), 2, str(car_fp))
+        self.assertAlmostEqual(cp.longitudinalTuning.kiV[0], 0.35, places=5, msg=str(car_fp))
+        self.assertAlmostEqual(cp.longitudinalTuning.kiV[1], 0.48, places=5, msg=str(car_fp))
+
+      # 2. Clean cluster HUD & ForceStop distance_handoff on all 15 FORD_ANGLE_CARS; Transit stays stock
+      fordcan.create_acc_ui_msg(
+        _FakePacker(), SimpleNamespace(main=0), cp, True, True, True, False, True, hud,
+        defaultdict(int, TjaWarn_D_Rq=4, TjaMsgTxt_D_Dsply=1, FcwAudioWarn_B_Rq=0),
+      )
+      if car_fp in FORD_ANGLE_CARS:
+        self.assertEqual(captured["ACCDATA_3"]["TjaWarn_D_Rq"], 0, str(car_fp))
+        self.assertEqual(captured["ACCDATA_3"]["TjaMsgTxt_D_Dsply"], 0, str(car_fp))
+        self.assertEqual(captured["ACCDATA_3"]["FcwAudioWarn_B_Rq"], 1, str(car_fp))
+        self.assertTrue(vehicle_tune(str(car_fp)).distance_handoff, str(car_fp))
+      else:
+        self.assertEqual(captured["ACCDATA_3"]["TjaWarn_D_Rq"], 4, str(car_fp))
+        self.assertEqual(captured["ACCDATA_3"]["FcwAudioWarn_B_Rq"], 0, str(car_fp))
+        self.assertFalse(vehicle_tune(str(car_fp)).distance_handoff, str(car_fp))
+
+    # 3. Classic CAN C2/CD4 (Escape MK4, Edge MK2) now get split precharge/brake hysteresis (-0.12 coasts, -0.22 brakes)
+    for c2_car in (FORD_CAR.FORD_ESCAPE_MK4, FORD_CAR.FORD_BRONCO_SPORT_MK1, FORD_CAR.FORD_EDGE_MK2):
+      cp = FordInterface.get_params(c2_car, fp, [], True, False, False)
+      cc_ctrl = FordCarController(FORD_DBC[c2_car], cp)
+      cc_ctrl.bp.update = lambda *a, **k: False
+      cs_msg = structs.CarState.new_message(vEgo=20.0, vEgoRaw=20.0, canValid=True)
+      CS = SimpleNamespace(
+        out=cs_msg.as_reader(),
+        buttons_stock_values=defaultdict(int),
+        acc_tja_status_stock_values=defaultdict(int),
+        lkas_status_stock_values=defaultdict(int),
+      )
+      cc_coast = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+      cc_coast.actuators.accel = -0.12
+      cc_ctrl.frame = 2
+      cc_ctrl.update(cc_coast.as_reader(), CS, 20_000_000)
+      self.assertFalse(cc_ctrl.precharge_request, str(c2_car))
+      self.assertFalse(cc_ctrl.brake_request, str(c2_car))
+      cc_ctrl.accel = -0.20
+      cc_brake = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+      cc_brake.actuators.accel = -0.22
+      cc_ctrl.frame = 4
+      cc_ctrl.update(cc_brake.as_reader(), CS, 40_000_000)
+      self.assertTrue(cc_ctrl.precharge_request, str(c2_car))
+      self.assertTrue(cc_ctrl.brake_request, str(c2_car))
 
 
 if __name__ == "__main__":

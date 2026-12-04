@@ -233,6 +233,30 @@ CANFD_SUV_PLANT_CONFIG = AviatorPlantConfig(
   enable_c3_clothoid_ff=False,
 )
 
+# 20 Hz Classic CAN & CD4 unibody Ford platforms (Escape MK4, Bronco Sport, Maverick, Focus MK4, Edge MK2, Mondeo MK5):
+# Conservative unibody FOPDT plant model with strong live lagd adaptation across lighter Focus/Maverick to midsize Edge/Mondeo,
+# exact backward-Euler phase-lead, differential curve preview, dead-straight 0.20 Hz anti-hunt damping, sensor-aware Filtered
+# Smith Predictor, and c3 strictly disabled for 20 Hz Classic CAN / CAN-FD Panda compliance.
+CAN_C2_PLANT_CONFIG = AviatorPlantConfig(
+  speed_bp_mps=(6.0, 10.0, 15.0, 22.0, 30.0),
+  dead_time_s=(0.22, 0.21, 0.20, 0.20, 0.19),
+  tau_s=(0.18, 0.17, 0.17, 0.18, 0.19),
+  lagd_blend=0.45,
+  lagd_max_dev_s=0.10,
+  smith_kp=0.30,
+  smith_ki=0.95,
+  smith_tau_r=0.45,
+  smith_max_rel_corr=0.24,
+  smith_max_rel_corr_hwy=0.14,
+  mpc_compensated_delay_s=0.22,
+  preview_entry_gain=0.48,
+  preview_exit_gain=0.32,
+  preview_max_abs=0.00045,
+  preview_lpf_tau_s=0.06,
+  preview_lpf_hwy_tau_s=0.065,
+  enable_c3_clothoid_ff=False,
+)
+
 _CD6_PLANT_CARS = frozenset(("LINCOLN_AVIATOR_MK2", "FORD_EXPLORER_MK6"))
 _CANFD_BOF_PLANT_CARS = frozenset((
   "FORD_F_150_MK14",
@@ -245,11 +269,19 @@ _CANFD_SUV_PLANT_CARS = frozenset((
   "FORD_MUSTANG_MACH_E_MK1",
   "FORD_ESCAPE_MK4_5",
 ))
-FORD_NEXTGEN_CARS = _CD6_PLANT_CARS | _CANFD_BOF_PLANT_CARS | _CANFD_SUV_PLANT_CARS
+_CAN_C2_CD4_PLANT_CARS = frozenset((
+  "FORD_ESCAPE_MK4",
+  "FORD_BRONCO_SPORT_MK1",
+  "FORD_MAVERICK_MK1",
+  "FORD_FOCUS_MK4",
+  "FORD_EDGE_MK2",
+  "FORD_MONDEO_MK5",
+))
+FORD_NEXTGEN_CARS = _CD6_PLANT_CARS | _CANFD_BOF_PLANT_CARS | _CANFD_SUV_PLANT_CARS | _CAN_C2_CD4_PLANT_CARS
 
 
 def plant_config_for(fingerprint: str) -> AviatorPlantConfig | None:
-  """Return the calibrated FOPDT plant config for CD6 (100 Hz) and CAN-FD Ford (20 Hz) platforms."""
+  """Return the calibrated FOPDT plant config for all 15 angle/curvature Ford & Lincoln platforms."""
   fp = str(fingerprint or "")
   if fp in _CD6_PLANT_CARS:
     return DEFAULT_AVIATOR_PLANT_CONFIG
@@ -257,6 +289,8 @@ def plant_config_for(fingerprint: str) -> AviatorPlantConfig | None:
     return CANFD_BOF_PLANT_CONFIG
   if fp in _CANFD_SUV_PLANT_CARS:
     return CANFD_SUV_PLANT_CONFIG
+  if fp in _CAN_C2_CD4_PLANT_CARS:
+    return CAN_C2_PLANT_CONFIG
   return None
 
 

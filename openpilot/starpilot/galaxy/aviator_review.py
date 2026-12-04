@@ -30,6 +30,7 @@ import threading
 import time
 from typing import Any
 
+from openpilot.starpilot.car.ford.aviator_nextgen_control import FORD_NEXTGEN_CARS
 from openpilot.starpilot.car.ford.aviator_autotune import (
   AUTOTUNE_KEYS,
   DEFAULT_DELAY_S,
@@ -142,21 +143,21 @@ SERIES_MAX_GAP_MS = 1200  # strictly under plots.js 1500 ms polyline break limit
 SERIES_MIN_CONTIGUOUS_PTS = 16
 SERIES_PREFERRED_CLEAN_DUR_S = 20.0
 
-# AviatorPilot verified CD6 baseline values (README + Drive 1-3 System-ID).
+# AviatorPilot verified CD6 baseline values (Drive 17 System-ID + 100% Lane Centering baseline).
 AVIATOR_BASELINES: dict[str, float] = {
   KEY_LOW_SPEED: 1.0,
   KEY_HIGH_SPEED: 1.0,
-  KEY_HIGH_DAMPENING: 0.95,
+  KEY_HIGH_DAMPENING: 1.0,
   KEY_LANE_CHANGE: 1.0,
-  KEY_LANE_STRENGTH: 1.05,  # 70% on StarPilot Galaxy Lane Centering Strength (Drive 3 converged sweet spot)
+  KEY_LANE_STRENGTH: 1.50,  # 100% on StarPilot Galaxy Lane Centering Strength
 }
-# Neutral baseline for all other angle-steering Ford models (1.0x feel + universal 80% Lane Centering Strength).
+# Neutral baseline for all other angle-steering Ford models (1.0x feel + universal 100% Lane Centering Strength).
 FORD_ANGLE_BASELINES: dict[str, float] = {
   KEY_LOW_SPEED: 1.0,
   KEY_HIGH_SPEED: 1.0,
   KEY_HIGH_DAMPENING: 1.0,
   KEY_LANE_CHANGE: 1.0,
-  KEY_LANE_STRENGTH: 1.20,  # 80% on StarPilot Galaxy Lane Centering Strength
+  KEY_LANE_STRENGTH: 1.50,  # 100% on StarPilot Galaxy Lane Centering Strength
 }
 
 
@@ -1269,15 +1270,7 @@ class AviatorReviewManager:
     if review is not None:
       review.pop("routeAdaptations", None)
 
-    is_nextgen_canfd = vehicle_fp in (
-      "FORD_F_150_MK14",
-      "FORD_F_150_LIGHTNING_MK1",
-      "FORD_MUSTANG_MACH_E_MK1",
-      "FORD_EXPEDITION_MK4",
-      "LINCOLN_NAVIGATOR_MK4",
-      "FORD_RANGER_MK2",
-      "FORD_ESCAPE_MK4_5",
-    )
+    is_nextgen = vehicle_fp in FORD_NEXTGEN_CARS
     if is_cd6:
       nextgen_features = [
         "Filtered Smith Predictor",
@@ -1285,7 +1278,7 @@ class AviatorReviewManager:
         "0.20 Hz Anti-Hunt",
         "c3 Clothoid FF",
       ]
-    elif is_nextgen_canfd and is_nexteer:
+    elif is_nextgen and is_nexteer:
       nextgen_features = [
         "Filtered Smith Predictor",
         "Model Preview FF",
@@ -1293,7 +1286,7 @@ class AviatorReviewManager:
         "Verified Nexteer EPS Guards",
         "Online Angle Auto-Tune",
       ]
-    elif is_nextgen_canfd:
+    elif is_nextgen:
       nextgen_features = [
         "Filtered Smith Predictor",
         "Model Preview FF",

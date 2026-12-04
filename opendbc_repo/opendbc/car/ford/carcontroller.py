@@ -9,7 +9,7 @@ from opendbc.car.ford.aol import qualified as qualified_aol
 from opendbc.car.ford.stock_cruise import FordStockCruiseButton, qualified as stock_switch_qualified
 from opendbc.car.ford.aol import profile_word
 from opendbc.car.ford.values import (
-  CarControllerParams, FordFlags, CAR, FORD_ANGLE_CARS, FORD_CANFD_CARS, FORD_CD6_CARS, FORD_EV_CARS, FORD_NEXTEER_T3T6_CD6_CARS,
+  CarControllerParams, FordFlags, CAR, FORD_ANGLE_CARS, FORD_CD6_CARS, FORD_EV_CARS,
 )
 
 FORD_10SPEED_ICE_CARS = FORD_CD6_CARS | frozenset({
@@ -297,11 +297,11 @@ class CarController(CarControllerBase):
         else:
           self.bp_accel_last = accel
 
-      if self.CP.carFingerprint in FORD_CD6_CARS or self.CP.carFingerprint in FORD_CANFD_CARS:
-        # Split brake pre-charge vs brake decel and clean release (BluePilot 7.1 fleet-proven on CAN-FD
-        # F-150 / Lightning / Mach-E and AviatorPilot-tuned on CD6 10R60):
-        # - Lets EVs (Mach-E / Lightning) use smooth motor regen & 10-speed trucks/SUVs coast naturally
-        #   without early hydraulic brake bite or 0.0 -> +0.30 m/s^2 brake drag on release.
+      if self.CP.carFingerprint in FORD_ANGLE_CARS:
+        # Split brake pre-charge vs brake decel and clean release across all angle-steering Ford/Lincoln
+        # platforms (BluePilot 7.1 fleet-proven on CAN-FD & C2/CD4, AviatorPilot-tuned on CD6 10R60):
+        # - Lets EVs use smooth motor regen and ICE/hybrid models coast naturally without early hydraulic
+        #   brake bite or 0.0 -> +0.30 m/s^2 brake drag on release.
         # - Only latches ABS AccStopStat_B_Rq standstill hold once actually at rest (< 0.3 m/s or standstill)
         #   so distance-controlled Force Stops glide smoothly all the way to the stop line.
         is_cd6 = self.CP.carFingerprint in FORD_CD6_CARS
@@ -364,7 +364,7 @@ class CarController(CarControllerBase):
       if (self.frame % CarControllerParams.LKAS_UI_STEP) == 0 or send_ui:
         can_sends.append(fordcan.create_lkas_ui_msg(
           self.packer, self.CAN, main_on, ui_enabled, steer_alert, hud_control, CS.lkas_status_stock_values,
-          bp_per_line=(self.CP.carFingerprint in FORD_CD6_CARS | FORD_CANFD_CARS),
+          bp_per_line=(self.CP.carFingerprint in FORD_ANGLE_CARS),
         ))
 
       # send acc ui msg at 5Hz or if ui state changes

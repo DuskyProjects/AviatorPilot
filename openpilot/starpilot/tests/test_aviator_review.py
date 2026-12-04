@@ -201,13 +201,13 @@ class TestAviatorReview(unittest.TestCase):
       self.assertIn("Filtered Smith Predictor", snap_me["controller"]["nextGenFeatures"])
       self.assertNotIn("Verified Nexteer EPS Guards", snap_me["controller"]["nextGenFeatures"])
 
-      # Resetting baseline on non-CD6 Ford restores FORD_ANGLE_BASELINES (1.0x dampening, 80% = 1.20 lane centering)
+      # Resetting baseline on non-CD6 Ford restores FORD_ANGLE_BASELINES (1.0x dampening, 100% = 1.50 lane centering)
       reset = mgr_f150.reset_baseline()
       self.assertTrue(reset["allAtBaseline"])
       for key, expected in FORD_ANGLE_BASELINES.items():
         self.assertAlmostEqual(float(f150_params.get(key)), expected, places=4)
 
-      # 2. Escape MK4 (C2 classic CAN) uses Stratosphere Controller (20 Hz) and migrates legacy saved b"2" cleanly
+      # 2. Escape MK4 (C2 classic CAN) uses Stratosphere Controller (20 Hz) with full 20 Hz Next-Gen lateral features
       esc_params = _FakeParams({"IsOffroad": True})
       mgr_esc = AviatorReviewManager(
         params=esc_params,
@@ -221,7 +221,12 @@ class TestAviatorReview(unittest.TestCase):
       self.assertFalse(snap_esc["isCd6"])
       self.assertEqual(snap_esc["platform"], "Ford CAN")
       self.assertEqual(snap_esc["controller"]["mode"], "Stratosphere Controller (20 Hz)")
-      self.assertEqual(snap_esc["controller"]["nextGenFeatures"], ["Online Angle Auto-Tune"])
+      self.assertIn("Filtered Smith Predictor", snap_esc["controller"]["nextGenFeatures"])
+      self.assertIn("Model Preview FF", snap_esc["controller"]["nextGenFeatures"])
+      self.assertIn("0.20 Hz Anti-Hunt", snap_esc["controller"]["nextGenFeatures"])
+      self.assertIn("Online Angle Auto-Tune", snap_esc["controller"]["nextGenFeatures"])
+      self.assertNotIn("Verified Nexteer EPS Guards", snap_esc["controller"]["nextGenFeatures"])
+      self.assertNotIn("c3 Clothoid FF", snap_esc["controller"]["nextGenFeatures"])
       self.assertTrue(snap_esc["autoLearnEnabled"])
 
       esc_params.put("FordPrefLateralControl", 2)
@@ -250,9 +255,9 @@ class TestAviatorReview(unittest.TestCase):
         "LaneCenterOffset": 0.0,
         KEY_LOW_SPEED: 1.0,
         KEY_HIGH_SPEED: 1.0,
-        KEY_HIGH_DAMPENING: 0.95,
+        KEY_HIGH_DAMPENING: 1.0,
         KEY_LANE_CHANGE: 1.0,
-        KEY_LANE_STRENGTH: 1.05,
+        KEY_LANE_STRENGTH: 1.50,
       })
       mgr = AviatorReviewManager(
         params=params,

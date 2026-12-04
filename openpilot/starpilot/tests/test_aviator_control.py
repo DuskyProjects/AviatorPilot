@@ -832,17 +832,17 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     # Preserved curvature must be ~0.0012 + 0.0005 * 0.905 = 0.00165 (NOT 0.0017 * 0.85 = 0.00144!)
     self.assertGreater(ctrl.bp_kappa_cmd, 0.00160)
 
-  def test_angle_smoother_bypassed_on_nextgen_and_preserved_on_legacy_c2(self):
+  def test_angle_smoother_bypassed_on_all_angle_fords_and_preserved_on_fallback(self):
     from types import SimpleNamespace
     from opendbc.car import structs
     from opendbc.car.ford.interface import CarInterface as FordInterface
-    from opendbc.car.ford.values import CAR
+    from opendbc.car.ford.values import CAR, FORD_ANGLE_CARS
     from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
 
     fp = {b: {} for b in range(7)}
     v = 25.0
 
-    def run_small_step(car_fp):
+    def run_small_step(car_fp, *, force_legacy: bool = False):
       cp = FordInterface.get_params(car_fp, fp, [], False, False, False)
       inputs = SimpleNamespace(
         model=SimpleNamespace(
@@ -861,6 +861,8 @@ class AviatorControlUpgradesTest(unittest.TestCase):
         human_turn_detector=SimpleNamespace(update=lambda *a, **k: False, reset=lambda: None),
       )
       ctrl = StarPilotFordController(cp, inputs, shared)
+      if force_legacy:
+        ctrl.use_nextgen_control = False
       ctrl.smoother.configure(True, 2.0)  # 0.0005 rad wire deadband
       cs = SimpleNamespace(
         out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v, steeringTorque=0.0).as_reader(),
@@ -869,19 +871,21 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       cc0 = structs.CarControl.new_message(enabled=True, latActive=True)
       cc0.actuators.curvature = 0.0
       ctrl.update_angle_strategy(cc0.as_reader(), cs, cc0.as_reader().actuators)
-      # Small 0.0003 rad target (< 0.0005 rad wire deadband): Next-Gen passes smoothly, Legacy C2 holds at 0.0
+      # Small 0.0003 rad target (< 0.0005 rad wire deadband): Next-Gen passes smoothly, Legacy fallback holds at 0.0
       cc1 = structs.CarControl.new_message(enabled=True, latActive=True)
       cc1.actuators.curvature = 0.000012
       res = ctrl.update_angle_strategy(cc1.as_reader(), cs, cc1.as_reader().actuators)
       return ctrl.use_nextgen_control, res.path_angle
 
-    for ng_car in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_F_150_MK14, CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_MUSTANG_MACH_E_MK1):
+    # All 15 angle/curvature Fords run Stratosphere Next-Gen and bypass AngleSmoother.wire deadband
+    for ng_car in FORD_ANGLE_CARS:
       is_ng, pa = run_small_step(ng_car)
       self.assertTrue(is_ng, str(ng_car))
       self.assertGreater(pa, 0.0, f"{ng_car} must bypass AngleSmoother.wire deadband")
 
-    for legacy_car in (CAR.FORD_ESCAPE_MK4, CAR.FORD_BRONCO_SPORT_MK1):
-      is_ng, pa = run_small_step(legacy_car)
+    # Non-Next-Gen fallback (e.g. Transit LKA / unknown fingerprint or forced legacy) preserves AngleSmoother.wire hold
+    for legacy_car, force_legacy in ((CAR.FORD_TRANSIT_MK5, False), (CAR.FORD_ESCAPE_MK4, True)):
+      is_ng, pa = run_small_step(legacy_car, force_legacy=force_legacy)
       self.assertFalse(is_ng, str(legacy_car))
       self.assertEqual(pa, 0.0, f"{legacy_car} must preserve BluePilot #171 AngleSmoother.wire hold")
 
@@ -929,12 +933,12 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     from opendbc.car.ford.interface import CarInterface
     from opendbc.car.ford.values import CAR
     from openpilot.starpilot.car.ford.aviator_nextgen_control import (
-      AviatorNextGenLateral, CANFD_BOF_PLANT_CONFIG, CANFD_SUV_PLANT_CONFIG, DEFAULT_AVIATOR_PLANT_CONFIG,
+      AviatorNextGenLateral, CANFD_BOF_PLANT_CONFIG, CANFD_SUV_PLANT_CONFIG, CAN_C2_PLANT_CONFIG, DEFAULT_AVIATOR_PLANT_CONFIG,
     )
     from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
 
-    # 1. All Next-Gen configs speed-schedule lead pole (0.03 city -> 0.06 hwy) & responsive highway preview LPF
-    for cfg in (DEFAULT_AVIATOR_PLANT_CONFIG, CANFD_BOF_PLANT_CONFIG, CANFD_SUV_PLANT_CONFIG):
+    # 1. All 4 Next-Gen configs speed-schedule lead pole (0.03 city -> 0.06 hwy) & responsive highway preview LPF
+    for cfg in (DEFAULT_AVIATOR_PLANT_CONFIG, CANFD_BOF_PLANT_CONFIG, CANFD_SUV_PLANT_CONFIG, CAN_C2_PLANT_CONFIG):
       self.assertAlmostEqual(cfg.lead_pole_city_tau_s, 0.03, places=4)
       self.assertAlmostEqual(cfg.lead_pole_hwy_tau_s, 0.06, places=4)
       self.assertLessEqual(cfg.preview_lpf_hwy_tau_s, 0.065)
@@ -997,9 +1001,24 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     # City speed (<= 13.5 m/s) preserves exact 0.0025 mid knee (1.0 -> 1.20)
     self.assertAlmostEqual(eval_gain(cp_av, 12.0, 0.0016), 1.10, places=2)
     self.assertAlmostEqual(eval_gain(cp_av, 12.0, 0.0025), 1.20, places=2)
-    # Non-CD6 CAN-FD (F-150) remains unaffected at 0.0015 highway (mid knee still 0.0025)
+    # Non-CD6 Next-Gen highway curve breakpoints:
+    # - BOF (F-150 0.95/0.95) stays flat at 0.95 across straight & highway curves
+    # - Mach-E (0.92/1.10) & C2/CD4 (Escape MK4 1.00/1.15) stay calm on straights (<=0.0005),
+    #   reach hwy_mid at 0.0014 sweepers, and reach full hwy_high by 0.0026 highway curves!
     f150_g = eval_gain(cp_f150, 29.5, 0.0015)
-    self.assertLess(f150_g, 1.02)
+    self.assertAlmostEqual(f150_g, 0.95, places=3)
+    cp_me = CarInterface.get_params(CAR.FORD_MUSTANG_MACH_E_MK1, fp, [], True, False, False)
+    self.assertAlmostEqual(eval_gain(cp_me, 29.5, 0.0004), 0.92, places=3)
+    self.assertAlmostEqual(eval_gain(cp_me, 29.5, 0.0014), 1.01, places=3)
+    self.assertAlmostEqual(eval_gain(cp_me, 29.5, 0.0026), 1.10, places=3)
+    cp_esc = CarInterface.get_params(CAR.FORD_ESCAPE_MK4, fp, [], True, False, False)
+    self.assertAlmostEqual(eval_gain(cp_esc, 29.5, 0.0004), 1.00, places=3)
+    self.assertAlmostEqual(eval_gain(cp_esc, 29.5, 0.0014), 1.075, places=3)
+    self.assertAlmostEqual(eval_gain(cp_esc, 29.5, 0.0026), 1.15, places=3)
+    # City speed (<= 13.5 m/s) preserves smooth 3-point city curve (1.00 -> 1.15 @ 0.0025 -> 1.30 @ 0.0060)
+    self.assertAlmostEqual(eval_gain(cp_esc, 12.0, 0.0007), 1.00, places=3)
+    self.assertAlmostEqual(eval_gain(cp_esc, 12.0, 0.0025), 1.15, places=3)
+    self.assertAlmostEqual(eval_gain(cp_esc, 12.0, 0.0060), 1.30, places=3)
 
   def test_lead_conditioner_exact_advance_opposing_torque_sign_and_autotuner_pinion_delay(self):
     from types import SimpleNamespace

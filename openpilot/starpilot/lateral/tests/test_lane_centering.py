@@ -1359,13 +1359,18 @@ class TestUniversalCurbGuard(unittest.TestCase):
     from opendbc.car.ford.interface import CarInterface
     from opendbc.car.ford.values import CAR
     from openpilot.starpilot.lateral.lane_clearance import interface_dimensions
-    for fp, expected_w in ((CAR.LINCOLN_AVIATOR_MK2, 2.022), (CAR.FORD_EXPLORER_MK6, 2.004)):
+    for fp, expected_w in ((CAR.LINCOLN_AVIATOR_MK2, 2.022), (CAR.FORD_EXPLORER_MK6, 2.004), (CAR.FORD_ESCAPE_MK4, 1.882)):
       cp = SimpleNamespace(carFingerprint=fp)
       body = interface_dimensions(CarInterface, cp)
       self.assertIsNotNone(body)
       assert body is not None
       self.assertAlmostEqual(body.width, expected_w)
-    self.assertIsNone(interface_dimensions(CarInterface, SimpleNamespace(carFingerprint=CAR.FORD_ESCAPE_MK4)))
+    for fp in CAR:
+      body = interface_dimensions(CarInterface, SimpleNamespace(carFingerprint=fp))
+      self.assertIsNotNone(body, str(fp))
+      assert body is not None
+      self.assertTrue(body.valid, str(fp))
+    self.assertIsNone(interface_dimensions(CarInterface, SimpleNamespace(carFingerprint="UNKNOWN_FORD")))
 
   def test_universal_highway_center_damping_scales_proportionally_and_preserves_trim(self):
     source = observation(model(left=-1.67, right=1.93), base_curvature=0., measured_curvature=0.,

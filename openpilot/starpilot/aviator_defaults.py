@@ -24,10 +24,10 @@ from openpilot.starpilot.state_migration import (
 
 
 # (param_key, shipped_raw_bytes, untouched_stock_defaults)
-# LongitudinalPersonality intentionally stays at stock Standard (1.45s follow).
+# LongitudinalPersonality stays at stock Standard (1.45s follow) and LaneCenteringStrength
+# stays at stock 1.5 (100% STRENGTH_BASELINE) across all brands for full highway centering authority.
 UNIVERSAL_SCALAR_DEFAULTS: tuple[tuple[str, bytes, tuple[bytes, ...]], ...] = (
   ("LaneCentering", b"1", (b"0",)),
-  ("LaneCenteringStrength", b"1.2", (b"1.5", b"1.50")),
   ("LaneCenteringE2EAuthority", b"0.35", (b"0.5", b"0.50")),
   ("FasterLeadTakeoff", b"1", (b"0",)),
   ("CoastDownhills", b"1", (b"0",)),

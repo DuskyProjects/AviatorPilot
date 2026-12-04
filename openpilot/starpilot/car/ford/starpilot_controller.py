@@ -75,6 +75,9 @@ _GAIN_SPEED_BP = (13.5, 26.82)
 _CD6_CURV_BP = (0.0007, 0.0025, 0.006)
 _CD6_LOW_CURV_BP = (0.0007, 0.00035)  # city keeps 0.0007; highway ramps gently above 0.00035 so LC & sweepers track ~1.0x
 _CD6_MID_CURV_BP = (0.0025, 0.0015)   # city keeps 0.0025 (99% lock-in); highway reaches 1.05x by 0.0015 sweepers
+_NEXTGEN_LOW_CURV_BP = (0.0007, 0.0005)   # non-CD6 Next-Gen: calm straightaways at both city & highway
+_NEXTGEN_MID_CURV_BP = (0.0025, 0.0014)   # non-CD6 Next-Gen: reaches hwy_mid cleanly on 1.1-1.2 m/s^2 sweepers
+_NEXTGEN_HIGH_CURV_BP = (0.0060, 0.0026)  # non-CD6 Next-Gen: reaches calibrated hwy_high within PSCM 2.0 m/s^2 envelope
 _STD_CURV_BP = (0.0007, 0.001)
 _SOFT_ROC_SPEED_BP = (9.0, 10.0, 15.0, 25.0)
 _SOFT_ROC_VALS = (0.055, 0.055, 0.0425, 0.009)
@@ -709,9 +712,12 @@ class StarPilotFordController:
       else:
         self.curvature_factor = self.high_gain_calc
     elif self.use_nextgen_control:
-      # Smooth 3-point city/highway progression for CAN-FD Fords (F-150, Lightning, Mach-E, Expedition, Navigator, Ranger):
-      # eliminates the abrupt +30% gain cliff at 0.0007->0.0010 rad/m in city curves while keeping proven highway gains
-      # (0.95 BOF / 1.00-1.05 Mach-E) and letting the Filtered Smith Predictor close residual curve error cleanly.
+      # Smooth speed-scheduled 3-point city/highway progression for all 20 Hz Next-Gen Fords
+      # (CAN-FD BOF, Mach-E, Escape MK4.5, and C2/CD4 Classic CAN):
+      # eliminates the abrupt +30% city gain cliff at 0.0007->0.0010 rad/m, keeps highway straightaways
+      # strictly at calm low_gain_calc, and tightens highway breakpoints (0.0005/0.0014/0.0026 rad/m)
+      # so calibrated highC highway gains (Mach-E 1.10, Escape MK4.5 1.05, C2/CD4 1.15) are physically
+      # reachable within PSCM's 2.0 m/s^2 envelope (BOF 0.95/0.95 stays flat across highway curves).
       hwy_high = self.path_angle_gain_highC_highV * self.high_speed_curv_factor
       hwy_mid = 0.5 * (self.path_angle_gain_lowC_highV * self.user_dampening_factor + hwy_high)
       self.mid_gain_calc = _interp_1d(
@@ -722,10 +728,21 @@ class StarPilotFordController:
         v_ego, _GAIN_SPEED_BP,
         ((1.30 * self.low_speed_curv_factor), hwy_high)
       )
-      self.curvature_factor = _interp_1d(
-        _kappa_for_gain, _CD6_CURV_BP,
-        (self.low_gain_calc, self.mid_gain_calc, self.high_gain_calc)
-      )
+      ng_lo_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _NEXTGEN_LOW_CURV_BP)
+      ng_mid_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _NEXTGEN_MID_CURV_BP)
+      ng_hi_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _NEXTGEN_HIGH_CURV_BP)
+      if _kappa_for_gain <= ng_lo_bp:
+        self.curvature_factor = self.low_gain_calc
+      elif _kappa_for_gain <= ng_mid_bp:
+        self.curvature_factor = (
+          self.low_gain_calc + (self.mid_gain_calc - self.low_gain_calc) * ((_kappa_for_gain - ng_lo_bp) / (ng_mid_bp - ng_lo_bp))
+        )
+      elif _kappa_for_gain < ng_hi_bp:
+        self.curvature_factor = (
+          self.mid_gain_calc + (self.high_gain_calc - self.mid_gain_calc) * ((_kappa_for_gain - ng_mid_bp) / (ng_hi_bp - ng_mid_bp))
+        )
+      else:
+        self.curvature_factor = self.high_gain_calc
     else:
       self.high_gain_calc = _interp_1d(
         v_ego, _GAIN_SPEED_BP,

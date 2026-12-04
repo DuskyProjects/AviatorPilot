@@ -28,7 +28,9 @@ from openpilot.starpilot.car.ford.aviator_nextgen_control import (
   AviatorSmithPredictor,
   CANFD_BOF_PLANT_CONFIG,
   CANFD_SUV_PLANT_CONFIG,
+  CAN_C2_PLANT_CONFIG,
   DEFAULT_AVIATOR_PLANT_CONFIG,
+  FORD_NEXTGEN_CARS,
   plant_config_for,
 )
 from tools.aviator.calibrate_nextgen import (
@@ -255,8 +257,11 @@ class TestAviatorNextGenControl(unittest.TestCase):
     pp_ng = report["pingpong"]["nextgen"]
     self.assertLess(pp_ng["rms_late_cm"], pp_base["rms_late_cm"] * 0.50)
 
-  def test_canfd_20hz_f150_lightning_and_mache_nextgen_closed_loop_and_zero_panda_violations(self):
-    # Platform plant config mapping (CD6 100 Hz vs BOF 20 Hz vs SUV 20 Hz; C2 classic stays None)
+  def test_all_15_angle_fords_nextgen_20hz_closed_loop_and_zero_panda_violations(self):
+    from opendbc.car.ford.values import CAR, FORD_ANGLE_CARS
+
+    # Platform plant config mapping covers ALL 15 angle/curvature Fords; Transit LKA & unknown stay None.
+    self.assertEqual(FORD_NEXTGEN_CARS, frozenset(str(c) for c in FORD_ANGLE_CARS))
     self.assertIs(plant_config_for("LINCOLN_AVIATOR_MK2"), DEFAULT_AVIATOR_PLANT_CONFIG)
     self.assertIs(plant_config_for("FORD_EXPLORER_MK6"), DEFAULT_AVIATOR_PLANT_CONFIG)
     for bof_fp in ("FORD_F_150_MK14", "FORD_F_150_LIGHTNING_MK1", "FORD_EXPEDITION_MK4", "LINCOLN_NAVIGATOR_MK4", "FORD_RANGER_MK2"):
@@ -267,9 +272,18 @@ class TestAviatorNextGenControl(unittest.TestCase):
       cfg = plant_config_for(suv_fp)
       self.assertIs(cfg, CANFD_SUV_PLANT_CONFIG, suv_fp)
       self.assertFalse(cfg.enable_c3_clothoid_ff, f"{suv_fp} must strictly keep c3 == 0 on CAN-FD")
-    self.assertIsNone(plant_config_for("FORD_ESCAPE_MK4"))
+    for c2_fp in ("FORD_ESCAPE_MK4", "FORD_BRONCO_SPORT_MK1", "FORD_MAVERICK_MK1", "FORD_FOCUS_MK4", "FORD_EDGE_MK2", "FORD_MONDEO_MK5"):
+      cfg = plant_config_for(c2_fp)
+      self.assertIs(cfg, CAN_C2_PLANT_CONFIG, c2_fp)
+      self.assertFalse(cfg.enable_c3_clothoid_ff, f"{c2_fp} must strictly keep c3 == 0 on 20 Hz CAN/CAN-FD")
+    self.assertIsNone(plant_config_for(str(CAR.FORD_TRANSIT_MK5)))
+    self.assertIsNone(plant_config_for("UNKNOWN_CAR"))
 
-    for label, cfg in (("F-150 / Lightning BOF", CANFD_BOF_PLANT_CONFIG), ("Mach-E SUV", CANFD_SUV_PLANT_CONFIG)):
+    for label, cfg in (
+      ("F-150 / Lightning BOF", CANFD_BOF_PLANT_CONFIG),
+      ("Mach-E / Escape 4.5 SUV", CANFD_SUV_PLANT_CONFIG),
+      ("Escape / Bronco Sport / Maverick / Focus / Edge / Mondeo C2/CD4", CAN_C2_PLANT_CONFIG),
+    ):
       report = run_simulation_suite(cfg, dt=0.05)
       for _, ng in report["scenarios"]:
         self.assertEqual(ng.panda_violations, 0, f"{label} {ng.name}: {ng.extra}")

@@ -22,8 +22,8 @@ class CarInterface(CarInterfaceBase):
 
   @staticmethod
   def get_lateral_body_dimensions(cp):
-    # Official exterior body dimensions (width excl. mirrors, length, height) in meters
-    # for road-edge clearance bounding in Lane Centering.
+    # Official OEM exterior body dimensions (width excl. mirrors, length, height) in meters
+    # for road-edge clearance bounding in Lane Centering across all 16 Ford & Lincoln platforms.
     return {
       CAR.LINCOLN_AVIATOR_MK2: (2.022, 5.062, 1.773),
       CAR.FORD_EXPLORER_MK6: (2.004, 5.049, 1.778),
@@ -33,6 +33,14 @@ class CarInterface(CarInterfaceBase):
       CAR.FORD_EXPEDITION_MK4: (2.029, 5.334, 1.946),
       CAR.LINCOLN_NAVIGATOR_MK4: (2.029, 5.334, 1.938),
       CAR.FORD_RANGER_MK2: (1.918, 5.350, 1.890),
+      CAR.FORD_ESCAPE_MK4: (1.882, 4.585, 1.679),
+      CAR.FORD_ESCAPE_MK4_5: (1.882, 4.585, 1.679),
+      CAR.FORD_BRONCO_SPORT_MK1: (1.887, 4.387, 1.783),
+      CAR.FORD_MAVERICK_MK1: (1.844, 5.072, 1.745),
+      CAR.FORD_FOCUS_MK4: (1.825, 4.378, 1.452),
+      CAR.FORD_EDGE_MK2: (1.928, 4.796, 1.735),
+      CAR.FORD_MONDEO_MK5: (1.852, 4.871, 1.482),
+      CAR.FORD_TRANSIT_MK5: (2.065, 5.532, 2.093),
     }.get(cp.carFingerprint)
 
   @staticmethod
@@ -66,20 +74,16 @@ class CarInterface(CarInterfaceBase):
     ret.steerAtStandstill = True
 
     ret.longitudinalTuning.kiBP = [0.]
-    if candidate in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1):
+    if candidate in FORD_EV_CARS:
       # Ford EVs (Mach-E & F-150 Lightning): instant electric motor torque needs gentle integral gain
       # to avoid low-speed surge and brake overshoot.
       ret.longitudinalTuning.kiV = [0.3]
-    elif candidate in FORD_CD6_CARS | {
-      CAR.FORD_F_150_MK14, CAR.FORD_EXPEDITION_MK4, CAR.LINCOLN_NAVIGATOR_MK4, CAR.FORD_RANGER_MK2,
-    }:
-      # Ford 10R60 / 10R80 10-speed automatics (Aviator, Explorer, F-150, Expedition, Navigator, Ranger):
+    else:
+      # All non-EV Ford/Lincoln platforms (10-speed, 8-speed, hybrid eCVT, manual):
       # keep smooth 0.35 across city/suburban speeds (0-49 mph) so braking never overshoots aTarget,
-      # and gently lift to 0.48 above 50 mph for highway hill-climb speed hold without 10th-gear droop.
+      # and gently lift to 0.48 above 50 mph for highway hill-climb speed hold without top-gear droop.
       ret.longitudinalTuning.kiBP = [22., 32.]
       ret.longitudinalTuning.kiV = [0.35, 0.48]
-    else:
-      ret.longitudinalTuning.kiV = [0.5]
 
     if not ret.radarUnavailable and DBC[candidate][Bus.radar] == RADAR.DELPHI_MRR:
       # average of 33.3 Hz radar timestep / 4 scan modes = 60 ms

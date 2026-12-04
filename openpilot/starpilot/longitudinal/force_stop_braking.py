@@ -3,7 +3,6 @@
 import math
 
 from openpilot.starpilot.longitudinal.ioniq6_start import eligible as ioniq6_eligible
-from opendbc.car.ford.values import FORD_CD6_CARS
 from opendbc.car.hyundai.canfd_stock_aol import KONA_IDLE_AOL_WORD, kona_idle_handoff_profile
 from opendbc.car.hyundai.ioniq5pe_long_profile import qualified as ioniq5pe_qualified
 
