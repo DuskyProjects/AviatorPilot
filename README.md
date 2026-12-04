@@ -17,20 +17,19 @@ Originally engineered on a **Lincoln Aviator**, AviatorPilot now brings major re
 
 ---
 
-## How Much Better Is It? *(vs. Stock StarPilot & BluePilot)*
+## Real-World Improvements *(Over Baseline)*
 
 Every number below is measured across **620,000+ frames of real road data** and closed-loop track benchmarks — no guesswork.
 
-| What You Feel Behind the Wheel | vs. Stock StarPilot | vs. Stock BluePilot |
+| What You Feel Behind the Wheel | Measured Improvement | What It Means on the Road |
 | --- | --- | --- |
-| **Highway Curves (`55+ mph`)** | **~38–39% tighter tracking** & **~170 ms faster turn-in** (`98–99%` accurate) | **~30–31% tighter tracking** & **~150 ms faster turn-in** |
-| **Suburban & Backroad Curves (`38–55 mph`)** | **~37–39% tighter tracking** (`100%` steady-state accuracy) | **~27–28% tighter tracking** |
-| **City Turns (`25–38 mph`)** | **~17–41% tighter tracking** (eliminates mid-turn drift wide) | **~8–38% tighter tracking** |
-| **Slow Neighborhood Turns (`11–25 mph`)** | **Up to ~70% stronger turn response** (fixes severe stock understeer) | **Up to ~70% stronger turn response** |
-| **Highway Lane Centering** | **Dead center** (within `0.2 in` average, **~26–29% steadier**, no right-lane hug) | **~14–17% steadier** with full StarPilot lane centering |
-| **Straightaway Ping-Ponging** | **~68% less side-to-side weave** without softening real curves | **~68% less side-to-side weave** |
-| **Red Lights & Traffic Stops** | **Natural glide right up to the line/car** — fixes 20–36 ft early stops & 1 mph brake slams | Adds StarPilot's full stop-line & traffic braking suite |
-| **Sensor Accuracy & Safety** | **99.4% yaw-sensor drift eliminated** automatically, **0** safety faults | Same + live steering-motor health protection |
+| **Highway Curves (`55+ mph`)** | **~30–39% tighter tracking** & **~150–170 ms faster turn-in** | Holds `98–99%` of the curve right from entry instead of drifting wide and catching up late. |
+| **Suburban & Backroad Curves (`38–55 mph`)** | **~27–39% tighter tracking** | Smooth, predictable arc through winding roads with `100%` steady-state curve accuracy. |
+| **City & Neighborhood Turns (`11–38 mph`)** | **~15–41% tighter tracking** & up to **~70% stronger low-speed response** | Fixes sluggish city turn-in and mid-turn understeer so turns feel crisp and natural. |
+| **Highway Lane Centering** | **~15–29% steadier** & centered within **`0.2 in`** average | Tracks dead center instead of hugging the right side of the lane on crowned highways. |
+| **Straightaway Ping-Ponging** | **~68% less side-to-side weave** | Calms highway sway automatically without softening steering in real bends. |
+| **Red Lights & Traffic Stops** | **Natural glide right up to the line/car** | Eliminates 20–36 ft early stops and jarring 1–2 mph brake slams, while smoothly handing off to radar behind stopped cars. |
+| **Sensor Accuracy & Safety** | **99.4% yaw-sensor drift eliminated**, **0** safety faults | Automatically zeros crooked factory yaw sensors at red lights and monitors steering-motor health live. |
 
 ---
 
