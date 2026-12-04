@@ -97,17 +97,19 @@ class AviatorPlantConfig:
   high-dead-time regimes across +-120 ms delay x +-25% gain uncertainty.
   """
   # Speed-scheduled FOPDT plant model breakpoints (m/s): 13, 22, 34, 49, 67 mph
-  # Highway dead-time/tau tuned to Drive 12 real 0.43-0.46 s lateralDelay so Smith does not
-  # mistake normal highway rack lag for curve understeer.
+  # Calibrated from Drive 18 100 Hz system-ID (n=264,401 clean frames, R^2=0.973):
+  # - Pinion (0x07E): L=160-170 ms, tau=170-190 ms (L+tau=340-350 ms across 25-72 mph)
+  # - Tire relaxation lag (0x07E -> unbiased 0x091 yaw): 70 ms city -> 120-130 ms highway
+  # Stored in full chassis-yaw frame so subtracting pinion_sensor_offset_s=0.12 s recovers exact pinion L.
   speed_bp_mps: tuple[float, ...] = (6.0, 10.0, 15.0, 22.0, 30.0)
-  dead_time_s: tuple[float, ...] = (0.25, 0.23, 0.22, 0.22, 0.21)
-  tau_s: tuple[float, ...] = (0.20, 0.18, 0.18, 0.21, 0.22)
+  dead_time_s: tuple[float, ...] = (0.30, 0.29, 0.28, 0.28, 0.27)
+  tau_s: tuple[float, ...] = (0.16, 0.17, 0.18, 0.18, 0.19)
   # Blend weight on live lagd lateralDelay (clamped within +-0.08 s of nominal schedule)
   lagd_blend: float = 0.35
   lagd_max_dev_s: float = 0.08
   # Physical tire-relaxation lag between rack pinion angle (0x07E) and chassis yaw (0x091 / lagd).
-  # Drive 17 FOPDT fit (n=45,197, R^2=0.96-0.98): pinion L+tau=280-300 ms vs yaw L+tau=480-520 ms.
-  pinion_sensor_offset_s: float = 0.13
+  # Drive 18 unbiased RCM yaw fit (n=264,401): pin->yaw lag = 70 ms city / 100 ms sub / 120-130 ms highway.
+  pinion_sensor_offset_s: float = 0.12
 
   # Filtered Smith Predictor gains & safety envelope
   smith_kp: float = 0.34
@@ -130,12 +132,12 @@ class AviatorPlantConfig:
   mpc_compensated_delay_s: float = 0.24  # matches interface.py steerActuatorDelay = 0.24
   preview_t0_s: float = 0.05
   preview_min_look_s: float = 0.10
-  preview_max_look_s: float = 0.28
-  preview_entry_gain: float = 0.58
-  preview_exit_gain: float = 0.38
+  preview_max_look_s: float = 0.34
+  preview_entry_gain: float = 0.72
+  preview_exit_gain: float = 0.48
   preview_deadzone: float = 0.00015     # rad/m city straightaway noise floor (<=19 m/s)
   preview_deadzone_hwy: float = 0.00010 # rad/m highway noise floor (>=25 m/s, Drive 17 straight p90=0.81e-4)
-  preview_max_abs: float = 0.00055      # rad/m hard clamp (prevents turn-in apex clipping)
+  preview_max_abs: float = 0.00075      # rad/m hard clamp (prevents turn-in apex clipping)
   preview_lpf_tau_s: float = 0.05       # crisp 20 Hz preview LPF at city speeds (<=16 m/s)
   preview_lpf_hwy_tau_s: float = 0.06   # responsive horizon smoothing at highway speeds (>=24 m/s)
   lead_pole_city_tau_s: float = 0.03    # crisp city turn-in pole (<=16 m/s)
@@ -149,27 +151,27 @@ class AviatorPlantConfig:
   residual_lead_scale: float = 0.0
 
   # Road-curvature-aware 0.20 Hz straightaway ping-pong damper.
-  # Threshold 0.00045 sits cleanly above real straight-highway modelV2 noise (p90 <= 0.00036)
-  # and strictly below real highway curves (p25 >= 0.00084). Keeping a 10 s DC baseline
-  # minimizes damper lag at 0.20 Hz (-2.5 deg) while strong extra phase-lead (+0.24 s)
-  # cancels PSCM transport lag to collapse hunting; one-sided road-crown / drift recoveries
-  # have zero sign reversals so hunt_intensity stays 0 and passes through 100% untouched.
+  # Drive 18 proved 0.00008 / 0.00045 false-fired on 62% of highway straights and 45% of gentle curves,
+  # starving LaneCentering to 0.85x. Raising peak_thresh to 0.00018, restricting road_kappa to <=0.00030,
+  # and requiring >=3/4 alternating reversals drops Drive 18 false-firing to ~1% while preserving full
+  # 0.20 Hz carsickness hunting suppression via 32% AC attenuation + 0.24 s phase-lead boost.
   damper_min_speed_mps: float = 13.0
-  damper_max_road_kappa: float = 0.00045
+  damper_max_road_kappa: float = 0.00030
   damper_max_cmd_kappa: float = 0.00120
   damper_dc_tau_s: float = 10.0
-  damper_peak_thresh: float = 0.00008
+  damper_peak_thresh: float = 0.00018
   damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
-  damper_max_atten: float = 0.36      # attenuates 0.20 Hz AC sway while preserving closed-loop damping ratio
+  damper_max_atten: float = 0.32      # attenuates genuine >=0.18 mrad/m 0.20 Hz hunting without starving straights
   damper_extra_lead_s: float = 0.24   # phase-lead boost during active hunting (+18 deg net @ 0.20 Hz)
   damper_decay_tau_s: float = 3.5
   damper_curve_clear_s: float = 0.35  # ignore brief <350 ms horizon ripples before clearing reversal history
 
-  # Multi-channel 0x3D3 c3 (LatCtlCurv_NoRate_Actl) clothoid hardware feedforward (1/m^2)
-  # Panda ford.h (ford_bp_100hz) enforces +-0.00040 1/m^2 (+-1600 CAN) & 1.0e-5/tick (40 CAN/10ms).
-  # Drive 3 modelV2 quantiles: straights p50=1.24e-5 / p95=4.43e-5; curves p95=2.60e-4 / p99=6.73e-4.
-  enable_c3_clothoid_ff: bool = True
+  # Multi-channel 0x3D3 c3 (LatCtlCurv_NoRate_Actl) clothoid hardware feedforward (1/m^2).
+  # Drive 18 system-ID (n=2,400+ curve frames @ 100 Hz) proved Ford CD6 PSCM in angle-primary mode
+  # (c0=c2=0) has zero measurable response to c3 (delta R^2 = 0.00003, b = -0.014 s). Disabled by
+  # default per Ponytail discipline to avoid no-op 0x3D3 wire activity; class retained for future FW.
+  enable_c3_clothoid_ff: bool = False
   c3_t0_s: float = 0.05
   c3_t1_s: float = 0.65               # ~10-18 m clothoid span ahead
   c3_min_dx_m: float = 5.0
@@ -202,9 +204,10 @@ CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
   smith_max_rel_corr=0.24,
   smith_max_rel_corr_hwy=0.14,
   mpc_compensated_delay_s=0.22,
-  preview_entry_gain=0.50,
-  preview_exit_gain=0.34,
-  preview_max_abs=0.00048,
+  preview_max_look_s=0.32,
+  preview_entry_gain=0.58,
+  preview_exit_gain=0.38,
+  preview_max_abs=0.00058,
   preview_lpf_tau_s=0.06,
   preview_lpf_hwy_tau_s=0.065,
   enable_c3_clothoid_ff=False,
@@ -225,9 +228,10 @@ CANFD_SUV_PLANT_CONFIG = AviatorPlantConfig(
   smith_max_rel_corr=0.24,
   smith_max_rel_corr_hwy=0.14,
   mpc_compensated_delay_s=0.22,
-  preview_entry_gain=0.50,
-  preview_exit_gain=0.34,
-  preview_max_abs=0.00048,
+  preview_max_look_s=0.32,
+  preview_entry_gain=0.58,
+  preview_exit_gain=0.38,
+  preview_max_abs=0.00058,
   preview_lpf_tau_s=0.06,
   preview_lpf_hwy_tau_s=0.065,
   enable_c3_clothoid_ff=False,
@@ -249,9 +253,10 @@ CAN_C2_PLANT_CONFIG = AviatorPlantConfig(
   smith_max_rel_corr=0.24,
   smith_max_rel_corr_hwy=0.14,
   mpc_compensated_delay_s=0.22,
-  preview_entry_gain=0.48,
-  preview_exit_gain=0.32,
-  preview_max_abs=0.00045,
+  preview_max_look_s=0.32,
+  preview_entry_gain=0.56,
+  preview_exit_gain=0.36,
+  preview_max_abs=0.00055,
   preview_lpf_tau_s=0.06,
   preview_lpf_hwy_tau_s=0.065,
   enable_c3_clothoid_ff=False,
@@ -620,9 +625,9 @@ class AviatorPingPongDamper:
       self._reversals.popleft()
 
     n_rev = len(self._reversals)
-    if n_rev >= 3:
+    if n_rev >= 4:
       target_intensity = 1.0
-    elif n_rev == 2:
+    elif n_rev == 3:
       target_intensity = 0.55
     else:
       target_intensity = 0.0

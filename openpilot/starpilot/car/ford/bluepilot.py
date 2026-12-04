@@ -501,13 +501,18 @@ class FordBluePilotController(BluePilotLateral):
         width = right_y - left_y
         if 2.6 <= width <= 4.8:
           lane_error_m = (left_y + right_y) * 0.5 + lc_offset
+    raw_lat_delay = float(getattr(self.inputs, "lateral_delay", 0.0))
+    if bool(getattr(self.inputs, "bp_pinion_curvature_enabled", False)):
+      sensor_delay = max(0.12, raw_lat_delay - 0.27) if (math.isfinite(raw_lat_delay) and 0.25 <= raw_lat_delay <= 0.60) else 0.16
+    else:
+      sensor_delay = max(0.15, raw_lat_delay - 0.15) if (math.isfinite(raw_lat_delay) and 0.25 <= raw_lat_delay <= 0.60) else 0.28
     tuner.observe(
       dt=obs_dt,
       lat_active=True,
       v_ego=v_ego,
       kappa_cmd=kappa_cmd,
       measured_curvature=self.last_measured_curvature,
-      lateral_delay_s=float(getattr(self.inputs, "lateral_delay", 0.0)),
+      lateral_delay_s=sensor_delay,
       steering_pressed=bool(CS.out.steeringPressed),
       steering_torque=float(CS.out.steeringTorque),
       human_turn=False,

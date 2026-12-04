@@ -65,16 +65,21 @@ _STALL_PROGRESS_EPS = 0.00002  # one native CAN curvature unit
 _BLIP_MAX_PATH_ANGLE = 0.10  # rad
 _AVIATOR_RECOVERY_RAMP_FRAMES = 10  # 0.5 s @ 20 Hz using ramp_type=3 (Immediate) after stall-blip recovery
 
-# CD6 Nexteer T3T6 PSCM low-speed effective speed floor (calibrated on Drive 4-5 real frames):
-# The CD6 PSCM keeps a nearly constant path_angle/curvature ratio (~15-20 m) down to ~4 m/s (9 mph),
-# whereas multiplying by raw v_ego collapses authority linearly below 14 m/s.
-# Above 14.5 m/s (32.4 mph), v_eff == v_ego identically.
-_CD6_LOW_SPEED_VEFF_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 14.5)
-_CD6_LOW_SPEED_VEFF_VAL = (0.0, 5.5, 10.5, 13.5, 14.8, 14.8, 14.5)
+# Decoded Ford CD6 Nexteer T3T6 PSCM (FIH_LA_function) Pure-Pursuit lookahead half-distance M_eff(v):
+# Drive 18 100 Hz system-ID (n=264,401 clean frames, R^2=0.973) proved Ford's CD6 PSCM executes
+# kappa = c1 / M_eff(v) with a flat ~20.0-20.5 m lookahead half-distance (L_d ~ 41 m) across ALL
+# curvatures below 40 mph, transitioning to ~0.98*v (highway straight) -> ~1.085*v (highway curves).
+# Inverting M_eff(v) directly replaces both the old 14.8 m low-speed v_eff cap and the arbitrary
+# 1.0 -> 1.20 -> 1.34 city curvature cliff that caused 25-34% entry understeer and exit oversteer.
+_CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 17.5, 20.0, 24.5, 29.0, 32.0)
+_CD6_LOOKAHEAD_LO_M = (0.0, 6.0, 13.0, 18.5, 20.0, 20.2, 22.8, 25.0, 28.5, 31.36)
+_CD6_LOOKAHEAD_HI_M = (0.0, 6.0, 13.0, 18.5, 20.5, 20.8, 23.2, 26.2, 31.5, 34.72)
+_CD6_LOOKAHEAD_HI_V_MAX = 32.0
+_CD6_LOOKAHEAD_LO_T_S = 0.98
+_CD6_LOOKAHEAD_HI_T_S = 1.085
+_CD6_LOOKAHEAD_CURV_LO = 0.00035
+_CD6_LOOKAHEAD_CURV_HI = 0.00120
 _GAIN_SPEED_BP = (13.5, 26.82)
-_CD6_CURV_BP = (0.0007, 0.0025, 0.006)
-_CD6_LOW_CURV_BP = (0.0007, 0.00035)  # city keeps 0.0007; highway ramps gently above 0.00035 so LC & sweepers track ~1.0x
-_CD6_MID_CURV_BP = (0.0025, 0.0015)   # city keeps 0.0025 (99% lock-in); highway reaches 1.05x by 0.0015 sweepers
 _NEXTGEN_LOW_CURV_BP = (0.0007, 0.0005)   # non-CD6 Next-Gen: calm straightaways at both city & highway
 _NEXTGEN_MID_CURV_BP = (0.0025, 0.0014)   # non-CD6 Next-Gen: reaches hwy_mid cleanly on 1.1-1.2 m/s^2 sweepers
 _NEXTGEN_HIGH_CURV_BP = (0.0060, 0.0026)  # non-CD6 Next-Gen: reaches calibrated hwy_high within PSCM 2.0 m/s^2 envelope
@@ -683,34 +688,24 @@ class StarPilotFordController:
     # so bypassing avoids holding elevated curve gain during corner exit.
     _kappa_for_gain = abs(kappa_cmd) if self.use_nextgen_control else self.smoother.kappa_schedule(abs(kappa_cmd))
     if is_aviator:
-      # CD6 (Lincoln Aviator / Ford Explorer) slip-corrected 3-point gain curve (Drive 5 exact plant-ID:
-      # measured pa/(act*v) = 1.22x @ 30-40 mph, 1.11-1.18x @ 40-50 mph, 1.05x @ 50+ mph; hi = 1.37x @ 30-40 mph):
-      # - Straights (<=0.0007): calm on-center damping
-      # - Gentle/medium curves: speed-scheduled mid knee (0.0025 city -> 0.0015 highway) preserves 99%
-      #   city lock-in while closing the ~4-5% gentle highway sweeper softness (0.0009-0.0015 rad/m)
-      # - Sharp turns/ramps (>=0.006): 1.34 city / 1.08 highway matches measured Nexteer EPS roll-off cleanly
-      self.mid_gain_calc = _interp_1d(
-        v_ego, _GAIN_SPEED_BP,
-        ((1.20 * self.low_speed_curv_factor), (1.09 * self.high_speed_curv_factor))
-      )
-      self.high_gain_calc = _interp_1d(
-        v_ego, _GAIN_SPEED_BP,
-        ((1.34 * self.low_speed_curv_factor), (1.11 * self.high_speed_curv_factor))
-      )
-      cd6_low_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _CD6_LOW_CURV_BP)
-      cd6_mid_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _CD6_MID_CURV_BP)
-      if _kappa_for_gain <= cd6_low_bp:
-        self.curvature_factor = self.low_gain_calc
-      elif _kappa_for_gain <= cd6_mid_bp:
-        self.curvature_factor = (
-          self.low_gain_calc + (self.mid_gain_calc - self.low_gain_calc) * ((_kappa_for_gain - cd6_low_bp) / (cd6_mid_bp - cd6_low_bp))
-        )
-      elif _kappa_for_gain < 0.006:
-        self.curvature_factor = (
-          self.mid_gain_calc + (self.high_gain_calc - self.mid_gain_calc) * ((_kappa_for_gain - cd6_mid_bp) / (0.006 - cd6_mid_bp))
-        )
-      else:
-        self.curvature_factor = self.high_gain_calc
+      # Decoded Ford CD6 Pure-Pursuit Lookahead inverse M_eff(v, |kappa|):
+      # Flat ~20.0-20.5 m lookahead half-distance below 40 mph (eliminating city entry understeer
+      # and sharp-corner oversteer), smoothly transitioning to ~0.98*v -> 1.085*v on highway curves.
+      low_scale = _interp_1d(v_ego, _GAIN_SPEED_BP, (1.0, self.user_dampening_factor))
+      if chassis_drive_mode in (3, 4):
+        low_scale *= 0.95
+      hi_scale = _interp_1d(v_ego, _GAIN_SPEED_BP, (self.low_speed_curv_factor, self.high_speed_curv_factor))
+      m_lo_base = ((_CD6_LOOKAHEAD_LO_T_S * v_ego) if v_ego > _CD6_LOOKAHEAD_HI_V_MAX
+                   else _interp_1d(v_ego, _CD6_LOOKAHEAD_V_BP, _CD6_LOOKAHEAD_LO_M))
+      m_hi_base = ((_CD6_LOOKAHEAD_HI_T_S * v_ego) if v_ego > _CD6_LOOKAHEAD_HI_V_MAX
+                   else _interp_1d(v_ego, _CD6_LOOKAHEAD_V_BP, _CD6_LOOKAHEAD_HI_M))
+      m_lo = m_lo_base * low_scale
+      m_hi = m_hi_base * hi_scale
+      k_frac = _clip((_kappa_for_gain - _CD6_LOOKAHEAD_CURV_LO) / (_CD6_LOOKAHEAD_CURV_HI - _CD6_LOOKAHEAD_CURV_LO), 0.0, 1.0)
+      lookahead_m = m_lo + k_frac * (m_hi - m_lo)
+      self.mid_gain_calc = (m_lo / v_ego) if v_ego > 0.5 else 1.0
+      self.high_gain_calc = (m_hi / v_ego) if v_ego > 0.5 else 1.0
+      self.curvature_factor = (lookahead_m / v_ego) if v_ego > 0.5 else 1.0
     elif self.use_nextgen_control:
       # Smooth speed-scheduled 3-point city/highway progression for all 20 Hz Next-Gen Fords
       # (CAN-FD BOF, Mach-E, Escape MK4.5, and C2/CD4 Classic CAN):
@@ -788,9 +783,8 @@ class StarPilotFordController:
       closed_loop_trim = self.micro_trim.update(
         kappa_cmd, current_curvature, v_ego, _lat_delay, clean=trim_clean,
       )
-    v_eff = (_interp_1d(v_ego, _CD6_LOW_SPEED_VEFF_BP, _CD6_LOW_SPEED_VEFF_VAL)
-             if (is_aviator and v_ego < 14.5) else v_ego)
-    path_angle_calc = (kappa_cmd + closed_loop_trim) * v_eff * self.curvature_factor
+    denom = lookahead_m if is_aviator else (v_ego * self.curvature_factor)
+    path_angle_calc = (kappa_cmd + closed_loop_trim) * denom
     path_angle = path_angle_calc
 
     # PSCM authority limit clamp.
@@ -855,7 +849,6 @@ class StarPilotFordController:
 
     # Feed post-ROC / post-PSCM-clip realized curvature back into Smith internal model (exact anti-windup).
     if self.nextgen is not None and self.use_nextgen_control:
-      denom = v_eff * self.curvature_factor
       realized_kappa = (path_angle / denom) if denom > 0.1 else kappa_cmd
       self.nextgen.record_applied(realized_kappa)
 
@@ -958,14 +951,19 @@ class StarPilotFordController:
             if 2.6 <= width <= 4.8:
               lane_error_m = (left_y + right_y) * 0.5 + self._lane_center_offset_m
         raw_lat_delay = float(getattr(self.inputs, 'lateral_delay', 0.0))
+        # AviatorAngleAutoTuner applies the 1st-order EPS rack LPF (tau=0.18 s) internally,
+        # so pass the physical transport dead-time L (pinion: lagd - 0.12 tire - 0.15 rack;
+        # yaw: lagd - 0.15 rack) so total phase L + tau matches measured 0x3D3 -> sensor lag.
         if bool(getattr(self.inputs, 'bp_pinion_curvature_enabled', False)):
-          # Align pinion curvature feedback (0x07E) to rack lag rather than full chassis yaw lagd.
           if math.isfinite(raw_lat_delay) and 0.25 <= raw_lat_delay <= 0.60:
-            sensor_delay = max(0.18, raw_lat_delay - 0.13)
+            sensor_delay = max(0.12, raw_lat_delay - 0.27)
           else:
-            sensor_delay = 0.29
+            sensor_delay = 0.16
         else:
-          sensor_delay = raw_lat_delay
+          if math.isfinite(raw_lat_delay) and 0.25 <= raw_lat_delay <= 0.60:
+            sensor_delay = max(0.15, raw_lat_delay - 0.15)
+          else:
+            sensor_delay = 0.28
         self.autotuner.observe(
           dt=obs_dt,
           lat_active=True,

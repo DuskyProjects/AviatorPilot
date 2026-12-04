@@ -992,15 +992,24 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
       return ctrl.curvature_factor
 
-    # Dead straight at 66 mph (<= 0.00035 rad/m) stays at calibrated ANGLE_GAIN_LINCOLN_AVIATOR[0] (1.00x)
-    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.00025), 1.00, places=3)
-    # Highway lane-centering / gentle sweeper band (0.0005 rad/m) begins ramping smoothly above 1.00x
-    self.assertGreater(eval_gain(cp_av, 29.5, 0.0005), 1.005)
-    # Gentle 66 mph highway sweeper (0.0015 rad/m) reaches full 1.09x mid_gain_calc (1/0.920 measured plant)
-    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.0015), 1.09, places=3)
-    # City speed (<= 13.5 m/s) preserves exact 0.0025 mid knee (1.0 -> 1.20)
-    self.assertAlmostEqual(eval_gain(cp_av, 12.0, 0.0016), 1.10, places=2)
-    self.assertAlmostEqual(eval_gain(cp_av, 12.0, 0.0025), 1.20, places=2)
+    # Decoded Ford CD6 Pure-Pursuit Lookahead Inverse M_eff(v, |kappa|):
+    # - Highway straight at 66 mph (<= 0.00035 rad/m): ~28.98 m -> 0.982x v_ego
+    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.00025), 28.977 / 29.5, places=3)
+    # - Highway gentle sweeper (0.00075 rad/m): smoothly blends toward curve lookahead
+    g_mid = eval_gain(cp_av, 29.5, 0.00075)
+    self.assertGreater(g_mid, 1.02)
+    self.assertLess(g_mid, 1.06)
+    # - Highway curve at 66 mph (>= 0.0012 rad/m): ~32.04 m -> 1.086x v_ego
+    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.0015), 32.037 / 29.5, places=3)
+    # - High-speed Autobahn continuity (> 32 m/s): linear constant-time lookahead (no endpoint dropoff!)
+    self.assertAlmostEqual(eval_gain(cp_av, 38.0, 0.00020), 0.980, places=3)
+    self.assertAlmostEqual(eval_gain(cp_av, 38.0, 0.00150), 1.085, places=3)
+    # - City speed (12.0 m/s): flat ~20.1-20.6 m lookahead across straight & curves (zero arbitrary cliff!)
+    g_city_str = eval_gain(cp_av, 12.0, 0.00020)
+    g_city_crv = eval_gain(cp_av, 12.0, 0.00250)
+    self.assertAlmostEqual(g_city_str * 12.0, 20.07, delta=0.15)
+    self.assertAlmostEqual(g_city_crv * 12.0, 20.61, delta=0.15)
+    self.assertLess(abs(g_city_crv - g_city_str), 0.06)
     # Non-CD6 Next-Gen highway curve breakpoints:
     # - BOF (F-150 0.95/0.95) stays flat at 0.95 across straight & highway curves
     # - Mach-E (0.92/1.10) & C2/CD4 (Escape MK4 1.00/1.15) stay calm on straights (<=0.0005),
@@ -1085,9 +1094,11 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     step_left_help = run_torque_step(-1.0, +3.5)
     self.assertLess(step_left_opp, step_left_help * 0.85, "Opposing right torque failed to throttle left turn ROC")
 
-    # 3. Autotuner delay alignment: pinion mode shifts valid lagd by -0.13 s (and falls back to 0.29 s when 0),
-    #    while yaw-mode Fords pass raw lagd untouched.
-    for pinion_en, raw_delay, expected_delay in ((True, 0.43, 0.30), (True, 0.0, 0.29), (False, 0.43, 0.43)):
+    # 3. Autotuner transport dead-time L alignment (paired with RACK_LPF_TAU_S=0.18 s inside autotuner):
+    #    pinion mode shifts valid lagd by -0.27 s (fallback 0.16 s); yaw mode shifts by -0.15 s (fallback 0.28 s).
+    for pinion_en, raw_delay, expected_delay in (
+      (True, 0.43, 0.16), (True, 0.0, 0.16), (False, 0.43, 0.28), (False, 0.0, 0.28),
+    ):
       seen_delays = []
       model = SimpleNamespace(
         meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),

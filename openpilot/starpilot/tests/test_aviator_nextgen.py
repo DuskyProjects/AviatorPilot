@@ -171,6 +171,23 @@ class TestAviatorNextGenControl(unittest.TestCase):
     self.assertGreater(damper.hunt_intensity, 0.80)
     self.assertLess(peak_noisy_late, 0.00018)
 
+    # 4c. Subtle highway ripples (+-0.00014) and gentle highway curves (road_kappa=0.00040)
+    #     must NEVER false-fire the damper or starve LaneCentering (Drive 18 root cause fix).
+    damper.reset()
+    for step in range(2000):
+      t = step * 0.01
+      cmd = 0.00014 * math.sin(2.0 * math.pi * 0.20 * t)
+      out = damper.update(cmd, 29.5, road_kappa_max=0.00015, enabled=True)
+      self.assertEqual(out, cmd)
+    self.assertEqual(damper.hunt_intensity, 0.0)
+    damper.reset()
+    for step in range(2000):
+      t = step * 0.01
+      cmd = 0.00025 * math.sin(2.0 * math.pi * 0.20 * t)
+      out = damper.update(cmd, 29.5, road_kappa_max=0.00040, enabled=True)
+      self.assertEqual(out, cmd)
+    self.assertEqual(damper.hunt_intensity, 0.0)
+
     # 5. Highway Smith relative authority tapers tighter at 70 mph while staying full in city turns
     sp_city = AviatorSmithPredictor(dt=0.01)
     sp_hwy = AviatorSmithPredictor(dt=0.01)
@@ -183,9 +200,16 @@ class TestAviatorNextGenControl(unittest.TestCase):
     self.assertLessEqual(t_hwy, 0.0020 * sp_hwy.config.smith_max_rel_corr_hwy + 1e-9)
 
   def test_c3_clothoid_rate_stays_inside_panda_100hz_bounds_including_driver_press(self):
-    ng = AviatorNextGenLateral(dt=0.01)
+    # Drive 18 proved 0x3D3 c3 has zero physical effect in angle-primary mode (Delta R^2 = 0.00003),
+    # so default CD6 config keeps wire c3 off while opt-in config remains strictly Panda-safe.
+    self.assertFalse(DEFAULT_AVIATOR_PLANT_CONFIG.enable_c3_clothoid_ff)
+    ng_default = AviatorNextGenLateral(dt=0.01)
     v = 18.0
     path_x = [v * t for t in MODEL_T_IDXS]
+    sharp_yr = [0.012 * min(1.0, t / 0.4) * v for t in MODEL_T_IDXS]
+    self.assertEqual(ng_default.compute_c3_rate(v, sharp_yr, path_x, bypass=False), 0.0)
+
+    ng = AviatorNextGenLateral(dt=0.01, config=AviatorPlantConfig(enable_c3_clothoid_ff=True))
 
     # Straight road: strictly 0.0 (including Drive 3 p95 straightaway modelV2 noise 4.4e-5 1/m^2)
     zeros = [0.0] * len(MODEL_T_IDXS)
@@ -358,14 +382,14 @@ class TestAviatorNextGenControl(unittest.TestCase):
     l_pin, t_pin = pm.dynamics(30.0, 0.43, pinion_feedback=True)
     self.assertAlmostEqual(t_yaw, t_pin, places=6)
     self.assertAlmostEqual(l_yaw - l_pin, DEFAULT_AVIATOR_PLANT_CONFIG.pinion_sensor_offset_s, places=3)
-    self.assertAlmostEqual(l_pin + t_pin, 0.30, delta=0.015)
+    self.assertAlmostEqual(l_pin + t_pin, 0.33, delta=0.015)
 
-    # Simulate a real highway curve entry on a pinion car (pinion L=0.10, tau=0.20; lagd=0.43):
-    # pinion_feedback=True must NOT fight turn-in (d_est ~ 0, trim >= -1e-5), whereas yaw-assumed fights!
+    # Simulate a real highway curve entry on a Drive-18 calibrated pinion car (pinion L=0.14, tau=0.19; lagd=0.43):
+    # pinion_feedback=True must NOT fight turn-in (d_est ~ 0, trim >= -3e-5), whereas yaw-assumed fights!
     sp_pin = AviatorSmithPredictor(dt=0.01, config=DEFAULT_AVIATOR_PLANT_CONFIG)
-    pipe = [0.0] * 10  # 100 ms pinion dead-time
+    pipe = [0.0] * 14  # 140 ms pinion dead-time
     y_pin = 0.0
-    a_pin = math.exp(-0.01 / 0.20)
+    a_pin = math.exp(-0.01 / 0.19)
     min_trim = 0.0
     for step in range(250):  # 2.5 s highway curve ramp 0 -> 0.0014 rad/m
       ref = 0.0014 * min(1.0, step * 0.01 / 1.5)

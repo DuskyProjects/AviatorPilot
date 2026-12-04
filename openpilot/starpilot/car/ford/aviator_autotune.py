@@ -74,11 +74,11 @@ SPECS: dict[str, ParamSpec] = {
     auto_max=1.35,
     step=0.01,
     max_update=0.02,
-    min_duration_s=2.0,   # 2.0 s of clean low/mid-speed cornering (cadence-independent)
-    cooldown_s=15.0,
-    deadband_low=0.96,
-    deadband_high=1.04,
-    min_energy_s=2.0 * (0.0012 ** 2),
+    min_duration_s=2.5,   # 2.5 s of clean low/mid-speed cornering (cadence-independent)
+    cooldown_s=20.0,
+    deadband_low=0.95,
+    deadband_high=1.05,
+    min_energy_s=2.5 * (0.0012 ** 2),
   ),
   KEY_HIGH_SPEED: ParamSpec(
     key=KEY_HIGH_SPEED,
@@ -89,11 +89,11 @@ SPECS: dict[str, ParamSpec] = {
     auto_max=1.35,
     step=0.01,
     max_update=0.02,
-    min_duration_s=2.0,   # 2.0 s of clean highway curves
-    cooldown_s=15.0,
-    deadband_low=0.96,
-    deadband_high=1.04,
-    min_energy_s=2.0 * (0.0010 ** 2),
+    min_duration_s=2.5,   # 2.5 s of clean highway curves
+    cooldown_s=20.0,
+    deadband_low=0.95,
+    deadband_high=1.05,
+    min_energy_s=2.5 * (0.0010 ** 2),
   ),
   KEY_HIGH_DAMPENING: ParamSpec(
     key=KEY_HIGH_DAMPENING,
@@ -104,11 +104,11 @@ SPECS: dict[str, ParamSpec] = {
     auto_max=1.15,
     step=0.01,
     max_update=0.01,
-    min_duration_s=3.0,   # 3.0 s of clean highway straightaways
-    cooldown_s=15.0,
-    deadband_low=0.93,
-    deadband_high=1.06,
-    min_energy_s=3.0 * (0.00018 ** 2),
+    min_duration_s=5.0,   # 5.0 s of clean highway straightaways
+    cooldown_s=30.0,
+    deadband_low=0.92,
+    deadband_high=1.08,
+    min_energy_s=5.0 * (0.00018 ** 2),
   ),
   KEY_LANE_CHANGE: ParamSpec(
     key=KEY_LANE_CHANGE,
@@ -155,9 +155,10 @@ MAX_ACCEL_MPS2 = 2.0               # ignore hard braking / hard launches
 MAX_DRIVER_TORQUE_NM = 1.0         # ignore when hands exert >1 Nm on wheel
 MAX_EPS_CURRENT_AMPS = 30.0        # pause learning under high EPS motor current / near-thermal load
 EPS_CURRENT_SENTINEL_AMPS = 135.0  # 0xFFF NoDataExists on 0x082 SteMdule_I_Est decodes to 140.75 A
-DEFAULT_DELAY_S = 0.42             # lagd baseline (0.22 actuator + 0.20 estimator offset)
-MIN_DELAY_S = 0.15
+DEFAULT_DELAY_S = 0.28             # default transport dead-time L (paired with RACK_LPF_TAU_S=0.18 s)
+MIN_DELAY_S = 0.08
 MAX_DELAY_S = 0.60                 # real 2020 Aviator LiveDelay measures ~0.42-0.49 s
+RACK_LPF_TAU_S = 0.18              # 1st-order EPS rack bandwidth (Drive 18 FOPDT R^2=0.973)
 LEARNING_RATE = 0.12               # damped exponential gain step per update
 LIVE_RAMP_RATE_PER_S = 0.02        # smooth in-memory factor transition (imperceptible)
 MANUAL_OVERRIDE_GRACE_S = 60.0     # pause adapting a key after manual Galaxy change
@@ -246,6 +247,7 @@ class AviatorAngleAutoTuner:
 
     # Delay-alignment command ring buffer: (t, kappa_cmd, v_ego, lane_change); 160 covers 1.6 s @ 100 Hz
     self._history: deque[tuple[float, float, float, bool]] = deque(maxlen=160)
+    self._cmd_filt: float | None = None
 
     # Straightaway oscillation tracker
     self._osc_side: int = 0
@@ -293,6 +295,7 @@ class AviatorAngleAutoTuner:
       enabled = bool(enabled)
       if not enabled and self._enabled:
         self._pending_writes.clear()
+        self._cmd_filt = None
         for bucket in self._buckets.values():
           bucket.reset()
         self._osc_reversals.clear()
@@ -390,6 +393,7 @@ class AviatorAngleAutoTuner:
     with self._lock:
       self._engaged_s = 0.0
       self._history.clear()
+      self._cmd_filt = None
       self._osc_side = 0
       self._osc_reversals.clear()
       self._lane_osc_side = 0
@@ -500,12 +504,14 @@ class AviatorAngleAutoTuner:
       if not self._enabled:
         self._engaged_s = 0.0
         self._history.clear()
+        self._cmd_filt = None
         self._prev_v_ego = v_ego if math.isfinite(v_ego) else None
         return
 
       if not all(math.isfinite(x) for x in (v_ego, kappa_cmd, measured_curvature, steering_torque, eps_current_amps)):
         self._engaged_s = 0.0
         self._history.clear()
+        self._cmd_filt = None
         self._prev_v_ego = None
         return
 
@@ -514,6 +520,7 @@ class AviatorAngleAutoTuner:
       if drive_mode_changed:
         self._engaged_s = 0.0
         self._history.clear()
+        self._cmd_filt = None
         self._osc_side = 0
         self._osc_reversals.clear()
         for bucket in self._buckets.values():
@@ -549,6 +556,7 @@ class AviatorAngleAutoTuner:
       if not clean_frame:
         self._engaged_s = 0.0
         self._history.clear()
+        self._cmd_filt = None
         self._osc_side = 0
         self._osc_reversals.clear()
         self._lane_osc_side = 0
@@ -591,33 +599,42 @@ class AviatorAngleAutoTuner:
       if delayed is None:
         return
       cmd_d, v_d, lc_d = delayed
-      abs_cmd = abs(cmd_d)
-      same_sign = (cmd_d * measured_curvature) > 0.0
+      # Filter delayed command through the physical 1st-order EPS rack bandwidth (tau=0.18 s)
+      # so high-frequency phase-lead/preview spikes never bias gain_ratio downward.
+      if self._cmd_filt is None:
+        self._cmd_filt = cmd_d
+      else:
+        alpha_rack = 1.0 - math.exp(-dt / RACK_LPF_TAU_S)
+        self._cmd_filt += alpha_rack * (cmd_d - self._cmd_filt)
+      cmd_f = self._cmd_filt
+      abs_cmd = abs(cmd_f)
+      same_sign = (cmd_f * measured_curvature) > 0.0
 
       # 1. Active lane-change regime
       if lc_d and lane_change:
         if v_d >= LANE_CHANGE_MIN_MPS and abs_cmd >= 0.0005 and same_sign:
-          self._observe_gain_bucket(KEY_LANE_CHANGE, cmd_d, measured_curvature, dt)
+          self._observe_gain_bucket(KEY_LANE_CHANGE, cmd_f, measured_curvature, dt)
         return
 
       # 2. Low/mid-speed curve regime (FordLowSpeedFactor_ang)
       if LOW_SPEED_MIN_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= 0.0012 and same_sign:
-        self._observe_gain_bucket(KEY_LOW_SPEED, cmd_d, measured_curvature, dt)
+        self._observe_gain_bucket(KEY_LOW_SPEED, cmd_f, measured_curvature, dt)
         return
 
       # 3. High-speed curve regime (FordHighSpeedFactor_ang)
       if v_d >= HIGH_SPEED_MIN_MPS and abs_cmd >= 0.0010 and same_sign:
-        self._observe_gain_bucket(KEY_HIGH_SPEED, cmd_d, measured_curvature, dt)
+        self._observe_gain_bucket(KEY_HIGH_SPEED, cmd_f, measured_curvature, dt)
         return
 
       # 4. High-speed straightaway / gentle curve regime (FordHighSpeedDampening_ang)
       if v_d >= HIGH_SPEED_MIN_MPS and abs_cmd <= 0.00065:
-        # Include zero-crossing samples (abs_cmd < 0.00015) where phase-lagged tracking error peaks.
-        self._observe_straight_oscillation(cmd_d, measured_curvature)
+        # Compare measured curvature against FOPDT-aligned cmd_f (L + RACK_LPF_TAU_S) so normal
+        # EPS rack lag never mimics straightaway hunting, while real oscillation still fires.
+        self._observe_straight_oscillation(cmd_f, measured_curvature)
         # Pause open-loop gain-ratio estimation while the ping-pong damper is actively
         # reshaping AC commands, while still allowing oscillation & lane-pingpong backoff above.
         if abs_cmd >= 0.00015 and same_sign and not damper_active:
-          self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_d, measured_curvature, dt)
+          self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_f, measured_curvature, dt)
 
   def _observe_straight_oscillation(self, cmd_d: float, meas: float) -> None:
     err = meas - cmd_d

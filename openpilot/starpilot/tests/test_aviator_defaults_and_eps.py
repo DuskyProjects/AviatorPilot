@@ -277,7 +277,7 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     cs_stressed.canValid = True
     cs_stressed.vEgo = 28.0
     cs_stressed.vEgoRaw = 28.0
-    cs_stressed.steeringTorque = -3.0  # Opposing right turn
+    cs_stressed.steeringTorque = 3.0  # Opposing right turn (+left CCW torque opposes +right curvature)
     CS_stressed = SimpleNamespace(
       out=cs_stressed.as_reader(),
       eps_current_amps=55.0,

@@ -109,9 +109,9 @@ class AviatorAutoTuneTest(unittest.TestCase):
       tuner_damp,
       seconds=14.0,
       v_ego=29.5,
-      delay_s=0.24,
+      delay_s=0.16,
       cmd_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * t),
-      meas_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * (t - 0.50)),
+      meas_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * (t - 0.60)),
       damper_active=True,
       lane_centering_enabled=True,
       lane_error_m=0.0,
@@ -368,15 +368,15 @@ class AviatorAutoTuneTest(unittest.TestCase):
 
   def test_oscillation_cooldown_blocks_immediate_upward_bounce_and_preserves_down_reason(self):
     tuner = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.96})
-    # Pure phase-lagged 0.20 Hz straightaway oscillation (unit amplitude -> gain_ratio=1.0 inside deadband,
-    # so oscillation detector specifically triggers backoff 0.96 -> 0.95).
+    # Pure phase-lagged 0.20 Hz straightaway oscillation (+260 ms excess lag beyond L=0.16 + tau=0.18 = 0.34 s,
+    # unit amplitude -> gain_ratio=1.0 inside deadband, so oscillation detector triggers backoff 0.96 -> 0.95).
     _feed(
       tuner,
       seconds=14.0,
       v_ego=29.5,
-      delay_s=0.24,
+      delay_s=0.16,
       cmd_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * t),
-      meas_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * (t - 0.50)),
+      meas_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * (t - 0.60)),
     )
     self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 0.95)
     self.assertEqual(tuner.get_last_reason(KEY_HIGH_DAMPENING, old_val=0.96, new_val=0.95), "oscillation")
@@ -402,6 +402,53 @@ class AviatorAutoTuneTest(unittest.TestCase):
     self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 0.96)
     self.assertEqual(tuner.get_last_reason(KEY_HIGH_DAMPENING, old_val=0.98, new_val=0.96), "oscillation")
     self.assertTrue(tuner.get_last_reason(KEY_HIGH_DAMPENING, old_val=0.95, new_val=0.96).startswith("gain_ratio="))
+
+  def test_rack_lpf_eliminates_dynamic_phase_lead_bias_on_nominal_car(self):
+    # Realistic 1.00x FOPDT Ford EPS (L=0.16 s, tau=0.18 s) driven by curves with +0.10 s derivative lead:
+    # RACK_LPF_TAU_S=0.18 s must eliminate the 8-15% downward gain_ratio bias that caused Drive 18 thrashing,
+    # while a genuine 0.80x understeering FOPDT car still adapts upward cleanly.
+    dt = 0.05
+    a_plant = math.exp(-dt / 0.18)
+    for plant_gain, expect_up in ((1.00, False), (0.80, True)):
+      tuner = AviatorAngleAutoTuner()
+      pipe = [0.0] * 3  # 150 ms dead-time
+      meas = 0.0
+      for i in range(400):  # 20 s of dynamic city S-curves with derivative lead spikes
+        t = i * dt
+        base = 0.0025 * math.sin(2.0 * math.pi * 0.22 * t)
+        deriv = 0.0025 * (2.0 * math.pi * 0.22) * math.cos(2.0 * math.pi * 0.22 * t)
+        cmd = base + 0.10 * deriv
+        delayed = pipe.pop(0)
+        pipe.append(cmd)
+        meas = a_plant * meas + (1.0 - a_plant) * (plant_gain * delayed)
+        tuner.observe(
+          dt=dt, lat_active=True, v_ego=15.0, a_ego=0.0, kappa_cmd=cmd, measured_curvature=meas,
+          lateral_delay_s=0.16, steering_pressed=False, steering_torque=0.1, human_turn=False,
+          stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+          deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        )
+      if expect_up:
+        self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+      else:
+        self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
+
+    # Normal 1.00x FOPDT highway straightaway sway (L=0.16 s, tau=0.18 s) must NOT false-fire oscillation!
+    tuner_hwy = AviatorAngleAutoTuner()
+    pipe_h = [0.0] * 3
+    meas_h = 0.0
+    for i in range(400):
+      t = i * dt
+      cmd = 0.00032 * math.sin(2.0 * math.pi * 0.20 * t)
+      delayed = pipe_h.pop(0)
+      pipe_h.append(cmd)
+      meas_h = a_plant * meas_h + (1.0 - a_plant) * delayed
+      tuner_hwy.observe(
+        dt=dt, lat_active=True, v_ego=29.5, a_ego=0.0, kappa_cmd=cmd, measured_curvature=meas_h,
+        lateral_delay_s=0.16, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+      )
+    self.assertEqual(tuner_hwy.get_targets()[KEY_HIGH_DAMPENING], 1.0)
 
 
 if __name__ == "__main__":
