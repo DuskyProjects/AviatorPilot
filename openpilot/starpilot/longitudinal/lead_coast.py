@@ -220,7 +220,7 @@ def feather_mild_lead_decel(target: float, a_prev: float, *, radar_state, mpc_so
   """Feather mild lead-slowdown braking into natural coast/regen like factory ACC.
 
   - Never delays throttle release (positive -> 0.0 m/s^2 is always immediate).
-  - Never touches strong braking (target <= -1.35 m/s^2), short TTC, tight headway,
+  - Never touches strong braking (target <= -2.0 m/s^2), short TTC, tight headway,
     hard lead braking, low-speed stops, FCW, or non-lead sources (curves, SLC, ForceStop).
   """
   if (not active or stopping or force_stop or fcw or mpc_source not in LEAD_SOURCES or

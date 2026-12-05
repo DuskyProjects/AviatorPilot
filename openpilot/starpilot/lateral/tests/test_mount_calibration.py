@@ -322,6 +322,44 @@ class TestMountCalibration(unittest.TestCase):
     rd._update_mount_geometry(sm)
     self.assertEqual(learner.geometry.camera_y_samples, 1)
 
+  def test_learned_radar_to_camera_matches_tracks_without_breaking_vision_lead_horizon(self):
+    from types import SimpleNamespace
+    try:
+      from openpilot.cereal import log
+      from openpilot.selfdrive.controls.radard import KalmanParams, RADAR_TO_CAMERA, Track, get_lead
+      from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LEAD_T_IDXS_MODEL, lead_horizon_matches
+    except ImportError:
+      self.skipTest('radard/long_mpc require Linux capnp runtime')
+
+    # Learned long-hood offset (2.25 m vs stock 1.52 m):
+    learned_dx = 2.25
+    model_lead = SimpleNamespace(
+      prob=0.95,
+      x=[float(25.0 + learned_dx + 20.0 * t) for t in LEAD_T_IDXS_MODEL],
+      y=[0.0] * len(LEAD_T_IDXS_MODEL),
+      v=[20.0] * len(LEAD_T_IDXS_MODEL),
+      a=[0.0] * len(LEAD_T_IDXS_MODEL),
+      t=list(LEAD_T_IDXS_MODEL),
+      xStd=[1.0] * len(LEAD_T_IDXS_MODEL),
+      yStd=[1.0] * len(LEAD_T_IDXS_MODEL),
+      vStd=[1.0] * len(LEAD_T_IDXS_MODEL),
+    )
+
+    # 1. With radar tracks present, match_vision_to_track uses learned 2.25 m offset accurately
+    trk = Track(7, 20.0, KalmanParams(0.05))
+    trk.update(25.0, 0.0, 0.0, 20.0)
+    matched = get_lead(20.0, True, {7: trk}, model_lead, 20.0, 0.95, low_speed_override=False, radar_to_camera=learned_dx)
+    self.assertTrue(matched['radar'])
+    self.assertEqual(matched['radarTrackId'], 7)
+
+    # 2. When radar drops out (vision-only fallback), dRel keeps canonical RADAR_TO_CAMERA so
+    # long_mpc.lead_horizon_matches() continues to pass instead of dropping model lead forecasts.
+    vision_dict = get_lead(20.0, True, {}, model_lead, 20.0, 0.95, low_speed_override=False, radar_to_camera=learned_dx)
+    self.assertFalse(vision_dict['radar'])
+    self.assertAlmostEqual(vision_dict['dRel'], model_lead.x[0] - RADAR_TO_CAMERA, places=6)
+    vision_lead = log.RadarState.LeadData.new_message(**vision_dict)
+    self.assertTrue(lead_horizon_matches(model_lead, vision_lead, 20.0, 20.0))
+
 
 if __name__ == '__main__':
   unittest.main()

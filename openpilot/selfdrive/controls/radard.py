@@ -191,7 +191,10 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
   if track is not None:
     lead_dict = track.get_RadarState(lead_prob)
   elif (track is None) and ready and (lead_prob > .5):
-    lead_dict = get_RadarState_from_vision(lead_msg, v_ego, model_v_ego, lead_prob, radar_to_camera=radar_to_camera)
+    # Keep canonical RADAR_TO_CAMERA on vision-only fallback leads so downstream MPC
+    # lead_horizon_matches() (<= 1 mm contract), stop_release, and path_markers stay exact,
+    # while match_vision_to_track above uses learned radar_to_camera for radar association.
+    lead_dict = get_RadarState_from_vision(lead_msg, v_ego, model_v_ego, lead_prob)
 
   if low_speed_override:
     low_speed_tracks = [c for c in tracks.values() if c.potential_low_speed_lead(v_ego)]

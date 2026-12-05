@@ -235,6 +235,21 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     self.assertTrue(cc_ctrl.precharge_request)
     self.assertTrue(cc_ctrl.brake_request)
 
+    # 3. Mild step into EV regen (-0.40 from 0.0) feathers BOTH accel AND gas (AccPrpl_A_Rq regen)
+    # smoothly at -0.8 m/s^3 instead of stepping gas instantaneously to -0.40.
+    cc_ctrl.accel = 0.0
+    cc_ctrl.bp_accel_last = 0.0
+    cc_ctrl.precharge_request = False
+    cc_ctrl.brake_request = False
+    cc_step = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_step.actuators.accel = -0.40
+    cc_ctrl.frame = 4
+    out_step, _ = cc_ctrl.update(cc_step.as_reader(), cs, 40_000_000)
+    self.assertAlmostEqual(out_step.accel, -0.016, places=4)
+    self.assertAlmostEqual(out_step.gas, -0.016, places=4)
+    self.assertFalse(cc_ctrl.precharge_request)
+    self.assertFalse(cc_ctrl.brake_request)
+
   def test_longitudinal_planner_mpc_aggressive_radar_vs_vision_and_mild_coast(self):
     from opendbc.car.gm.interface import CarInterface as GMInterface
     from opendbc.car.gm.values import CAR as GM_CAR

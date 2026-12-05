@@ -249,7 +249,9 @@ class ForceStopRuntime:
         preserved_until = (stamp + 10_000_000_000) if (gas_override and was_active) else self.policy.override_until_ns
         self.resume.reset()
         self.policy.reset()
-        if gas_override and preserved_until > stamp:
+        # Keep the 10 s override cooldown alive across the 1-2 frame pedal-lift handoff where
+        # gasPressed clears before longActive re-engages, while clearing immediately on cancel/brake.
+        if state.enabled and not car.brakePressed and preserved_until > stamp:
           self.policy.override_until_ns = preserved_until
         self.plan = StopPlan()
         return self.plan

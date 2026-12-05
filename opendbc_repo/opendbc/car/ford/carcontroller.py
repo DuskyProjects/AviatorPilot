@@ -292,7 +292,8 @@ class CarController(CarControllerBase):
               if accel < floor:
                 accel = floor
                 if gas != CarControllerParams.INACTIVE_GAS:
-                  gas = min(gas, accel)
+                  # Feather propulsion/EV-regen channel alongside accel (floor is strictly <= -0.016 < 0.0).
+                  gas = accel
             accel_pitch_compensated = accel + accel_due_to_pitch
           self.bp_accel_last = accel
         else:
