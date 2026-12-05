@@ -11,14 +11,17 @@ from openpilot.starpilot.conditional_mode.stop import (
   FROZEN_RAW_STOP_DISTANCE_M, STOP_MODEL_RELEASE_MARGIN_M, StopFrame as LightFrame, StopLead, StopLightDetector,
 )
 from openpilot.starpilot.lead_tracking import LeadDetector
+from openpilot.starpilot.lateral.mount_calibration import CachedMountOffsetReader
 from openpilot.starpilot.longitudinal.enhanced_stop_hold import selected as always_hold_selected
-from openpilot.starpilot.longitudinal.force_stop import ForceStop, StopFrame, StopPlan, vehicle_tune
+from openpilot.starpilot.longitudinal.force_stop import (
+  ForceStop, SMOOTH_HANDOFF_RESERVE_M, StopFrame, StopPlan, vehicle_tune,
+)
+from openpilot.starpilot.longitudinal.force_stop_braking import STOP_RESERVE_M, eligible as distance_braking_eligible, kona_eligible
 from openpilot.starpilot.model_geometry import (
   STANDSTILL_RELEASE_SPEED_MPS, road_curvature, standstill_clear_horizon, standstill_release_speed,
 )
 from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.longitudinal.stop_resume import StopResume
-from openpilot.starpilot.longitudinal.force_stop_braking import eligible as distance_braking_eligible, kona_eligible
 from openpilot.starpilot.speed_limits.vision.stop_observation import CONTROL_STOP_MAX_AGE_NS, StopConfirmation
 
 
@@ -100,9 +103,10 @@ def dashboard_stop_sign(sm, *, now_ns: int, drive_id: int) -> bool:
 
 
 class ForceStopRuntime:
-  def __init__(self, params):
+  def __init__(self, params, *, mount_reader: CachedMountOffsetReader | None = None):
     self.params = params
     self.policy = ForceStop()
+    self._mount_reader = mount_reader if mount_reader is not None else CachedMountOffsetReader()
     self.resume = StopResume()
     self.vision_stop = StopConfirmation()
     self.vision_ranged_ns = 0
@@ -280,18 +284,27 @@ class ForceStopRuntime:
       distance_enabled = distance_braking_eligible(cp)
       # Preserve full-approach distance_control strictly for sealed Hyundai profiles (Ioniq 6 / Ioniq 5 PE),
       # and preserve Kona's sealed distance_handoff behavior. All other OP-long vehicles (Ford, Honda,
-      # Toyota, GM, Subaru, VW, etc.) use smooth_handoff (moving preview tracking + STOP_RESERVE_M ceiling +
-      # 4.5 m handoff) so ForceStop stops smoothly at the line instead of 6+ m early.
+      # Toyota, GM, Subaru, VW, etc.) use smooth_handoff (moving preview tracking + camera-to-bumper
+      # stop reserve + 4.5 m handoff) so the front bumper stops cleanly right behind the stop bar
+      # instead of inside the crosswalk or 6+ m early.
       base_tune = vehicle_tune(str(cp.carFingerprint))
       sealed_distance_control = str(cp.carFingerprint) in ('HYUNDAI_IONIQ_6', 'HYUNDAI_IONIQ_5_PE')
       handoff_mode = distance_enabled and not sealed_distance_control
       smooth_handoff = handoff_mode and not kona_eligible(cp) and base_tune.distance_bias_m == 0.0
       handoff_m = min(base_tune.handoff_m, 4.5) if smooth_handoff else base_tune.handoff_m
+      stop_reserve_m = base_tune.stop_reserve_m
+      if smooth_handoff:
+        stop_reserve_m = SMOOTH_HANDOFF_RESERVE_M
+        geom = self._mount_reader.read(fingerprint=str(cp.carFingerprint))
+        if geom.dx_blend >= 0.5 and math.isfinite(geom.effective_radar_to_camera_m):
+          hood_m = min(2.30, max(1.52, geom.effective_radar_to_camera_m))
+          stop_reserve_m = hood_m + STOP_RESERVE_M
       tune = replace(base_tune,
                      handoff_m=handoff_m,
                      distance_control=distance_enabled and sealed_distance_control,
                      distance_handoff=handoff_mode,
-                     smooth_handoff=smooth_handoff)
+                     smooth_handoff=smooth_handoff,
+                     stop_reserve_m=stop_reserve_m)
       offset_ft = self.offset
       model_stop = frame.light or (self.policy.forcing and self.policy.from_light)
       if (offset_ft == 0 and cp.carFingerprint == GM.CHEVROLET_BOLT_ACC_2022_2023 and is_bolt_euv_longitudinal(cp) and

@@ -100,7 +100,7 @@ SPECS: dict[str, ParamSpec] = {
     default=1.0,
     ui_min=0.25,
     ui_max=1.25,
-    auto_min=0.50,
+    auto_min=0.75,
     auto_max=1.15,
     step=0.01,
     max_update=0.01,
@@ -172,6 +172,9 @@ OSC_MIN_REVERSALS = 4              # >= 4 half-cycles in 12 s (>= 0.17 Hz huntin
 OSC_MIN_SPACING_S = 0.25
 OSC_COOLDOWN_S = 30.0              # at most -0.04 per 120 s persist window (prevents runaway -0.08 drops)
 OSC_UP_BLOCK_S = 120.0             # block open-loop upward gain nudges for 2 min after oscillation backoff
+OSC_ENERGY_TAU_S = 4.0             # EMA window for verifying measured amplitude isn't pure understeer
+OSC_MIN_MEAS_RATIO = 0.85          # require RMS(meas) >= 0.85 * RMS(cmd) so understeer never triggers oscillation
+_LEGACY_HIGH_DAMPENING_MIN = 0.50  # allow smooth upward recovery for devices stranded at old 0.50x auto_min
 
 # Lateral lane-position ping-pong & persistent drift detector (LaneCenteringStrength)
 LANE_MIN_VEGO_MPS = 13.5           # ~30 mph minimum for clean lane-position tuning
@@ -254,6 +257,8 @@ class AviatorAngleAutoTuner:
     self._osc_last_flip_t: float = -1e9
     self._osc_reversals: deque[float] = deque(maxlen=16)
     self._osc_up_block_until: float = -1e9
+    self._osc_cmd_sq_ema: float = 0.0
+    self._osc_meas_sq_ema: float = 0.0
 
     # Lateral lane-position ping-pong & drift tracker (LaneCenteringStrength)
     self._lane_osc_side: int = 0
@@ -300,6 +305,8 @@ class AviatorAngleAutoTuner:
           bucket.reset()
         self._osc_reversals.clear()
         self._osc_side = 0
+        self._osc_cmd_sq_ema = 0.0
+        self._osc_meas_sq_ema = 0.0
         self._lane_osc_reversals.clear()
         self._lane_osc_side = 0
         self._lane_dropout_s = 0.0
@@ -396,6 +403,8 @@ class AviatorAngleAutoTuner:
       self._cmd_filt = None
       self._osc_side = 0
       self._osc_reversals.clear()
+      self._osc_cmd_sq_ema = 0.0
+      self._osc_meas_sq_ema = 0.0
       self._lane_osc_side = 0
       self._lane_osc_reversals.clear()
       self._lane_dropout_s = 0.0
@@ -439,11 +448,20 @@ class AviatorAngleAutoTuner:
   def _step_factor(self, key: str, delta: float, reason: str = "") -> bool:
     spec = SPECS[key]
     current = self._targets[key]
-    if current < spec.auto_min - 1e-6 or current > spec.auto_max + 1e-6:
+    recovering_legacy_damp = (
+      key == KEY_HIGH_DAMPENING
+      and delta > 0.0
+      and (_LEGACY_HIGH_DAMPENING_MIN - 1e-6) <= current < (spec.auto_min - 1e-6)
+    )
+    if (current < spec.auto_min - 1e-6 and not recovering_legacy_damp) or current > spec.auto_max + 1e-6:
       # User manually pushed slider outside the conservative auto-tune envelope; respect it.
       return False
     bounded_delta = max(-spec.max_update, min(spec.max_update, delta))
-    candidate = snap_to_step(current + bounded_delta, spec, clamp_auto=True)
+    if recovering_legacy_damp:
+      # Walk smoothly upward (+0.01/step) back into [0.75, 1.15] instead of jumping straight to 0.75.
+      candidate = snap_to_step(min(spec.auto_min, current + bounded_delta), spec, clamp_auto=False)
+    else:
+      candidate = snap_to_step(current + bounded_delta, spec, clamp_auto=True)
     if abs(candidate - current) < spec.step * 0.5:
       return False
     self._targets[key] = candidate
@@ -523,6 +541,8 @@ class AviatorAngleAutoTuner:
         self._cmd_filt = None
         self._osc_side = 0
         self._osc_reversals.clear()
+        self._osc_cmd_sq_ema = 0.0
+        self._osc_meas_sq_ema = 0.0
         for bucket in self._buckets.values():
           bucket.reset()
 
@@ -559,6 +579,8 @@ class AviatorAngleAutoTuner:
         self._cmd_filt = None
         self._osc_side = 0
         self._osc_reversals.clear()
+        self._osc_cmd_sq_ema = 0.0
+        self._osc_meas_sq_ema = 0.0
         self._lane_osc_side = 0
         self._lane_osc_reversals.clear()
         self._lane_dropout_s = 0.0
@@ -630,13 +652,16 @@ class AviatorAngleAutoTuner:
       if v_d >= HIGH_SPEED_MIN_MPS and abs_cmd <= 0.00065:
         # Compare measured curvature against FOPDT-aligned cmd_f (L + RACK_LPF_TAU_S) so normal
         # EPS rack lag never mimics straightaway hunting, while real oscillation still fires.
-        self._observe_straight_oscillation(cmd_f, measured_curvature)
+        self._observe_straight_oscillation(cmd_f, measured_curvature, dt)
         # Pause open-loop gain-ratio estimation while the ping-pong damper is actively
         # reshaping AC commands, while still allowing oscillation & lane-pingpong backoff above.
         if abs_cmd >= 0.00015 and same_sign and not damper_active:
           self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_f, measured_curvature, dt)
 
-  def _observe_straight_oscillation(self, cmd_d: float, meas: float) -> None:
+  def _observe_straight_oscillation(self, cmd_d: float, meas: float, dt: float) -> None:
+    alpha_e = 1.0 - math.exp(-dt / OSC_ENERGY_TAU_S)
+    self._osc_cmd_sq_ema += alpha_e * (cmd_d * cmd_d - self._osc_cmd_sq_ema)
+    self._osc_meas_sq_ema += alpha_e * (meas * meas - self._osc_meas_sq_ema)
     err = meas - cmd_d
     if abs(err) >= OSC_ERROR_AMP:
       side = 1 if err > 0.0 else -1
@@ -658,10 +683,16 @@ class AviatorAngleAutoTuner:
       and self._t >= bucket.manual_grace_until
       and (self._t - bucket.last_update_t) >= OSC_COOLDOWN_S
     ):
-      self._step_factor(KEY_HIGH_DAMPENING, -spec.step, reason="oscillation")
-      self._osc_up_block_until = self._t + OSC_UP_BLOCK_S
+      rms_cmd = math.sqrt(max(self._osc_cmd_sq_ema, 0.0))
+      rms_meas = math.sqrt(max(self._osc_meas_sq_ema, 0.0))
+      # Genuine hunting/phase-lag oscillation has measured amplitude comparable to or exceeding
+      # command amplitude; pure understeer (e.g. gain_ratio=0.50 on low dampening) produces alternating
+      # residual errors simply because meas lags short of cmd and must NEVER ratchet dampening down.
+      if rms_meas >= OSC_ERROR_AMP and (rms_cmd < 1e-6 or rms_meas >= OSC_MIN_MEAS_RATIO * rms_cmd):
+        self._step_factor(KEY_HIGH_DAMPENING, -spec.step, reason="oscillation")
+        self._osc_up_block_until = self._t + OSC_UP_BLOCK_S
+        bucket.reset()
       self._osc_reversals.clear()
-      bucket.reset()
 
   def _observe_lane_centering(self, lane_error_m: float, dt: float) -> None:
     """Back off LaneCenteringStrength on lane ping-pong; gently boost on persistent one-side drift."""

@@ -678,6 +678,8 @@ def analyze_route_segments(
   best_active_lane_points: list[dict[str, Any]] = []
 
   autotune_events: list[dict[str, Any]] = []
+  bookmarks: list[dict[str, Any]] = []
+  longitudinal_events: list[dict[str, Any]] = []
   segments_scanned = 0
 
   for idx, (seg_num, seg_path) in enumerate(selected, 1):
@@ -703,9 +705,59 @@ def analyze_route_segments(
 
     v_ego = 0.0
     steering_pressed = False
+    brake_pressed = False
+    gas_pressed = False
     lat_active = False
+    long_active = False
     desired_curv = 0.0
     live_delay_s = DEFAULT_DELAY_S
+    a_target = 0.0
+    plan_should_stop = False
+    long_source = ""
+    fs_braking = False
+    fs_holding = False
+    horizon_m: float | None = None
+    model_should_stop = False
+    lead_present = False
+    lead_radar = False
+    lead_dist_m: float | None = None
+    lead_v_mps: float | None = None
+    prev_fs_braking = False
+    prev_fs_holding = False
+    prev_fcw = False
+    last_long_ev_t: dict[str, float] = {}
+
+    def _snapshot(kind: str, at_t_s: float) -> dict[str, Any]:
+      rel_s = round(max(0.0, at_t_s - seg_first_t), 1) if seg_first_t is not None else 0.0
+      return {
+        "kind": kind,
+        "seg": seg_num,
+        "atS": rel_s,
+        "speedMph": round(v_ego * 2.23693629, 1),
+        "longActive": long_active,
+        "latActive": lat_active,
+        "aTarget": round(a_target, 2),
+        "shouldStop": plan_should_stop,
+        "forceStopBraking": fs_braking,
+        "forceStopHolding": fs_holding,
+        "longSource": long_source or None,
+        "horizonM": round(horizon_m, 1) if horizon_m is not None else None,
+        "modelShouldStop": model_should_stop,
+        "leadPresent": lead_present,
+        "leadRadar": lead_radar if lead_present else None,
+        "leadDistM": round(lead_dist_m, 1) if (lead_present and lead_dist_m is not None) else None,
+        "leadSpeedMph": round(lead_v_mps * 2.23693629, 1) if (lead_present and lead_v_mps is not None) else None,
+        "brakePressed": brake_pressed,
+        "gasPressed": gas_pressed,
+      }
+
+    def _record_long_ev(kind: str, at_t_s: float) -> None:
+      if len(longitudinal_events) >= 20:
+        return
+      if at_t_s - last_long_ev_t.get(kind, -1e9) < 2.0:
+        return
+      last_long_ev_t[kind] = at_t_s
+      longitudinal_events.append(_snapshot(kind, at_t_s))
 
     prev_steer_fault = False
     prev_panda_fault = False
@@ -738,6 +790,7 @@ def analyze_route_segments(
         if which not in (
           "carState", "controlsState", "carControl", "modelV2",
           "pandaStates", "selfdriveState", "lateralDelay", "liveDelay", "logMessage",
+          "longitudinalPlan", "starpilotLongitudinalPlan", "radarState", "userBookmark",
         ):
           continue
 
@@ -753,13 +806,62 @@ def analyze_route_segments(
           if v_ego > max_speed_mps and v_ego < 90.0:
             max_speed_mps = v_ego
           steering_pressed = bool(cs.steeringPressed)
+          brake_pressed = bool(getattr(cs, "brakePressed", False))
+          gas_pressed = bool(getattr(cs, "gasPressed", False))
           sf = bool(cs.steerFaultTemporary or cs.steerFaultPermanent)
           if sf and not prev_steer_fault:
             steer_fault_episodes += 1
           prev_steer_fault = sf
 
         elif which == "carControl":
-          lat_active = bool(event.carControl.latActive)
+          cc = event.carControl
+          lat_active = bool(cc.latActive)
+          long_active = bool(getattr(cc, "longActive", False))
+
+        elif which == "longitudinalPlan":
+          lp = event.longitudinalPlan
+          a_val = float(getattr(lp, "aTarget", 0.0))
+          if math.isfinite(a_val):
+            a_target = a_val
+          plan_should_stop = bool(getattr(lp, "shouldStop", False))
+          long_source = str(getattr(lp, "longitudinalPlanSource", "") or "")
+          fcw_now = bool(getattr(lp, "fcw", False))
+          if fcw_now and not prev_fcw:
+            _record_long_ev("fcw", t_s)
+          prev_fcw = fcw_now
+          if (long_active and not lead_present and not brake_pressed and not gas_pressed
+              and v_ego >= 6.0 and a_target <= -1.4):
+            _record_long_ev("phantom_brake_candidate", t_s)
+
+        elif which == "starpilotLongitudinalPlan":
+          slp = event.starpilotLongitudinalPlan
+          fs_braking = bool(getattr(slp, "forceStopBraking", False))
+          fs_holding = bool(getattr(slp, "forceStopHolding", False))
+          if fs_braking and not prev_fs_braking:
+            _record_long_ev("force_stop_braking", t_s)
+          if fs_holding and not prev_fs_holding:
+            _record_long_ev("force_stop_hold", t_s)
+          prev_fs_braking = fs_braking
+          prev_fs_holding = fs_holding
+
+        elif which == "radarState":
+          lead = getattr(event.radarState, "leadOne", None)
+          if lead is not None and bool(getattr(lead, "present", False)):
+            d_val = float(getattr(lead, "dRel", float("nan")))
+            vl_val = float(getattr(lead, "vLead", float("nan")))
+            lead_present = True
+            lead_radar = bool(getattr(lead, "radar", False))
+            lead_dist_m = d_val if math.isfinite(d_val) else None
+            lead_v_mps = vl_val if math.isfinite(vl_val) else None
+          else:
+            lead_present = False
+            lead_radar = False
+            lead_dist_m = None
+            lead_v_mps = None
+
+        elif which == "userBookmark":
+          if len(bookmarks) < 16:
+            bookmarks.append(_snapshot("user_bookmark", t_s))
 
         elif which in ("lateralDelay", "liveDelay"):
           msg = event.lateralDelay if which == "lateralDelay" else event.liveDelay
@@ -855,6 +957,14 @@ def analyze_route_segments(
 
         elif which == "modelV2":
           md = event.modelV2
+          pos = getattr(md, "position", None)
+          pos_x = getattr(pos, "x", None) if pos is not None else None
+          if pos_x is not None and len(pos_x) > 0:
+            hx = float(pos_x[-1])
+            horizon_m = hx if math.isfinite(hx) else None
+          act = getattr(md, "action", None)
+          if act is not None:
+            model_should_stop = bool(getattr(act, "shouldStop", False))
           probs = md.laneLineProbs
           lines = md.laneLines
           has_lines = len(probs) >= 3 and len(lines) >= 3 and len(lines[1].y) >= 1 and len(lines[2].y) >= 1
@@ -1061,6 +1171,8 @@ def analyze_route_segments(
     "curvatureSeries": curv_series,
     "laneSeries": lane_series,
     "routeAdaptations": autotune_events,
+    "bookmarks": bookmarks,
+    "longitudinalEvents": longitudinal_events,
   }
 
 

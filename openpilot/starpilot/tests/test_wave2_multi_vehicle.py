@@ -348,17 +348,53 @@ class TestWave2MultiVehicle(unittest.TestCase):
     from openpilot.starpilot.longitudinal.tests.test_force_stop import BASE, frame as stop_frame
     from openpilot.starpilot.longitudinal.tests.test_force_stop_runtime import DRIVE, Frame as RuntimeFrame
 
-    # 1. Smooth handoff on Ford uses STOP_RESERVE_M ceiling + moving preview tracking (no 6 m early stop)
+    # 1. Smooth handoff on Ford uses camera-to-bumper stop_reserve_m (2.3 m = 1.8 m hood + 0.5 m line)
+    #    + moving preview tracking so front bumper stops cleanly before the stop bar (never inside crosswalk
+    #    and never 6 m early).
+    from openpilot.starpilot.longitudinal.force_stop import SMOOTH_HANDOFF_BUMPER_BACKOFF_M, SMOOTH_HANDOFF_RESERVE_M
     ford_tune = vehicle_tune(str(FORD_CAR.LINCOLN_AVIATOR_MK2))
     self.assertTrue(ford_tune.distance_handoff and ford_tune.smooth_handoff)
     self.assertAlmostEqual(ford_tune.handoff_m, 4.5)
+    self.assertAlmostEqual(ford_tune.stop_reserve_m, SMOOTH_HANDOFF_RESERVE_M)
     fs = ForceStop()
     for tick in range(40):
       plan = fs.step(stop_frame(tick, speed_mps=8.0, horizon_m=27.0, moving_preview=True), ford_tune)
     self.assertTrue(plan.forcing)
     self.assertAlmostEqual(plan.tracked_distance_m, 27.0)
-    self.assertAlmostEqual(plan.speed_ceiling_mps, math.sqrt(2 * MODEL_APPROACH_DECEL * (27.0 - STOP_RESERVE_M)), places=5)
+    self.assertAlmostEqual(plan.speed_ceiling_mps, math.sqrt(2 * MODEL_APPROACH_DECEL * (27.0 - SMOOTH_HANDOFF_RESERVE_M)), places=5)
+    self.assertAlmostEqual(plan.obstacle_m, 27.0 * 0.93 - SMOOTH_HANDOFF_BUMPER_BACKOFF_M, places=5)
     self.assertFalse(plan.should_stop)
+
+    # 1b. Terminal smooth_handoff obstacle reaches STOP_RESERVE_M (~0.5 m) while camera is still
+    #     ~2.47 m from stop bar -> front bumper (~1.86 m ahead of camera) stops cleanly BEFORE the crosswalk!
+    fs_term = ForceStop()
+    for tick in range(25):
+      p_term = fs_term.step(stop_frame(tick, speed_mps=2.0, horizon_m=4.0, moving_preview=False, model_should_stop=True), ford_tune)
+    self.assertTrue(p_term.should_stop)
+    self.assertLess(p_term.obstacle_m, p_term.tracked_distance_m * 0.93)
+    self.assertAlmostEqual(p_term.obstacle_m, max(0.0, p_term.tracked_distance_m * 0.93 - SMOOTH_HANDOFF_BUMPER_BACKOFF_M), places=5)
+
+    # 1c. Runtime adapts stop_reserve_m to converged Mount Calibration hood length (e.g. Mach-E 1.857 m)
+    from pathlib import Path
+    from openpilot.starpilot.lateral.mount_calibration import CachedMountOffsetReader
+    with tempfile.TemporaryDirectory() as tmp_m:
+      mpath = Path(tmp_m) / "mount_geometry.json"
+      mpath.write_text(
+        '{"version":1,"fingerprint":"FORD_MUSTANG_MACH_E_MK1","radar_to_camera_m":1.86,"radar_to_camera_samples":120}\n',
+        encoding="utf-8",
+      )
+      params_m = Params(tmp_m)
+      params_m.put_bool("QOLLongitudinal", True, block=True)
+      params_m.put_bool("ForceStops", True, block=True)
+      cp_me = HondaInterface.get_non_essential_params(HONDA_CAR.HONDA_CIVIC)
+      cp_me.carFingerprint = str(FORD_CAR.FORD_MUSTANG_MACH_E_MK1)
+      rt_m = ForceStopRuntime(params_m, mount_reader=CachedMountOffsetReader(mpath, refresh_s=0.0))
+      for tick in range(40):
+        sm_m = RuntimeFrame(tick, horizon=27.0)
+        p_m = rt_m.sample(sm_m, cp_me, now_ns=sm_m.stamp + 1_000_000, now_boot_ns=sm_m.stamp + 2_001_000_000,
+                          drive_id=DRIVE, follow_seconds=1.15, traffic_mode=False)
+      self.assertTrue(p_m.forcing)
+      self.assertAlmostEqual(p_m.obstacle_m, max(0.0, p_m.tracked_distance_m * 0.93 - 1.86), places=4)
 
     # 2. Sustained close in-lane lead (>= 0.5 s, dRel <= d + 14 m) yields light-only ForceStop to MPC lead0,
     #    while brief flicker (< 0.5 s), distant lead across intersection, and confirmed stop sign do NOT yield.

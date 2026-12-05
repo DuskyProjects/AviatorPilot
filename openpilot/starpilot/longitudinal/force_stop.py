@@ -28,6 +28,12 @@ QUEUE_LEAD_LENGTH_M = 4.5
 QUEUE_CLEAR_M = 5.0
 QUEUE_SIGN_RECENT_NS = 10_000_000_000
 QUEUE_MAX_SPEED_MPS = 6.0
+# Default camera-to-bumper hood offset + stop-line margin for smooth_handoff vehicles:
+# modelV2 horizon is measured from the windshield camera (~1.5-2.2 m behind the front bumper).
+# Stopping the camera at 2.3 m (1.8 m hood + 0.5 m STOP_RESERVE_M) puts the front bumper cleanly
+# behind the stop bar / crosswalk instead of ~1.4 m past it, without reverting to old 6.0 m early stops.
+SMOOTH_HANDOFF_BUMPER_BACKOFF_M = 1.8
+SMOOTH_HANDOFF_RESERVE_M = STOP_RESERVE_M + SMOOTH_HANDOFF_BUMPER_BACKOFF_M
 
 
 @dataclass(frozen=True)
@@ -41,6 +47,7 @@ class StopTune:
   distance_control: bool = False
   distance_handoff: bool = False
   smooth_handoff: bool = False
+  stop_reserve_m: float = STOP_RESERVE_M
 
 
 def vehicle_tune(fingerprint: str) -> StopTune:
@@ -48,8 +55,10 @@ def vehicle_tune(fingerprint: str) -> StopTune:
     return StopTune(distance_control=True)
   if fingerprint in FORD_ANGLE_CARS:
     # Use smooth_handoff across all 15 angle-steering Ford/Lincoln models: preview tracking +
-    # STOP_RESERVE_M approach ceiling eliminate 6 m early stops while distance_target finishes the last 4.5 m.
-    return StopTune(handoff_m=4.5, distance_handoff=True, smooth_handoff=True)
+    # camera-to-bumper stop reserve place the front bumper cleanly at the stop bar (never inside
+    # the crosswalk or 6 m early) while distance_target finishes the last 4.5 m smoothly.
+    return StopTune(handoff_m=4.5, distance_handoff=True, smooth_handoff=True,
+                    stop_reserve_m=SMOOTH_HANDOFF_RESERVE_M)
   if fingerprint == 'TOYOTA_CAMRY_TSS2':
     return StopTune(handoff_m=4.5, distance_bias_m=6.0)
   if fingerprint == 'HYUNDAI_ELANTRA_2021':
@@ -363,6 +372,9 @@ class ForceStop:
     ceiling = None
     native_stop = False
     preview_mode = tune.distance_control or tune.smooth_handoff
+    bumper_backoff = (max(0.0, tune.stop_reserve_m - STOP_RESERVE_M)
+                      if (tune.smooth_handoff and self.queue_line is None) else 0.0)
+    approach_reserve = (STOP_RESERVE_M + bumper_backoff) if preview_mode else tune.handoff_m
     if force and not overridden:
       if sign_path and not permitted:
         self.ranged_stop = True
@@ -408,7 +420,7 @@ class ForceStop:
         ceiling = math.sqrt(2 * decel * max(0, effective - tune.handoff_m))
         native_stop = ceiling <= .5
         if preview_mode:
-          ceiling = math.sqrt(2 * decel * max(0, effective - STOP_RESERVE_M))
+          ceiling = math.sqrt(2 * decel * max(0, effective - approach_reserve))
     else:
       self.forcing = False
       self.entry_speed = None
@@ -421,9 +433,8 @@ class ForceStop:
       if frame.light and permitted and not curved and not overridden:
         approach = horizon
         effective = approach + offset + tune.distance_bias_m
-        reserve = STOP_RESERVE_M if preview_mode else tune.handoff_m
-        if effective > reserve:
-          ceiling = math.sqrt(2 * MODEL_APPROACH_DECEL * (effective - reserve))
+        if effective > approach_reserve:
+          ceiling = math.sqrt(2 * MODEL_APPROACH_DECEL * (effective - approach_reserve))
     self.previously_enabled = frame.enabled
     self.stop_requested = bool(self.forcing and (self.stop_requested or native_stop))
     if self.forcing and not self.episode_ns:
@@ -433,14 +444,14 @@ class ForceStop:
     stop_length = self.distance if self.forcing else approach
     # The MPC obstacle includes its standing-distance term; adding it at the
     # native boundary avoids moving the actual stop line by that buffer.
-    obstacle = (stop_length * .93 + offset + tune.distance_bias_m
+    obstacle = (max(0.0, stop_length * .93 - bumper_backoff + offset + tune.distance_bias_m)
                 if stop_length > 0 and stop_length + max(0.0, offset) > tune.handoff_m else None)
     if tune.distance_control and self.forcing:
       obstacle = max(0.0,min(self.distance * .93 + offset + tune.distance_bias_m,
                              (self.distance + offset + tune.distance_bias_m) * .93))
     should_stop = self.stop_requested if preview_mode else bool(self.forcing and ceiling is not None and ceiling <= .5)
     if tune.distance_handoff and should_stop and not frame.standstill:
-      obstacle = max(0.0, self.distance * .93 + offset + tune.distance_bias_m)
+      obstacle = max(0.0, self.distance * .93 - bumper_backoff + offset + tune.distance_bias_m)
     return StopPlan(now, ceiling, obstacle, self.forcing, should_stop,
                     max(0.0,self.distance) if self.forcing else 0.0, approach,
                     tune.jerk_scale if self.forcing or approach > 0 else 1.0, bool(held and self.forcing and not overridden),

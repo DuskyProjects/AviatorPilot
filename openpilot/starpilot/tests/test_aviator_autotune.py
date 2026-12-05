@@ -450,6 +450,46 @@ class AviatorAutoTuneTest(unittest.TestCase):
       )
     self.assertEqual(tuner_hwy.get_targets()[KEY_HIGH_DAMPENING], 1.0)
 
+  def test_straightaway_understeer_never_triggers_oscillation_and_legacy_050_recovers_smoothly(self):
+    # Reproduces Issue #4 Mach-E bug: 55% straightaway understeer (meas = 0.55 * cmd on gentle
+    # alternating lane nudges) previously generated alternating err = meas - cmd reversals and
+    # falsely triggered oscillation backoff all the way to 0.50x!
+    tuner = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.80})
+    _feed(
+      tuner,
+      seconds=16.0,
+      v_ego=29.0,
+      delay_s=0.22,
+      cmd_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.25 * t),
+      meas_fn=lambda t: 0.55 * 0.00032 * math.sin(2.0 * math.pi * 0.25 * max(0.0, t - 0.35)),
+    )
+    self.assertGreater(tuner.get_targets()[KEY_HIGH_DAMPENING], 0.80)
+    self.assertTrue(tuner.get_last_reason(KEY_HIGH_DAMPENING).startswith("gain_ratio="))
+
+    # Raised auto_min floor (0.75x) prevents oscillation from ever starving straightaways below 0.75x
+    tuner_floor = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.75})
+    _feed(
+      tuner_floor,
+      seconds=14.0,
+      v_ego=29.5,
+      delay_s=0.16,
+      cmd_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * t),
+      meas_fn=lambda t: 1.25 * 0.00032 * math.sin(2.0 * math.pi * 0.20 * (t - 0.55)),
+    )
+    self.assertEqual(tuner_floor.get_targets()[KEY_HIGH_DAMPENING], 0.75)
+
+    # Device previously stranded at legacy 0.50x auto_min smoothly steps upward (+0.01) under understeer
+    # without snapping abruptly to 0.75x, while manual <0.50x edits (e.g. 0.40x) stay strictly respected.
+    tuner_stranded = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.50})
+    _feed(tuner_stranded, seconds=8.0, v_ego=29.0, delay_s=0.22,
+          cmd_fn=lambda _: 0.00035, meas_fn=lambda _: 0.00018)
+    self.assertEqual(tuner_stranded.get_targets()[KEY_HIGH_DAMPENING], 0.51)
+
+    tuner_manual_low = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.40})
+    _feed(tuner_manual_low, seconds=8.0, v_ego=29.0, delay_s=0.22,
+          cmd_fn=lambda _: 0.00035, meas_fn=lambda _: 0.00018)
+    self.assertEqual(tuner_manual_low.get_targets()[KEY_HIGH_DAMPENING], 0.40)
+
 
 if __name__ == "__main__":
   unittest.main()

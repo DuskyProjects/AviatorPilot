@@ -15,6 +15,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -97,6 +98,7 @@ MAX_COMMENT_LEN = 44_000
 MAX_URL_BODY_LEN = 5_500
 MAX_PHONE_RELAY_FRAGMENT_LEN = 26_000
 RELAY_COOLDOWN_S = 30.0
+DUPLICATE_SUBMIT_WINDOW_S = 600.0  # 10 min dedup for identical report payloads
 RELAY_TIMEOUT_S = 20.0
 MAX_CRASH_FILE_BYTES = 256 * 1024
 MAX_SWAGLOG_READ_BYTES = 512 * 1024
@@ -443,7 +445,9 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
     for b in (curves.get("buckets") or [])
     if isinstance(b, dict)
   ]
-  return {
+  bookmarks = [b for b in (raw.get("bookmarks") or []) if isinstance(b, dict)][:16]
+  long_events = [e for e in (raw.get("longitudinalEvents") or []) if isinstance(e, dict)][:20]
+  summary: dict[str, Any] = {
     "source": source,
     "durationS": round(duration_s, 1),
     "latActiveS": round(lat_active_s, 1),
@@ -462,6 +466,11 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
     "lagAlerts": health.get("lagAlerts"),
     "liveDelayS": health.get("liveDelayS"),
   }
+  if "bookmarks" in raw:
+    summary["bookmarks"] = bookmarks
+  if "longitudinalEvents" in raw:
+    summary["longitudinalEvents"] = long_events
+  return summary
 
 
 def _collect_latest_drive(storage_root: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -578,7 +587,7 @@ def _analyze_route_for_feedback(
   except Exception:
     return None, []
   summary = _summarize_review_dict(analyzed, source="selected_route_analysis")
-  route_events = analyzed.get("autotuneEvents") or []
+  route_events = analyzed.get("routeAdaptations") or analyzed.get("autotuneEvents") or []
   clean_events = [
     {
       "ts": ev.get("ts"),
@@ -897,16 +906,31 @@ def _render_issue_markdown(
     lines.extend(["</details>", ""])
 
   if form["includeDriveSummary"] and latest_drive:
+    bookmarks = latest_drive.get("bookmarks") or []
+    long_events = latest_drive.get("longitudinalEvents") or []
+    drive_meta = {k: v for k, v in latest_drive.items() if k not in ("bookmarks", "longitudinalEvents")}
     lines.extend([
       "<details>",
       "<summary><strong>Latest Drive Telemetry Summary (no GPS)</strong></summary>",
       "",
       "```json",
-      json.dumps(latest_drive, indent=2, sort_keys=True),
+      json.dumps(drive_meta, indent=2, sort_keys=True),
       "```",
       "</details>",
       "",
     ])
+    if bookmarks or long_events:
+      timeline = {"bookmarks": bookmarks, "longitudinalEvents": long_events}
+      lines.extend([
+        "<details>",
+        f"<summary><strong>Drive Bookmarks &amp; Braking / ForceStop Timeline ({len(bookmarks)} bookmarks, {len(long_events)} events)</strong></summary>",
+        "",
+        "```json",
+        json.dumps(timeline, indent=2),
+        "```",
+        "</details>",
+        "",
+      ])
 
   if form["includeLogs"]:
     if autotune_history:
@@ -1195,6 +1219,31 @@ class FeedbackManager:
     ]
     return {"queued": queued, "delivered": delivered}
 
+  @staticmethod
+  def _submission_fingerprint(form: dict[str, Any], *, selected_drive_id: str) -> str:
+    canonical = json.dumps({
+      "category": form["category"],
+      "severity": form["severity"],
+      "title": form["title"].strip().lower(),
+      "description": form["description"].strip().lower(),
+      "conditions": form["conditions"].strip().lower(),
+      "drive": selected_drive_id.strip(),
+    }, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+  def _find_recent_duplicate(self, fingerprint: str, now_ts: float) -> tuple[str | None, dict[str, Any] | None]:
+    with self._outbox_lock:
+      data = self._load_outbox_locked()
+      for item in data["delivered"]:
+        if item.get("fingerprint") == fingerprint:
+          delivered_ts = float(item.get("deliveredTs") or 0.0)
+          if delivered_ts > 0.0 and (now_ts - delivered_ts) <= DUPLICATE_SUBMIT_WINDOW_S:
+            return "delivered", dict(item)
+      for item in data["queued"]:
+        if item.get("fingerprint") == fingerprint:
+          return "queued", dict(item)
+    return None, None
+
   def _record_delivered(
     self,
     *,
@@ -1204,8 +1253,10 @@ class FeedbackManager:
     issue_url: str,
     comments_posted: int = 0,
     created_at: str | None = None,
+    fingerprint: str = "",
   ) -> None:
-    now_iso = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_ts = time.time()
+    now_iso = datetime.fromtimestamp(now_ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     with self._outbox_lock:
       data = self._load_outbox_locked()
       data["queued"] = [item for item in data["queued"] if item.get("id") != item_id]
@@ -1214,6 +1265,8 @@ class FeedbackManager:
         "id": item_id,
         "createdAt": created_at or now_iso,
         "deliveredAt": now_iso,
+        "deliveredTs": round(now_ts, 1),
+        "fingerprint": fingerprint,
         "title": title,
         "issueNumber": issue_number,
         "issueUrl": issue_url,
@@ -1232,6 +1285,7 @@ class FeedbackManager:
     relay_payload: dict[str, Any],
     phone_relay_url: str,
     error_msg: str,
+    fingerprint: str = "",
   ) -> None:
     now_iso = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     with self._outbox_lock:
@@ -1242,6 +1296,7 @@ class FeedbackManager:
       queued.append({
         "id": item_id,
         "createdAt": now_iso,
+        "fingerprint": fingerprint,
         "title": title,
         "category": form["category"],
         "severity": form["severity"],
@@ -1345,6 +1400,7 @@ class FeedbackManager:
           issue_url=issue_url,
           comments_posted=comments_posted,
           created_at=item.get("createdAt"),
+          fingerprint=str(item.get("fingerprint") or ""),
         )
       else:
         item["attempts"] = int(item.get("attempts") or 0) + 1
@@ -1396,6 +1452,7 @@ class FeedbackManager:
     if selected_drive_id == "none":
       return None, []
     target_drive_id = selected_drive_id
+    cache_has_timeline = isinstance(cached_drive, dict) and "bookmarks" in cached_drive
     if not target_drive_id or target_drive_id == "latest":
       if not allow_analyze_latest:
         return cached_drive, []
@@ -1403,10 +1460,10 @@ class FeedbackManager:
       if not recent:
         return cached_drive, []
       newest_id = str(recent[0].get("routeId") or "")
-      if not newest_id or (cached_drive is not None and newest_id == cached_route_id):
+      if not newest_id or (cached_drive is not None and newest_id == cached_route_id and cache_has_timeline):
         return cached_drive, []
       target_drive_id = newest_id
-    elif target_drive_id == cached_route_id and cached_drive is not None:
+    elif target_drive_id == cached_route_id and cached_drive is not None and (not allow_analyze_latest or cache_has_timeline):
       return cached_drive, []
     with self._lock:
       if target_drive_id in self._route_cache:
@@ -1642,6 +1699,32 @@ class FeedbackManager:
         "error": "One-tap feedback relay is not configured yet. Use Copy Report or Open on GitHub below.",
       }
 
+    submission_fp = self._submission_fingerprint(form, selected_drive_id=selected_drive_id)
+    dup_kind, dup_item = self._find_recent_duplicate(submission_fp, time.time())
+    if dup_kind == "delivered" and dup_item is not None:
+      return {
+        **base_result,
+        "ok": True,
+        "duplicate": True,
+        "relayConfigured": True,
+        "issueNumber": dup_item.get("issueNumber"),
+        "issueUrl": dup_item.get("issueUrl"),
+        "commentsPosted": int(dup_item.get("commentsPosted") or 0),
+        "outbox": self._outbox_summary(),
+        "notice": f"Already submitted as Issue #{dup_item.get('issueNumber')} — showing existing issue link.",
+      }
+    if dup_kind == "queued" and dup_item is not None:
+      return {
+        **base_result,
+        "ok": True,
+        "queued": True,
+        "duplicate": True,
+        "queueId": dup_item.get("id"),
+        "relayConfigured": True,
+        "outbox": self._outbox_summary(),
+        "notice": "This exact report is already queued in your Outbox for automatic upload.",
+      }
+
     now = time.monotonic()
     with self._lock:
       remaining = RELAY_COOLDOWN_S - (now - self._last_relay_submit_t)
@@ -1662,6 +1745,7 @@ class FeedbackManager:
         relay_payload=relay_payload,
         phone_relay_url=phone_relay_url,
         error_msg=str(err),
+        fingerprint=submission_fp,
       )
       return {
         **base_result,
@@ -1698,6 +1782,7 @@ class FeedbackManager:
       issue_number=issue_num,
       issue_url=issue_url,
       comments_posted=comments_posted,
+      fingerprint=submission_fp,
     )
     return {
       **base_result,

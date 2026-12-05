@@ -400,6 +400,102 @@ class TestStratosphereFeedback(unittest.TestCase):
       finally:
         mgr.close()
 
+  def test_bookmarks_forcestop_timeline_and_duplicate_submit_dedup(self):
+    from types import SimpleNamespace
+
+    class _Ev:
+      def __init__(self, which_name, t_ns, payload):
+        self._w = which_name
+        self.logMonoTime = t_ns
+        setattr(self, which_name, payload)
+      def which(self):
+        return self._w
+
+    def fake_events(_path):
+      t0 = 1_000_000_000_000
+      return [
+        _Ev("carState", t0, SimpleNamespace(vEgo=15.0, steeringPressed=False, brakePressed=False, gasPressed=False,
+                                            steerFaultTemporary=False, steerFaultPermanent=False)),
+        _Ev("carControl", t0 + 10_000_000, SimpleNamespace(latActive=True, longActive=True)),
+        _Ev("modelV2", t0 + 20_000_000, SimpleNamespace(
+          position=SimpleNamespace(x=[0.0, 24.5]),
+          action=SimpleNamespace(shouldStop=True),
+          laneLineProbs=[0.0, 0.9, 0.9, 0.0],
+          laneLines=[SimpleNamespace(y=[0.0]), SimpleNamespace(y=[-1.8]), SimpleNamespace(y=[1.8]), SimpleNamespace(y=[0.0])],
+        )),
+        _Ev("radarState", t0 + 30_000_000, SimpleNamespace(leadOne=SimpleNamespace(present=False))),
+        _Ev("longitudinalPlan", t0 + 40_000_000, SimpleNamespace(
+          aTarget=-1.85, shouldStop=True, longitudinalPlanSource="cruise", fcw=False,
+        )),
+        _Ev("starpilotLongitudinalPlan", t0 + 50_000_000, SimpleNamespace(
+          forceStopBraking=True, forceStopHolding=False,
+        )),
+        _Ev("userBookmark", t0 + 60_000_000, SimpleNamespace()),
+      ]
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      storage = root / "starpilot"
+      log_root = root / "realdata"
+      swag_root = root / "log"
+      storage.mkdir(parents=True)
+      swag_root.mkdir(parents=True)
+      seg = log_root / "00000022--d14b8878d2--21"
+      seg.mkdir(parents=True)
+      (seg / "rlog.zst").write_bytes(b"fake")
+
+      posted = []
+      def fake_post(url, body_bytes):
+        posted.append(json.loads(body_bytes.decode("utf-8")))
+        return {
+          "ok": True,
+          "issueNumber": 42,
+          "issueUrl": "https://github.com/DuskyProjects/AviatorPilot/issues/42",
+          "commentsPosted": 0,
+        }
+
+      mgr = FeedbackManager(
+        params=_FakeParams({"SelectedVehicle": "FORD_MUSTANG_MACH_E_MK1", "GitBranch": "stable"}),
+        storage_root=storage,
+        log_root=log_root,
+        swaglog_root=swag_root,
+        repo_root=root,
+        relay_url="https://aviatorpilot-feedback.example.workers.dev/v1/feedback",
+        http_post=fake_post,
+        events_loader=fake_events,
+      )
+      try:
+        payload = {
+          "category": "braking",
+          "severity": "annoying",
+          "title": "Phantom braking at unlit construction light",
+          "description": "Stopped for an unpowered traffic light under construction.",
+          "selectedDriveId": "00000022--d14b8878d2",
+          "mode": "relay",
+        }
+        first = mgr.submit(payload)
+        self.assertTrue(first["ok"])
+        self.assertFalse(first.get("duplicate", False))
+        self.assertEqual(first["issueNumber"], 42)
+        self.assertIn("Drive Bookmarks &amp; Braking / ForceStop Timeline", first["markdown"])
+        self.assertIn('"kind": "user_bookmark"', first["markdown"])
+        self.assertIn('"kind": "phantom_brake_candidate"', first["markdown"])
+        self.assertIn('"kind": "force_stop_braking"', first["markdown"])
+        self.assertIn('"horizonM": 24.5', first["markdown"])
+        self.assertEqual(len(posted), 1)
+
+        # Even after 30 s cooldown expires (simulate by clearing monotonic timer), identical payload
+        # within 10 min returns existing Issue #42 cleanly instead of opening duplicate Issue #43.
+        mgr._last_relay_submit_t = 0.0
+        second = mgr.submit(payload)
+        self.assertTrue(second["ok"])
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(second["issueNumber"], 42)
+        self.assertEqual(second["issueUrl"], "https://github.com/DuskyProjects/AviatorPilot/issues/42")
+        self.assertEqual(len(posted), 1)
+      finally:
+        mgr.close()
+
 
 if __name__ == "__main__":
   unittest.main()
