@@ -339,13 +339,13 @@ class TestAviatorNextGenControl(unittest.TestCase):
         out = ng.condition_command(k_in, 29.0, zeros, 0.43, bypass=False, lane_centering_enabled=False)
       self.assertAlmostEqual(out - k_in, 0.045 * slope, delta=2e-6, msg=f"100Hz/20Hz straight ramp advance failed at dt={dt}")
 
-      # Highway curve (road_kappa >= 0.00060, constant horizon -> preview_delta=0) -> exact net_lead = 0.075 s
+      # Highway curve (road_kappa >= 0.00060, constant horizon -> preview_delta=0) -> exact net_lead = 0.085 s
       ng_curve = AviatorNextGenLateral(dt=dt, config=DEFAULT_AVIATOR_PLANT_CONFIG)
       curve_yr = [0.0010 * 29.0] * len(MODEL_T_IDXS)
       for step in range(n_steps):
         k_in = slope * step * dt
         out = ng_curve.condition_command(k_in, 29.0, curve_yr, 0.43, bypass=False, lane_centering_enabled=False)
-      self.assertAlmostEqual(out - k_in, 0.075 * slope, delta=2e-6, msg=f"100Hz/20Hz curve ramp advance failed at dt={dt}")
+      self.assertAlmostEqual(out - k_in, 0.085 * slope, delta=2e-6, msg=f"100Hz/20Hz curve ramp advance failed at dt={dt}")
 
     # 2. Exact ZOH Smith Predictor delay alignment (meas - y_delayed == 0.0 to machine precision)
     #    at BOTH 100 Hz (dt=0.01) and 20 Hz (dt=0.05) when internal plant matches true plant!

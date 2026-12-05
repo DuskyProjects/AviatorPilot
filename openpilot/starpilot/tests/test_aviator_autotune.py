@@ -102,16 +102,16 @@ class AviatorAutoTuneTest(unittest.TestCase):
     self.assertLess(tuner_lag.get_targets()[KEY_HIGH_DAMPENING], 1.0)
 
     # Even when AviatorPingPongDamper is actively damping (damper_active=True), auto-tune must
-    # NOT be blinded: oscillation backoff & lane ping-pong backoff still fire while open-loop
-    # gain-ratio increases stay paused.
+    # NOT be blinded: severe phase-lagged 0.25 Hz hunting (+420 ms excess lag beyond FOPDT -> ~38 deg
+    # phase error) still fires oscillation backoff while open-loop gain-ratio increases stay paused.
     tuner_damp = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.50})
     _feed(
       tuner_damp,
       seconds=14.0,
       v_ego=29.5,
       delay_s=0.16,
-      cmd_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * t),
-      meas_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * (t - 0.60)),
+      cmd_fn=lambda t: 0.00035 * math.sin(2.0 * math.pi * 0.25 * t),
+      meas_fn=lambda t: 0.00035 * math.sin(2.0 * math.pi * 0.25 * (t - 0.75)),
       damper_active=True,
       lane_centering_enabled=True,
       lane_error_m=0.0,
@@ -368,15 +368,15 @@ class AviatorAutoTuneTest(unittest.TestCase):
 
   def test_oscillation_cooldown_blocks_immediate_upward_bounce_and_preserves_down_reason(self):
     tuner = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.96})
-    # Pure phase-lagged 0.20 Hz straightaway oscillation (+260 ms excess lag beyond L=0.16 + tau=0.18 = 0.34 s,
-    # unit amplitude -> gain_ratio=1.0 inside deadband, so oscillation detector triggers backoff 0.96 -> 0.95).
+    # Severe phase-lagged 0.25 Hz straightaway hunting (+420 ms excess lag beyond L=0.16 + tau=0.18 = 0.34 s,
+    # unit amplitude -> ~38 deg phase error, so oscillation detector triggers backoff 0.96 -> 0.95).
     _feed(
       tuner,
       seconds=14.0,
       v_ego=29.5,
       delay_s=0.16,
-      cmd_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * t),
-      meas_fn=lambda t: 0.00032 * math.sin(2.0 * math.pi * 0.20 * (t - 0.60)),
+      cmd_fn=lambda t: 0.00035 * math.sin(2.0 * math.pi * 0.25 * t),
+      meas_fn=lambda t: 0.00035 * math.sin(2.0 * math.pi * 0.25 * (t - 0.75)),
     )
     self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 0.95)
     self.assertEqual(tuner.get_last_reason(KEY_HIGH_DAMPENING, old_val=0.96, new_val=0.95), "oscillation")
@@ -541,6 +541,73 @@ class AviatorAutoTuneTest(unittest.TestCase):
           cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.00324)
     self.assertLess(tuner_mild.get_targets()[KEY_LOW_SPEED], 1.0)
     self.assertIn(",r=", tuner_mild.get_last_reason(KEY_LOW_SPEED))
+
+  def test_highway_straight_ac_ols_rejects_rms_inflation_dc_crown_and_understeer_osc(self):
+    # 1. Reproduces 0000001e seg 15/18/21 bug: noisy highway AC straightaway with true OLS gain=0.96
+    #    and uncorrelated road-bump noise dropping r to ~0.83 previously inflated sqrt(var_m/var_c)
+    #    to ~1.16 and falsely ratcheted FordHighSpeedDampening_ang down! Unbiased AC OLS must hold 1.00
+    #    and report lastGainRatio near 0.96 (inside deadband), never > 1.08.
+    tuner_rms = AviatorAngleAutoTuner()
+    dt = 0.05
+    a_rack = 1.0 - math.exp(-dt / 0.18)
+    pipe_rms = [0.0] * 3  # 150 ms dead-time matching lateral_delay_s=0.16
+    cmd_f_ref = 0.0
+    for i in range(400):  # 20 s
+      t = i * dt
+      cmd = 0.00019 * math.sin(2.0 * math.pi * 0.22 * t)
+      delayed_c = pipe_rms.pop(0)
+      pipe_rms.append(cmd)
+      cmd_f_ref += a_rack * (delayed_c - cmd_f_ref)
+      # 3rd-harmonic uncorrelated road-bump residual (< OSC_ERROR_AMP), strictly orthogonal to cmd_f_ref:
+      # r ~ 0.86, true OLS = 0.96 (inside deadband), while old RMS sqrt(var_m/var_c) = 0.96/0.86 = 1.12!
+      bump = 0.000085 * math.sin(2.0 * math.pi * 0.66 * t)
+      meas = 0.96 * cmd_f_ref + bump
+      tuner_rms.observe(
+        dt=dt, lat_active=True, v_ego=30.0, a_ego=0.0, kappa_cmd=cmd, measured_curvature=meas,
+        lateral_delay_s=0.16, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+      )
+    self.assertEqual(tuner_rms.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+    diag_rms = tuner_rms.get_diagnostics()[KEY_HIGH_DAMPENING]
+    self.assertIsNotNone(diag_rms["lastGainRatio"])
+    self.assertLess(diag_rms["lastGainRatio"], 1.05)
+
+    # 2. Pure-DC highway road-crown / angleOffsetDeg drift (mean_c=-0.18, mean_m=-0.22 -> 1.22x apparent;
+    #    or mean_c=+0.35, mean_m=+0.24 -> 0.69x apparent) must NEVER chatter FordHighSpeedDampening_ang!
+    for dc_c, dc_m in ((-0.00019, -0.00023), (0.00035, 0.00024)):
+      tuner_dc = AviatorAngleAutoTuner()
+      _feed(tuner_dc, seconds=16.0, v_ego=30.5, delay_s=0.16,
+            cmd_fn=lambda _t, c=dc_c: c, meas_fn=lambda _t, m=dc_m: m)
+      self.assertEqual(tuner_dc.get_targets()[KEY_HIGH_DAMPENING], 1.0, (dc_c, dc_m))
+
+    # 3. Mild straightaway understeer (0.88x AC with slight lag) must NEVER falsely fire oscillation backoff!
+    tuner_us = AviatorAngleAutoTuner()
+    _feed(
+      tuner_us, seconds=16.0, v_ego=30.5, delay_s=0.16,
+      cmd_fn=lambda t: 0.00034 * math.sin(2.0 * math.pi * 0.22 * t),
+      meas_fn=lambda t: 0.88 * 0.00034 * math.sin(2.0 * math.pi * 0.22 * max(0.0, t - 0.48)),
+    )
+    self.assertGreaterEqual(tuner_us.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+
+    # 4. Single bumpy 5s highway window (1.18x) followed by nominal 1.00x must NOT drop dampening!
+    tuner_1w = AviatorAngleAutoTuner()
+    _feed(
+      tuner_1w, seconds=7.2, v_ego=30.5, delay_s=0.16,
+      cmd_fn=lambda t: 0.00028 * math.sin(2.0 * math.pi * 0.20 * t),
+      meas_fn=lambda t: 1.18 * 0.00028 * math.sin(2.0 * math.pi * 0.20 * max(0.0, t - 0.32)),
+    )
+    self.assertEqual(tuner_1w.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+
+    # 5. Calm real-world 70 mph highway tracking with ~100 ms stiction lag (r ~ 0.94, rms_e ~ 0.07/km,
+    #    reproducing 0000001e segs 15/18/20/21) must NEVER false-fire straightaway oscillation backoff!
+    tuner_calm = AviatorAngleAutoTuner()
+    _feed(
+      tuner_calm, seconds=20.0, v_ego=30.9, delay_s=0.13,
+      cmd_fn=lambda t: 0.00030 * math.sin(2.0 * math.pi * 0.20 * t),
+      meas_fn=lambda t: 0.00030 * math.sin(2.0 * math.pi * 0.20 * max(0.0, t - 0.50)),
+    )
+    self.assertEqual(tuner_calm.get_targets()[KEY_HIGH_DAMPENING], 1.0)
 
 
 if __name__ == "__main__":

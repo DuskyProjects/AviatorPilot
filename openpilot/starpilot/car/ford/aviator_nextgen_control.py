@@ -133,11 +133,11 @@ class AviatorPlantConfig:
   preview_t0_s: float = 0.05
   preview_min_look_s: float = 0.10
   preview_max_look_s: float = 0.34
-  preview_entry_gain: float = 0.72
+  preview_entry_gain: float = 0.80
   preview_exit_gain: float = 0.48
-  preview_deadzone: float = 0.00015     # rad/m city straightaway noise floor (<=19 m/s)
+  preview_deadzone: float = 0.00012     # rad/m city straightaway noise floor (<=19 m/s)
   preview_deadzone_hwy: float = 0.00010 # rad/m highway noise floor (>=25 m/s, Drive 17 straight p90=0.81e-4)
-  preview_max_abs: float = 0.00075      # rad/m hard clamp (prevents turn-in apex clipping)
+  preview_max_abs: float = 0.00085      # rad/m hard clamp (crisp turn-in without apex clipping)
   preview_lpf_tau_s: float = 0.05       # crisp 20 Hz preview LPF at city speeds (<=16 m/s)
   preview_lpf_hwy_tau_s: float = 0.06   # responsive horizon smoothing at highway speeds (>=24 m/s)
   lead_pole_city_tau_s: float = 0.03    # crisp city turn-in pole (<=16 m/s)
@@ -825,7 +825,7 @@ class AviatorNextGenLateral:
       # before adding the desired net phase lead (otherwise highway curves lag whenever tau_pole > net_lead).
       base_pole = _interp_1d(v_ego, (16.0, 24.0), (self.config.lead_pole_city_tau_s, self.config.lead_pole_hwy_tau_s))
       tau_pole = max(base_pole, 1.2 * self.dt)
-      net_lead_curve = _interp_1d(v_ego, (18.5, 26.0), (0.040, 0.075))
+      net_lead_curve = _interp_1d(v_ego, (18.5, 26.0), (0.065, 0.085))
       base_lead = _interp_1d(road_kappa, (0.00035, 0.00060), (0.045, net_lead_curve)) if road_kappa is not None else 0.045
       alpha_p = self.dt / (tau_pole + self.dt)
       prev_f = self._lead_filt
@@ -839,7 +839,7 @@ class AviatorNextGenLateral:
       preview_blend = min(1.0, abs(preview_delta) / 0.00025) if has_model else 0.0
       scale = 1.0 - preview_blend * (1.0 - self.config.residual_lead_scale)
       net_lead = base_lead * scale + self.config.damper_extra_lead_s * self.damper.hunt_intensity
-      hwy_lead_cap = _interp_1d(v_ego, (20.0, 27.0), (0.00052, 0.00045))
+      hwy_lead_cap = _interp_1d(v_ego, (20.0, 27.0), (0.00060, 0.00048))
       lead_delta = _clip((tau_pole + net_lead) * dfilt_dt, -hwy_lead_cap, hwy_lead_cap)
       damped = filt
 

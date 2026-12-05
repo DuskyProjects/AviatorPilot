@@ -41,6 +41,7 @@ from openpilot.starpilot.lateral.model_turn_assist import (
 )
 from openpilot.starpilot.lateral.turn_unlock import TurnUnlock
 from openpilot.starpilot.lateral.turn_initiation_preferences import TurnInitiationPreference
+from openpilot.starpilot.lateral.uncommanded_turn_guard import UncommandedTurnGuard
 from openpilot.starpilot.aol.runtime import (
   current_axis,
   current_native,
@@ -164,6 +165,7 @@ class Controls:
     self.model_turn_assist = ModelTurnAssist()
     self.turn_unlock = TurnUnlock()
     self.turn_initiation_preferences = TurnInitiationPreference(self.params)
+    self.uncommanded_turn_guard = UncommandedTurnGuard()
     self.subaru_twitch_guard_armed = False
     self.aol_enabled_setting = True
     self.lateral_off = False
@@ -642,6 +644,20 @@ class Controls:
     elif getattr(self, 'model_turn_assist', None) is not None:
       self.model_turn_assist.reset()
       self.model_turn_assist.twitch_guard_armed = update_twitch_guard(False, CS.vEgo, CS.standstill)
+    if getattr(self, 'uncommanded_turn_guard', None) is not None and not self.sm.valid['lateralManeuverPlan']:
+      new_desired_curvature = self.uncommanded_turn_guard.update(
+        desired_curvature=new_desired_curvature,
+        v_ego=CS.vEgo,
+        lat_active=CC.latActive,
+        left_blinker=bool(CS.leftBlinker),
+        right_blinker=bool(CS.rightBlinker),
+        steering_pressed=bool(CS.steeringPressed),
+        steering_torque=float(CS.steeringTorque),
+        steering_angle_deg=float(CS.steeringAngleDeg),
+        lane_change_active=model_v2.meta.laneChangeState != LaneChangeState.off,
+        model_v2=model_v2,
+        model_valid=bool(self.sm.all_checks(['modelV2'])),
+      )
     if not assist_ready and self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {SUBARU_CAR.SUBARU_LEGACY_2025}:
       subaru_gear_ok = CS.gearShifter in (car.CarState.GearShifter.drive, car.CarState.GearShifter.low, car.CarState.GearShifter.manumatic)
       if self.sm.all_checks(['modelV2']) and not CS.steerFaultTemporary and not CS.steerFaultPermanent and subaru_gear_ok:

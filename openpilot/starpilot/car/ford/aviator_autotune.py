@@ -159,9 +159,11 @@ FORD_LKAS_MAX_LAT_ACCEL_MPS2 = 2.0
 FORD_LKAS_MAX_CURV = 0.010         # 10.0 /km (~100 m radius, ~31 deg wheel on CD6)
 # Signal-quality & persistence gates so single-corner road camber or highway crown never chatter sliders.
 CURVE_MIN_CORRELATION = 0.80       # minimum cmd/meas cosine similarity on curves & lane changes
-STRAIGHT_MIN_CORRELATION = 0.65    # minimum AC (crown-removed) correlation on highway straights
-STRAIGHT_DC_MIN_CORRELATION = 0.70 # minimum uncentered correlation on steady straight sweeps
-CONFIRM_FAST_DEV = 0.12            # >=12% gain error adapts on 1st window; mild 5-12% needs 2 consecutive agreeing windows
+STRAIGHT_MIN_CORRELATION = 0.72    # minimum AC (crown-removed) correlation on highway straights
+STRAIGHT_DC_MIN_CORRELATION = 0.70 # minimum uncentered correlation for severe DC-only understeer recovery
+STRAIGHT_DC_SEVERE_UNDERSTEER = 0.65 # only recover severe DC understeer (<65%); ignore mild road-crown DC bias
+CONFIRM_FAST_DEV = 0.12            # >=12% curve gain error adapts on 1st window; mild 5-12% needs 2 consecutive windows
+STRAIGHT_CONFIRM_FAST_DEV = 0.25   # highway straights require 2 agreeing windows below 25% error to avoid bump chatter
 MAX_EPS_CURRENT_AMPS = 30.0        # pause learning under high EPS motor current / near-thermal load
 EPS_CURRENT_SENTINEL_AMPS = 135.0  # 0xFFF NoDataExists on 0x082 SteMdule_I_Est decodes to 140.75 A
 DEFAULT_DELAY_S = 0.28             # default transport dead-time L (paired with RACK_LPF_TAU_S=0.18 s)
@@ -176,13 +178,16 @@ PERSIST_INTERVAL_S = 120.0         # minimum seconds between disk writes per key
 # Highway straightaway oscillation (ping-pong) detector
 # 12 s window catches both fast (0.5-1.0 Hz) and slow 0.20 Hz (5 s period) sway cleanly.
 OSC_WINDOW_S = 12.0
-OSC_ERROR_AMP = 0.00010            # rad/m tracking residual threshold
+OSC_ERROR_AMP = 0.00014            # rad/m AC tracking residual threshold (~1 deg wheel @ 70 mph; rejects 0.07/km ripples)
 OSC_MIN_REVERSALS = 4              # >= 4 half-cycles in 12 s (>= 0.17 Hz hunting)
-OSC_MIN_SPACING_S = 0.25
+OSC_MIN_SPACING_S = 0.45           # reject >1.1 Hz pavement bump chatter while catching 0.17-1.0 Hz hunting
 OSC_COOLDOWN_S = 30.0              # at most -0.04 per 120 s persist window (prevents runaway -0.08 drops)
 OSC_UP_BLOCK_S = 120.0             # block open-loop upward gain nudges for 2 min after oscillation backoff
 OSC_ENERGY_TAU_S = 4.0             # EMA window for verifying measured amplitude isn't pure understeer
-OSC_MIN_MEAS_RATIO = 0.85          # require RMS(meas) >= 0.85 * RMS(cmd) so understeer never triggers oscillation
+OSC_ERR_DC_TAU_S = 8.0             # slow DC baseline so road-crown / angleOffset bias never mimics oscillation
+OSC_MIN_MEAS_RATIO = 0.96          # require AC RMS(meas) >= 0.96 * AC RMS(cmd) so understeer never triggers oscillation
+OSC_MIN_ERR_RMS = 0.00010          # require sustained oscillatory residual energy (>= 0.10/km), not calm 0.07/km tracking
+OSC_MIN_ERR_RATIO = 0.48           # require AC residual >= 48% of AC measured motion (r <= ~0.88); never fire on r=0.92-0.96 tracking
 _LEGACY_HIGH_DAMPENING_MIN = 0.50  # allow smooth upward recovery for devices stranded at old 0.50x auto_min
 
 # Lateral lane-position ping-pong & persistent drift detector (LaneCenteringStrength)
@@ -296,6 +301,9 @@ class AviatorAngleAutoTuner:
     self._osc_up_block_until: float = -1e9
     self._osc_cmd_sq_ema: float = 0.0
     self._osc_meas_sq_ema: float = 0.0
+    self._osc_err_sq_ema: float = 0.0
+    self._osc_cmd_dc: float = 0.0
+    self._osc_meas_dc: float = 0.0
 
     # Lateral lane-position ping-pong & drift tracker (LaneCenteringStrength)
     self._lane_osc_side: int = 0
@@ -344,6 +352,9 @@ class AviatorAngleAutoTuner:
         self._osc_side = 0
         self._osc_cmd_sq_ema = 0.0
         self._osc_meas_sq_ema = 0.0
+        self._osc_err_sq_ema = 0.0
+        self._osc_cmd_dc = 0.0
+        self._osc_meas_dc = 0.0
         self._lane_osc_reversals.clear()
         self._lane_osc_side = 0
         self._lane_dropout_s = 0.0
@@ -442,6 +453,9 @@ class AviatorAngleAutoTuner:
       self._osc_reversals.clear()
       self._osc_cmd_sq_ema = 0.0
       self._osc_meas_sq_ema = 0.0
+      self._osc_err_sq_ema = 0.0
+      self._osc_cmd_dc = 0.0
+      self._osc_meas_dc = 0.0
       self._lane_osc_side = 0
       self._lane_osc_reversals.clear()
       self._lane_dropout_s = 0.0
@@ -580,6 +594,9 @@ class AviatorAngleAutoTuner:
         self._osc_reversals.clear()
         self._osc_cmd_sq_ema = 0.0
         self._osc_meas_sq_ema = 0.0
+        self._osc_err_sq_ema = 0.0
+        self._osc_cmd_dc = 0.0
+        self._osc_meas_dc = 0.0
         for bucket in self._buckets.values():
           bucket.reset(clear_streak=True)
 
@@ -618,6 +635,9 @@ class AviatorAngleAutoTuner:
         self._osc_reversals.clear()
         self._osc_cmd_sq_ema = 0.0
         self._osc_meas_sq_ema = 0.0
+        self._osc_err_sq_ema = 0.0
+        self._osc_cmd_dc = 0.0
+        self._osc_meas_dc = 0.0
         self._lane_osc_side = 0
         self._lane_osc_reversals.clear()
         self._lane_dropout_s = 0.0
@@ -699,15 +719,23 @@ class AviatorAngleAutoTuner:
         # EPS rack lag never mimics straightaway hunting, while real oscillation still fires.
         self._observe_straight_oscillation(cmd_f, measured_curvature, dt)
         # Keep the full continuous straightaway waveform (no zero-crossing or same-sign chopping)
-        # so road-crown DC removal computes exact unbiased AC covariance; min_energy_s gates noise.
-        if not damper_active:
+        # so road-crown DC removal computes exact unbiased AC covariance; restrict gain-ratio
+        # learning to <=0.00050 rad/m where M_lo (FordHighSpeedDampening_ang) dominates rather
+        # than the 0.00050-0.00065 sweeper ramp toward M_hi (FordHighSpeedFactor_ang).
+        if not damper_active and abs_cmd <= 0.00050:
           self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_f, measured_curvature, dt)
 
   def _observe_straight_oscillation(self, cmd_d: float, meas: float, dt: float) -> None:
+    alpha_dc = 1.0 - math.exp(-dt / OSC_ERR_DC_TAU_S)
+    self._osc_cmd_dc += alpha_dc * (cmd_d - self._osc_cmd_dc)
+    self._osc_meas_dc += alpha_dc * (meas - self._osc_meas_dc)
+    cmd_ac = cmd_d - self._osc_cmd_dc
+    meas_ac = meas - self._osc_meas_dc
+    err = meas_ac - cmd_ac
     alpha_e = 1.0 - math.exp(-dt / OSC_ENERGY_TAU_S)
-    self._osc_cmd_sq_ema += alpha_e * (cmd_d * cmd_d - self._osc_cmd_sq_ema)
-    self._osc_meas_sq_ema += alpha_e * (meas * meas - self._osc_meas_sq_ema)
-    err = meas - cmd_d
+    self._osc_cmd_sq_ema += alpha_e * (cmd_ac * cmd_ac - self._osc_cmd_sq_ema)
+    self._osc_meas_sq_ema += alpha_e * (meas_ac * meas_ac - self._osc_meas_sq_ema)
+    self._osc_err_sq_ema += alpha_e * (err * err - self._osc_err_sq_ema)
     if abs(err) >= OSC_ERROR_AMP:
       side = 1 if err > 0.0 else -1
       if self._osc_side != 0 and side != self._osc_side and (self._t - self._osc_last_flip_t) >= OSC_MIN_SPACING_S:
@@ -730,10 +758,14 @@ class AviatorAngleAutoTuner:
     ):
       rms_cmd = math.sqrt(max(self._osc_cmd_sq_ema, 0.0))
       rms_meas = math.sqrt(max(self._osc_meas_sq_ema, 0.0))
-      # Genuine hunting/phase-lag oscillation has measured amplitude comparable to or exceeding
-      # command amplitude; pure understeer (e.g. gain_ratio=0.50 on low dampening) produces alternating
-      # residual errors simply because meas lags short of cmd and must NEVER ratchet dampening down.
-      if rms_meas >= OSC_ERROR_AMP and (rms_cmd < 1e-6 or rms_meas >= OSC_MIN_MEAS_RATIO * rms_cmd):
+      rms_err = math.sqrt(max(self._osc_err_sq_ema, 0.0))
+      # Genuine hunting/phase-lag oscillation has sustained AC residual energy (>= 0.10/km) that
+      # represents a substantial fraction of measured AC motion (>= 48%, excluding calm r=0.92-0.96
+      # highway tracking) and AC measured amplitude comparable to or exceeding AC command amplitude;
+      # pure understeer or DC crown bias must NEVER ratchet dampening down.
+      if (rms_meas >= OSC_ERROR_AMP and rms_err >= OSC_MIN_ERR_RMS
+          and rms_err >= OSC_MIN_ERR_RATIO * rms_meas
+          and (rms_cmd < 1e-6 or rms_meas >= OSC_MIN_MEAS_RATIO * rms_cmd)):
         self._step_factor(KEY_HIGH_DAMPENING, -spec.step, reason="oscillation")
         self._osc_up_block_until = self._t + OSC_UP_BLOCK_S
         bucket.reset()
@@ -821,8 +853,9 @@ class AviatorAngleAutoTuner:
       return
 
     if key == KEY_HIGH_DAMPENING:
-      # On highway straightaways, separate constant road-crown DC bias from active steering corrections
-      # whenever genuine AC steering variance is present, and reject uncorrelated crosswind/bump noise.
+      # On highway straightaways, separate constant road-crown / angleOffset DC bias from active
+      # steering corrections and use unbiased AC OLS (cov_cm / var_c) rather than sqrt(var_m / var_c),
+      # which divides by correlation r and falsely inflates noisy windows into apparent oversteer.
       mean_c = bucket.sum_cmd_dt / dur
       mean_m = bucket.sum_meas_dt / dur
       mean_c2 = c2 / dur
@@ -834,11 +867,20 @@ class AviatorAngleAutoTuner:
       if var_c >= 0.25 * mean_c2 and var_m > 1e-15:
         corr = cov_cm / math.sqrt(var_c * var_m)
         min_corr = STRAIGHT_MIN_CORRELATION
-        gain_ratio = math.sqrt(var_m / var_c)
+        gain_ratio = cov_cm / var_c
       else:
+        # Pure-DC straightaway windows are dominated by road crown & angleOffsetDeg drift (+-0.12/km);
+        # only allow recovery from severe understeer (< 65%, e.g. legacy 0.50x stranded devices)
+        # and never ratchet dampening downward from DC road-crown bias.
         corr = cm / math.sqrt(c2 * m2)
         min_corr = STRAIGHT_DC_MIN_CORRELATION
-        gain_ratio = math.sqrt(m2 / c2)
+        dc_ols = cm / c2
+        if not (math.isfinite(dc_ols) and dc_ols < STRAIGHT_DC_SEVERE_UNDERSTEER):
+          bucket.reset(clear_streak=True)
+          if math.isfinite(corr):
+            bucket.last_correlation = corr
+          return
+        gain_ratio = dc_ols
     else:
       corr = cm / math.sqrt(c2 * m2)
       min_corr = CURVE_MIN_CORRELATION
@@ -876,7 +918,8 @@ class AviatorAngleAutoTuner:
     else:
       bucket.streak_dir = err_dir
       bucket.streak_count = 1
-    if abs(gain_ratio - 1.0) < CONFIRM_FAST_DEV and bucket.streak_count < 2:
+    fast_dev = STRAIGHT_CONFIRM_FAST_DEV if key == KEY_HIGH_DAMPENING else CONFIRM_FAST_DEV
+    if abs(gain_ratio - 1.0) < fast_dev and bucket.streak_count < 2:
       return
 
     # If gain_ratio < 1 (understeer), desired_scale = 1/gain_ratio > 1 -> nudge factor UP.
