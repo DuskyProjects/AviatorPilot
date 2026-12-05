@@ -468,6 +468,85 @@ class TestAviatorReview(unittest.TestCase):
       max_gap2 = max(pts2[i]["at"] - pts2[i - 1]["at"] for i in range(1, len(pts2)))
       self.assertLessEqual(max_gap2, 1200)
 
+  def test_sharp_turns_exclude_ford_lkas_cap_and_driver_takeover_transients(self):
+    """Turns beyond Ford's LKAS authority (>10 /km or >2.0 m/s^2) and driver takeovers must never score as understeer."""
+    def make_segment(*, include_within_lkas_sharp: bool) -> list[_FakeEvent]:
+      events: list[_FakeEvent] = []
+      t0_ns = 3_000_000_000_000
+      dt = 0.05
+      delay_s = 0.40
+      events.append(_FakeEvent("lateralDelay", t0_ns, SimpleNamespace(lateralDelay=delay_s)))
+      for step in range(int(30.0 / dt)):
+        t_s = step * dt
+        t_ns = t0_ns + int(t_s * 1e9)
+        v_ego = 12.0
+        pressed = False
+        torque = 0.0
+        if include_within_lkas_sharp and 4.0 <= t_s < 10.0:
+          # Within Ford LKAS envelope: 6.0 /km @ 12 m/s (0.86 m/s^2) tracked at 99%
+          des = -0.0060
+          act = 0.99 * des if t_s >= 4.0 + delay_s else 0.0
+        elif include_within_lkas_sharp and 10.0 <= t_s < 10.0 + delay_s:
+          # Physical 0.40 s EPS lag on corner exit (matches delayed command cleanly)
+          des = 0.0
+          act = 0.99 * (-0.0060)
+        elif 12.0 <= t_s < 16.0:
+          # Beyond Ford LKAS hardware cap: 14.0 /km @ 12 m/s (2.02 m/s^2), EPS physically caps at ~8.5 /km
+          des = -0.0140
+          act = -0.0085
+        elif 18.0 <= t_s < 21.0:
+          # Driver manual 90-deg turn takeover (steeringPressed=True)
+          pressed = True
+          torque = 2.5
+          des = 0.0160
+          act = 0.0160
+        elif 21.0 <= t_s < 22.0:
+          # Immediate post-override exit (<1.5 s settle): model still unwinding from 12 /km -> must NOT score
+          des = 0.0100
+          act = 0.0030
+        else:
+          des = 0.0
+          act = 0.0
+        events.append(_FakeEvent("carState", t_ns, SimpleNamespace(
+          vEgo=v_ego, steeringPressed=pressed, steeringTorque=torque,
+          steerFaultTemporary=False, steerFaultPermanent=False,
+        )))
+        events.append(_FakeEvent("carControl", t_ns, SimpleNamespace(latActive=True)))
+        events.append(_FakeEvent("controlsState", t_ns, SimpleNamespace(
+          desiredCurvature=des, curvature=act,
+        )))
+        events.append(_FakeEvent("pandaStates", t_ns, [SimpleNamespace(faultStatus="none", faults=[])]))
+        events.append(_FakeEvent("selfdriveState", t_ns, SimpleNamespace(alertText1="", alertText2="", alertType="")))
+      return events
+
+    with tempfile.TemporaryDirectory() as tmp:
+      seg_file = Path(tmp) / "rlog.zst"
+      seg_file.write_bytes(b"fake")
+
+      # 1. With clean 6.0 /km turn + beyond-LKAS 14.0 /km + driver takeover: sharp stays ~99% On target
+      rev = analyze_route_segments(
+        "0000001d--77f88434c5",
+        [(0, seg_file)],
+        events_loader=lambda _p: make_segment(include_within_lkas_sharp=True),
+      )
+      sharp = {b["id"]: b for b in rev["curves"]["buckets"]}["sharp"]
+      self.assertEqual(sharp["verdict"], "On target")
+      self.assertGreater(sharp["trackingPct"], 95.0)
+      self.assertLess(sharp["trackingPct"], 103.0)
+      self.assertGreater(sharp["lkasLimitedSamples"], 40)
+      self.assertGreater(sharp["takeoverSamples"], 40)
+
+      # 2. When ALL sharp turns exceeded LKAS limits or were driver takeovers: never blame understeer
+      rev_cap = analyze_route_segments(
+        "0000001a--5d1cc95008",
+        [(0, seg_file)],
+        events_loader=lambda _p: make_segment(include_within_lkas_sharp=False),
+      )
+      sharp_cap = {b["id"]: b for b in rev_cap["curves"]["buckets"]}["sharp"]
+      self.assertEqual(sharp_cap["samples"], 0)
+      self.assertIn(sharp_cap["verdict"], ("At LKAS limit", "Driver takeover"))
+      self.assertNotEqual(sharp_cap["verdict"], "Slight understeer")
+
 
 if __name__ == "__main__":
   unittest.main()

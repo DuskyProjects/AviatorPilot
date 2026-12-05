@@ -441,6 +441,8 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
       "rmseMrad": b.get("rmseMrad"),
       "samples": b.get("samples"),
       "verdict": b.get("verdict"),
+      **({"lkasLimitedSamples": b.get("lkasLimitedSamples")} if b.get("lkasLimitedSamples") else {}),
+      **({"takeoverSamples": b.get("takeoverSamples")} if b.get("takeoverSamples") else {}),
     }
     for b in (curves.get("buckets") or [])
     if isinstance(b, dict)

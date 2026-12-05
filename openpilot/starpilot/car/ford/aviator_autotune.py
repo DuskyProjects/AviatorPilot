@@ -153,6 +153,10 @@ HIGH_SPEED_MIN_MPS = 22.0          # ~49 mph lower edge of highway regime
 LANE_CHANGE_MIN_MPS = 15.0         # ~33.5 mph lower edge for lane-change tuning
 MAX_ACCEL_MPS2 = 2.0               # ignore hard braking / hard launches
 MAX_DRIVER_TORQUE_NM = 1.0         # ignore when hands exert >1 Nm on wheel
+# Physical Ford PSCM / LKAS steering authority ceiling (opendbc/car/ford/values.py:27 ~2.0 m/s^2 max
+# lateral accel; tight >10/km corners exceed LKAS rack/angle authority and require driver takeover).
+FORD_LKAS_MAX_LAT_ACCEL_MPS2 = 2.0
+FORD_LKAS_MAX_CURV = 0.010         # 10.0 /km (~100 m radius, ~31 deg wheel on CD6)
 MAX_EPS_CURRENT_AMPS = 30.0        # pause learning under high EPS motor current / near-thermal load
 EPS_CURRENT_SENTINEL_AMPS = 135.0  # 0xFFF NoDataExists on 0x082 SteMdule_I_Est decodes to 140.75 A
 DEFAULT_DELAY_S = 0.28             # default transport dead-time L (paired with RACK_LPF_TAU_S=0.18 s)
@@ -638,13 +642,19 @@ class AviatorAngleAutoTuner:
           self._observe_gain_bucket(KEY_LANE_CHANGE, cmd_f, measured_curvature, dt)
         return
 
+      # Never treat turns beyond Ford's physical LKAS/EPS ceiling (>10 /km or >2.0 m/s^2) as understeer.
+      within_lkas_authority = (
+        abs_cmd <= FORD_LKAS_MAX_CURV
+        and (abs_cmd * v_d * v_d) <= (FORD_LKAS_MAX_LAT_ACCEL_MPS2 + 1e-6)
+      )
+
       # 2. Low/mid-speed curve regime (FordLowSpeedFactor_ang)
-      if LOW_SPEED_MIN_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= 0.0012 and same_sign:
+      if LOW_SPEED_MIN_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= 0.0012 and within_lkas_authority and same_sign:
         self._observe_gain_bucket(KEY_LOW_SPEED, cmd_f, measured_curvature, dt)
         return
 
       # 3. High-speed curve regime (FordHighSpeedFactor_ang)
-      if v_d >= HIGH_SPEED_MIN_MPS and abs_cmd >= 0.0010 and same_sign:
+      if v_d >= HIGH_SPEED_MIN_MPS and abs_cmd >= 0.0010 and within_lkas_authority and same_sign:
         self._observe_gain_bucket(KEY_HIGH_SPEED, cmd_f, measured_curvature, dt)
         return
 

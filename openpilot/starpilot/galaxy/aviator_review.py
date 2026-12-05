@@ -34,6 +34,9 @@ from openpilot.starpilot.car.ford.aviator_nextgen_control import FORD_NEXTGEN_CA
 from openpilot.starpilot.car.ford.aviator_autotune import (
   AUTOTUNE_KEYS,
   DEFAULT_DELAY_S,
+  ENGAGED_SETTLE_S,
+  FORD_LKAS_MAX_CURV,
+  FORD_LKAS_MAX_LAT_ACCEL_MPS2,
   KEY_HIGH_DAMPENING,
   KEY_HIGH_SPEED,
   KEY_LANE_CHANGE,
@@ -47,6 +50,7 @@ from openpilot.starpilot.car.ford.aviator_autotune import (
   LANE_PINGPONG_MIN_SPACING_S,
   LANE_PINGPONG_WINDOW_S,
   MAX_DELAY_S,
+  MAX_DRIVER_TORQUE_NM,
   MIN_DELAY_S,
   MIN_VEGO_MPS,
   SPECS,
@@ -131,7 +135,7 @@ _FALLBACK_LABEL_MATCHES: tuple[tuple[str, str], ...] = (
   ("FORD_MONDEO_MK5", "FORD_MONDEO_MK5"),
   ("FORD MONDEO", "FORD_MONDEO_MK5"),
 )
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 CACHE_FILENAME = "aviator-review-cache.json"
 HISTORY_FILENAME = "aviator-autotune-history.jsonl"
 MAX_HISTORY_ITEMS = 80
@@ -517,8 +521,18 @@ def _iter_rlog_events(path: Path) -> Iterable[Any]:
   return log.Event.read_multiple_bytes(data, traversal_limit_in_words=1_000_000)
 
 
-def _bucket_verdict(samples: int, ratio: float | None) -> str:
+def _bucket_verdict(
+  samples: int,
+  ratio: float | None,
+  *,
+  lkas_limited: int = 0,
+  takeover_samples: int = 0,
+) -> str:
   if samples < 15 or ratio is None:
+    if lkas_limited >= 15:
+      return "At LKAS limit"
+    if takeover_samples >= 15:
+      return "Driver takeover"
     return "Few samples"
   if 0.94 <= ratio <= 1.06:
     return "On target"
@@ -648,6 +662,10 @@ def analyze_route_segments(
     "medium": [0, 0.0, 0.0, 0.0],
     "sharp": [0, 0.0, 0.0, 0.0],
   }
+  bucket_lkas_limited: dict[str, int] = {"gentle": 0, "medium": 0, "sharp": 0}
+  bucket_takeovers: dict[str, int] = {"gentle": 0, "medium": 0, "sharp": 0}
+  total_lkas_limited = 0
+  total_takeovers = 0
   # Speed-regime plant ID accumulators for multi-platform Ford calibration diagnostics
   regimes: dict[str, list[float]] = {
     "hwyStraight": [0, 0.0, 0.0, 0.0],
@@ -705,6 +723,7 @@ def analyze_route_segments(
 
     v_ego = 0.0
     steering_pressed = False
+    steering_torque = 0.0
     brake_pressed = False
     gas_pressed = False
     lat_active = False
@@ -763,8 +782,9 @@ def analyze_route_segments(
     prev_panda_fault = False
     prev_lag_alert = False
 
-    # O(1) delay lookup buffer: (t_s, desired_curv)
-    cmd_buf: deque[tuple[float, float]] = deque(maxlen=200)
+    # O(1) delay lookup buffer: (t_s, desired_curv, clean_settled, v_ego)
+    cmd_buf: deque[tuple[float, float, bool, float]] = deque(maxlen=200)
+    clean_since_t: float | None = None
 
     # Per-segment ping-pong state (mirrors aviator_autotune.py 8 cm / 14 s / 4 reversals)
     lane_reversals: deque[tuple[float, int]] = deque(maxlen=16)
@@ -806,6 +826,8 @@ def analyze_route_segments(
           if v_ego > max_speed_mps and v_ego < 90.0:
             max_speed_mps = v_ego
           steering_pressed = bool(cs.steeringPressed)
+          tq_val = float(getattr(cs, "steeringTorque", 0.0))
+          steering_torque = tq_val if math.isfinite(tq_val) else 0.0
           brake_pressed = bool(getattr(cs, "brakePressed", False))
           gas_pressed = bool(getattr(cs, "gasPressed", False))
           sf = bool(cs.steerFaultTemporary or cs.steerFaultPermanent)
@@ -903,39 +925,80 @@ def analyze_route_segments(
           if not (math.isfinite(desired_curv) and math.isfinite(actual_curv)):
             continue
 
-          cmd_buf.append((t_s, desired_curv))
+          # Track continuous clean hands-free steering (mirroring AviatorAngleAutoTuner settle gate
+          # so driver takeovers & post-override exits on tight turns never pollute tracking stats).
+          is_clean_now = (
+            lat_active
+            and not steering_pressed
+            and abs(steering_torque) < MAX_DRIVER_TORQUE_NM
+            and v_ego >= MIN_VEGO_MPS
+          )
+          if is_clean_now:
+            if clean_since_t is None:
+              clean_since_t = t_s
+          else:
+            clean_since_t = None
+          settled_now = (clean_since_t is not None) and ((t_s - clean_since_t) >= ENGAGED_SETTLE_S)
+
+          cmd_buf.append((t_s, desired_curv, settled_now, v_ego))
 
           # Delay-align commanded curvature to actual curvature (O(1) pop-left).
           target_t = t_s - live_delay_s
           while len(cmd_buf) > 1 and cmd_buf[1][0] <= target_t:
             cmd_buf.popleft()
-          aligned_cmd = cmd_buf[0][1] if (cmd_buf and abs(cmd_buf[0][0] - target_t) <= 0.15) else None
+          aligned_entry = cmd_buf[0] if (cmd_buf and abs(cmd_buf[0][0] - target_t) <= 0.15) else None
+          aligned_cmd = aligned_entry[1] if aligned_entry is not None else None
 
-          if lat_active and not steering_pressed and v_ego >= MIN_VEGO_MPS and aligned_cmd is not None:
+          if aligned_entry is not None and aligned_cmd is not None:
+            _, _, cmd_settled, cmd_v_ego = aligned_entry
             abs_cmd = abs(aligned_cmd)
-            err = actual_curv - aligned_cmd
             if abs_cmd >= 0.0005:
               bname = "gentle" if abs_cmd < 0.0015 else ("medium" if abs_cmd < 0.0040 else "sharp")
-              for acc in (buckets[bname], total_curve):
-                acc[0] += 1
-                acc[1] += aligned_cmd * actual_curv
-                acc[2] += aligned_cmd * aligned_cmd
-                acc[3] += err * err
-            # Speed-regime plant ID breakdown (works across all 15 angle Fords)
-            rname = None
-            if v_ego >= 24.5 and 0.00015 <= abs_cmd < 0.0005:
-              rname = "hwyStraight"
-            elif v_ego >= 24.5 and abs_cmd >= 0.0008:
-              rname = "hwyCurve"
-            elif 11.0 <= v_ego < 21.0 and abs_cmd >= 0.0012:
-              rname = "cityCurve"
-            if rname is not None:
-              racc = regimes[rname]
-              racc[0] += 1
-              racc[1] += aligned_cmd * actual_curv
-              racc[2] += aligned_cmd * aligned_cmd
-              racc[3] += err * err
+              if not (is_clean_now and settled_now and cmd_settled):
+                if lat_active and v_ego >= MIN_VEGO_MPS:
+                  bucket_takeovers[bname] += 1
+                  total_takeovers += 1
+              else:
+                # Exclude turns beyond Ford's physical LKAS/EPS envelope (>10 /km or >2.0 m/s^2)
+                # so unavoidable hardware walls are never reported as controller understeer.
+                beyond_lkas = (
+                  abs_cmd > FORD_LKAS_MAX_CURV
+                  or (abs_cmd * cmd_v_ego * cmd_v_ego) > (FORD_LKAS_MAX_LAT_ACCEL_MPS2 + 1e-6)
+                )
+                if beyond_lkas:
+                  bucket_lkas_limited[bname] += 1
+                  total_lkas_limited += 1
+                else:
+                  err = actual_curv - aligned_cmd
+                  for acc in (buckets[bname], total_curve):
+                    acc[0] += 1
+                    acc[1] += aligned_cmd * actual_curv
+                    acc[2] += aligned_cmd * aligned_cmd
+                    acc[3] += err * err
 
+            # Speed-regime plant ID breakdown (clean settled hands-free within Ford LKAS authority)
+            if is_clean_now and settled_now and cmd_settled:
+              within_lkas = (
+                abs_cmd <= FORD_LKAS_MAX_CURV
+                and (abs_cmd * cmd_v_ego * cmd_v_ego) <= (FORD_LKAS_MAX_LAT_ACCEL_MPS2 + 1e-6)
+              )
+              if within_lkas:
+                rname = None
+                if v_ego >= 24.5 and 0.00015 <= abs_cmd < 0.0005:
+                  rname = "hwyStraight"
+                elif v_ego >= 24.5 and abs_cmd >= 0.0008:
+                  rname = "hwyCurve"
+                elif 11.0 <= v_ego < 21.0 and abs_cmd >= 0.0012:
+                  rname = "cityCurve"
+                if rname is not None:
+                  err = actual_curv - aligned_cmd
+                  racc = regimes[rname]
+                  racc[0] += 1
+                  racc[1] += aligned_cmd * actual_curv
+                  racc[2] += aligned_cmd * aligned_cmd
+                  racc[3] += err * err
+
+          if lat_active and not steering_pressed and v_ego >= MIN_VEGO_MPS and aligned_cmd is not None:
             # Clean hands-free curve series (every 0.5 s) in 1/km (mrad/m)
             if t_s - last_clean_curv_t >= SERIES_CADENCE_S and seg_first_t is not None:
               last_clean_curv_t = t_s
@@ -1063,7 +1126,15 @@ def analyze_route_segments(
     progress_cb(total_segs, total_segs)
 
   # Finalize curve buckets
-  def _format_bucket(name: str, label: str, range_text: str, acc: list[float]) -> dict[str, Any]:
+  def _format_bucket(
+    name: str,
+    label: str,
+    range_text: str,
+    acc: list[float],
+    *,
+    lkas_limited: int = 0,
+    takeover_samples: int = 0,
+  ) -> dict[str, Any]:
     n = int(acc[0])
     ratio = (acc[1] / acc[2]) if (n >= 5 and acc[2] > 1e-12) else None
     rmse = math.sqrt(acc[3] / n) if n > 0 else None
@@ -1072,16 +1143,27 @@ def analyze_route_segments(
       "label": label,
       "range": range_text,
       "samples": n,
+      "lkasLimitedSamples": int(lkas_limited),
+      "takeoverSamples": int(takeover_samples),
       "trackingRatio": round(ratio, 4) if ratio is not None else None,
       "trackingPct": round(ratio * 100.0, 1) if ratio is not None else None,
       "rmseMrad": round(rmse * 1000.0, 3) if rmse is not None else None,
-      "verdict": _bucket_verdict(n, ratio),
+      "verdict": _bucket_verdict(n, ratio, lkas_limited=lkas_limited, takeover_samples=takeover_samples),
     }
 
   bucket_list = [
-    _format_bucket("gentle", "Gentle sweepers", "0.5 – 1.5 /km", buckets["gentle"]),
-    _format_bucket("medium", "Medium curves", "1.5 – 4.0 /km", buckets["medium"]),
-    _format_bucket("sharp", "Sharp turns", "4.0+ /km", buckets["sharp"]),
+    _format_bucket(
+      "gentle", "Gentle sweepers", "0.5 – 1.5 /km", buckets["gentle"],
+      lkas_limited=bucket_lkas_limited["gentle"], takeover_samples=bucket_takeovers["gentle"],
+    ),
+    _format_bucket(
+      "medium", "Medium curves", "1.5 – 4.0 /km", buckets["medium"],
+      lkas_limited=bucket_lkas_limited["medium"], takeover_samples=bucket_takeovers["medium"],
+    ),
+    _format_bucket(
+      "sharp", "Sharp turns", "4.0 – 10.0 /km", buckets["sharp"],
+      lkas_limited=bucket_lkas_limited["sharp"], takeover_samples=bucket_takeovers["sharp"],
+    ),
   ]
   overall_n = int(total_curve[0])
   overall_ratio = (total_curve[1] / total_curve[2]) if (overall_n >= 10 and total_curve[2] > 1e-12) else None
@@ -1150,10 +1232,17 @@ def analyze_route_segments(
     },
     "curves": {
       "samples": overall_n,
+      "lkasLimitedSamples": int(total_lkas_limited),
+      "takeoverSamples": int(total_takeovers),
+      "lkasMaxCurvMrad": round(FORD_LKAS_MAX_CURV * 1000.0, 1),
+      "lkasMaxLatAccelMps2": round(FORD_LKAS_MAX_LAT_ACCEL_MPS2, 1),
       "trackingRatio": round(overall_ratio, 4) if overall_ratio is not None else None,
       "trackingPct": round(overall_ratio * 100.0, 1) if overall_ratio is not None else None,
       "rmseMrad": round(overall_rmse_mrad, 3) if overall_rmse_mrad is not None else None,
-      "verdict": _bucket_verdict(overall_n, overall_ratio),
+      "verdict": _bucket_verdict(
+        overall_n, overall_ratio,
+        lkas_limited=total_lkas_limited, takeover_samples=total_takeovers,
+      ),
       "buckets": bucket_list,
     },
     "regimes": {

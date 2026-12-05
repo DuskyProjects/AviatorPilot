@@ -490,6 +490,19 @@ class AviatorAutoTuneTest(unittest.TestCase):
           cmd_fn=lambda _: 0.00035, meas_fn=lambda _: 0.00018)
     self.assertEqual(tuner_manual_low.get_targets()[KEY_HIGH_DAMPENING], 0.40)
 
+  def test_turns_beyond_ford_lkas_authority_never_cause_understeer_windup(self):
+    # Sharp city turn > 10 /km (0.012 rad/m @ 13 m/s = 2.03 m/s^2) where Ford EPS hits its physical wall
+    tuner_lo = AviatorAngleAutoTuner()
+    _feed(tuner_lo, seconds=8.0, v_ego=13.0, delay_s=0.22,
+          cmd_fn=lambda _: 0.0120, meas_fn=lambda _: 0.0075)
+    self.assertEqual(tuner_lo.get_targets()[KEY_LOW_SPEED], 1.0)
+
+    # Highway ramp > 2.0 m/s^2 (0.0032 rad/m @ 28 m/s = 2.51 m/s^2) where Ford EPS physically saturates
+    tuner_hi = AviatorAngleAutoTuner()
+    _feed(tuner_hi, seconds=8.0, v_ego=28.0, delay_s=0.22,
+          cmd_fn=lambda _: 0.0032, meas_fn=lambda _: 0.0022)
+    self.assertEqual(tuner_hi.get_targets()[KEY_HIGH_SPEED], 1.0)
+
 
 if __name__ == "__main__":
   unittest.main()

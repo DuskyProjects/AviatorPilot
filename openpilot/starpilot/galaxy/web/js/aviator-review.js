@@ -455,14 +455,15 @@ export const AviatorReviewPanel = {
           </div>
           <span class="gx-tuner__pill">Drive {{ review.routeId }}</span>
         </div>
+        <p class="gx-tuner__graph-explainer">Hands-free tracking within Ford LKAS steering limits (≤ {{ (review.curves.lkasMaxCurvMrad ?? 10).toFixed(0) }} /km · ≤ {{ (review.curves.lkasMaxLatAccelMps2 ?? 2).toFixed(1) }} m/s²). Driver takeovers and turns beyond EPS authority are excluded.</p>
         <div class="gx-aviator__buckets">
           <article v-for="bucket in review.curves.buckets" :key="bucket.id" class="gx-aviator__bucket">
             <div class="gx-aviator__bucket-head">
               <h4>{{ bucket.label }}</h4>
-              <span class="gx-tuner__badge" :data-tone="bucket.verdict === 'On target' ? 'saved' : bucket.verdict === 'Few samples' ? 'neutral' : 'review'">{{ bucket.verdict }}</span>
+              <span class="gx-tuner__badge" :data-tone="bucket.verdict === 'On target' ? 'saved' : ['Few samples', 'At LKAS limit', 'Driver takeover'].includes(bucket.verdict) ? 'neutral' : 'review'">{{ bucket.verdict }}</span>
             </div>
             <strong>{{ bucket.trackingPct != null ? bucket.trackingPct.toFixed(1) + '%' : '—' }}</strong>
-            <small>{{ bucket.range }} · {{ bucket.samples.toLocaleString() }} pts<template v-if="bucket.rmseMrad != null"> · {{ bucket.rmseMrad.toFixed(2) }} /km RMS</template></small>
+            <small>{{ bucket.range }} · {{ bucket.samples.toLocaleString() }} pts<template v-if="bucket.rmseMrad != null"> · {{ bucket.rmseMrad.toFixed(2) }} /km RMS</template><template v-if="(bucket.lkasLimitedSamples || 0) > 0"> · {{ bucket.lkasLimitedSamples.toLocaleString() }} beyond LKAS cap</template><template v-else-if="bucket.samples < 15 && (bucket.takeoverSamples || 0) >= 15"> · {{ bucket.takeoverSamples.toLocaleString() }} takeover pts</template></small>
           </article>
         </div>
       </section>
