@@ -872,9 +872,10 @@ class StarPilotFordController:
     if not self.use_nextgen_control:
       path_angle = self.smoother.wire(path_angle)
 
-    # Feed post-ROC / post-PSCM-clip realized curvature back into Smith internal model (exact anti-windup).
+    # Feed post-ROC / post-PSCM-clip realized curvature back into Smith internal model (exact anti-windup)
+    # and AutoTune so online curve learning sees the true open-loop PSCM command even when Smith trim works.
+    realized_kappa = (path_angle / denom) if denom > 0.1 else kappa_cmd
     if self.nextgen is not None and self.use_nextgen_control:
-      realized_kappa = (path_angle / denom) if denom > 0.1 else kappa_cmd
       self.nextgen.record_applied(realized_kappa)
 
     # c0 always zero -- no centering trim in angle mode.
@@ -995,7 +996,7 @@ class StarPilotFordController:
           dt=obs_dt,
           lat_active=True,
           v_ego=v_ego,
-          kappa_cmd=kappa_cmd,
+          kappa_cmd=realized_kappa,
           measured_curvature=current_curvature,
           lateral_delay_s=sensor_delay,
           steering_pressed=bool(CS.out.steeringPressed),

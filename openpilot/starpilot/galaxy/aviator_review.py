@@ -135,7 +135,7 @@ _FALLBACK_LABEL_MATCHES: tuple[tuple[str, str], ...] = (
   ("FORD_MONDEO_MK5", "FORD_MONDEO_MK5"),
   ("FORD MONDEO", "FORD_MONDEO_MK5"),
 )
-CACHE_SCHEMA_VERSION = 3
+CACHE_SCHEMA_VERSION = 4
 CACHE_FILENAME = "aviator-review-cache.json"
 HISTORY_FILENAME = "aviator-autotune-history.jsonl"
 MAX_HISTORY_ITEMS = 80
@@ -656,23 +656,28 @@ def analyze_route_segments(
   lag_alert_episodes = 0
   delay_samples: list[float] = []
 
-  # Curve tracking accumulators: [samples, sum_cmd_meas, sum_cmd_sq, sum_err_sq]
+  # Curve tracking accumulators:
+  # [samples, sum_cmd_meas, sum_cmd_sq, sum_err_sq, sum_meas_sq, sum_cmd, sum_meas, duration_s]
   buckets: dict[str, list[float]] = {
-    "gentle": [0, 0.0, 0.0, 0.0],
-    "medium": [0, 0.0, 0.0, 0.0],
-    "sharp": [0, 0.0, 0.0, 0.0],
+    "gentle": [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "medium": [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "sharp": [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
   }
   bucket_lkas_limited: dict[str, int] = {"gentle": 0, "medium": 0, "sharp": 0}
   bucket_takeovers: dict[str, int] = {"gentle": 0, "medium": 0, "sharp": 0}
   total_lkas_limited = 0
   total_takeovers = 0
-  # Speed-regime plant ID accumulators for multi-platform Ford calibration diagnostics
+  # Speed-regime plant ID accumulators aligned with AviatorAngleAutoTuner regimes
   regimes: dict[str, list[float]] = {
-    "hwyStraight": [0, 0.0, 0.0, 0.0],
-    "hwyCurve": [0, 0.0, 0.0, 0.0],
-    "cityCurve": [0, 0.0, 0.0, 0.0],
+    "hwyStraight": [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "hwyCurve": [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "cityCurve": [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
   }
-  total_curve = [0, 0.0, 0.0, 0.0]
+  total_curve = [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+  # O(1) residual phase-lag sweep (-150..+150 ms in 30 ms steps around liveDelay) on clean curved frames
+  lag_offsets_ms = (-150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150)
+  lag_sweep: list[list[float]] = [[0, 0.0, 0.0, 0.0] for _ in lag_offsets_ms]  # [n, cm, c2, m2]
 
   # Lane centering accumulators
   lane_offsets_cm: list[float] = []
@@ -784,6 +789,8 @@ def analyze_route_segments(
 
     # O(1) delay lookup buffer: (t_s, desired_curv, clean_settled, v_ego)
     cmd_buf: deque[tuple[float, float, bool, float]] = deque(maxlen=200)
+    lag_buf: deque[tuple[float, float]] = deque(maxlen=180)
+    last_lag_sample_t = -1e9
     clean_since_t: float | None = None
 
     # Per-segment ping-pong state (mirrors aviator_autotune.py 8 cm / 14 s / 4 reversals)
@@ -941,6 +948,10 @@ def analyze_route_segments(
           settled_now = (clean_since_t is not None) and ((t_s - clean_since_t) >= ENGAGED_SETTLE_S)
 
           cmd_buf.append((t_s, desired_curv, settled_now, v_ego))
+          lag_buf.append((t_s, desired_curv))
+          min_lag_t = t_s - live_delay_s - 0.25
+          while len(lag_buf) > 1 and lag_buf[1][0] <= min_lag_t:
+            lag_buf.popleft()
 
           # Delay-align commanded curvature to actual curvature (O(1) pop-left).
           target_t = t_s - live_delay_s
@@ -975,6 +986,10 @@ def analyze_route_segments(
                     acc[1] += aligned_cmd * actual_curv
                     acc[2] += aligned_cmd * aligned_cmd
                     acc[3] += err * err
+                    acc[4] += actual_curv * actual_curv
+                    acc[5] += aligned_cmd
+                    acc[6] += actual_curv
+                    acc[7] += dt
 
             # Speed-regime plant ID breakdown (clean settled hands-free within Ford LKAS authority)
             if is_clean_now and settled_now and cmd_settled:
@@ -984,9 +999,9 @@ def analyze_route_segments(
               )
               if within_lkas:
                 rname = None
-                if v_ego >= 24.5 and 0.00015 <= abs_cmd < 0.0005:
+                if v_ego >= 22.0 and abs_cmd <= 0.00065:
                   rname = "hwyStraight"
-                elif v_ego >= 24.5 and abs_cmd >= 0.0008:
+                elif v_ego >= 22.0 and abs_cmd >= 0.0010:
                   rname = "hwyCurve"
                 elif 11.0 <= v_ego < 21.0 and abs_cmd >= 0.0012:
                   rname = "cityCurve"
@@ -997,6 +1012,33 @@ def analyze_route_segments(
                   racc[1] += aligned_cmd * actual_curv
                   racc[2] += aligned_cmd * aligned_cmd
                   racc[3] += err * err
+                  racc[4] += actual_curv * actual_curv
+                  racc[5] += aligned_cmd
+                  racc[6] += actual_curv
+                  racc[7] += dt
+
+                # Subsampled 20 Hz residual phase-lag cross-correlation on clean curved frames
+                if abs_cmd >= 0.0010 and (t_s - last_lag_sample_t) >= 0.048 and len(lag_buf) >= 5:
+                  last_lag_sample_t = t_s
+                  m2_val = actual_curv * actual_curv
+                  buf_list = lag_buf
+                  buf_len = len(buf_list)
+                  ptr = 0
+                  # lag_offsets_ms runs -150..+150 ms; search t_s - (live_delay_s + off_s) from oldest to newest
+                  for idx_off in range(len(lag_offsets_ms) - 1, -1, -1):
+                    want_t = t_s - (live_delay_s + lag_offsets_ms[idx_off] * 1e-3)
+                    while ptr + 1 < buf_len and buf_list[ptr + 1][0] <= want_t:
+                      ptr += 1
+                    best_i = ptr
+                    if ptr + 1 < buf_len and abs(buf_list[ptr + 1][0] - want_t) < abs(buf_list[ptr][0] - want_t):
+                      best_i = ptr + 1
+                    t_c, c_val = buf_list[best_i]
+                    if abs(t_c - want_t) <= 0.06:
+                      ls = lag_sweep[idx_off]
+                      ls[0] += 1
+                      ls[1] += c_val * actual_curv
+                      ls[2] += c_val * c_val
+                      ls[3] += m2_val
 
           if lat_active and not steering_pressed and v_ego >= MIN_VEGO_MPS and aligned_cmd is not None:
             # Clean hands-free curve series (every 0.5 s) in 1/km (mrad/m)
@@ -1125,7 +1167,7 @@ def analyze_route_segments(
   if progress_cb is not None:
     progress_cb(total_segs, total_segs)
 
-  # Finalize curve buckets
+  # Finalize curve buckets & AutoTune regimes
   def _format_bucket(
     name: str,
     label: str,
@@ -1134,22 +1176,52 @@ def analyze_route_segments(
     *,
     lkas_limited: int = 0,
     takeover_samples: int = 0,
+    crown_removed: bool = False,
+    target_param: str | None = None,
   ) -> dict[str, Any]:
     n = int(acc[0])
-    ratio = (acc[1] / acc[2]) if (n >= 5 and acc[2] > 1e-12) else None
-    rmse = math.sqrt(acc[3] / n) if n > 0 else None
-    return {
+    cm, c2, e2, m2, sc, sm_sum, dur_s = acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]
+    ratio: float | None = None
+    corr: float | None = None
+    if n >= 5 and c2 > 1e-12:
+      if crown_removed and m2 > 1e-12:
+        mean_c = sc / n
+        mean_m = sm_sum / n
+        mean_c2 = c2 / n
+        mean_m2 = m2 / n
+        mean_cm = cm / n
+        var_c = max(0.0, mean_c2 - mean_c * mean_c)
+        var_m = max(0.0, mean_m2 - mean_m * mean_m)
+        cov_cm = mean_cm - mean_c * mean_m
+        if var_c >= 0.25 * mean_c2 and var_m > 1e-15:
+          ratio = math.sqrt(var_m / var_c)
+          corr = max(-1.0, min(1.0, cov_cm / math.sqrt(var_c * var_m)))
+        else:
+          ratio = math.sqrt(m2 / c2)
+          corr = max(-1.0, min(1.0, cm / math.sqrt(c2 * m2)))
+      else:
+        ratio = cm / c2
+        if m2 > 1e-12:
+          corr = max(-1.0, min(1.0, cm / math.sqrt(c2 * m2)))
+    rmse = math.sqrt(e2 / n) if n > 0 else None
+    row: dict[str, Any] = {
       "id": name,
       "label": label,
       "range": range_text,
       "samples": n,
+      "durationS": round(dur_s, 1),
       "lkasLimitedSamples": int(lkas_limited),
       "takeoverSamples": int(takeover_samples),
       "trackingRatio": round(ratio, 4) if ratio is not None else None,
       "trackingPct": round(ratio * 100.0, 1) if ratio is not None else None,
+      "correlation": round(corr, 4) if corr is not None else None,
+      "correlationPct": round(corr * 100.0, 1) if corr is not None else None,
       "rmseMrad": round(rmse * 1000.0, 3) if rmse is not None else None,
       "verdict": _bucket_verdict(n, ratio, lkas_limited=lkas_limited, takeover_samples=takeover_samples),
     }
+    if target_param is not None:
+      row["targetParam"] = target_param
+    return row
 
   bucket_list = [
     _format_bucket(
@@ -1167,7 +1239,33 @@ def analyze_route_segments(
   ]
   overall_n = int(total_curve[0])
   overall_ratio = (total_curve[1] / total_curve[2]) if (overall_n >= 10 and total_curve[2] > 1e-12) else None
+  overall_corr = (
+    max(-1.0, min(1.0, total_curve[1] / math.sqrt(total_curve[2] * total_curve[4])))
+    if (overall_n >= 10 and total_curve[2] > 1e-12 and total_curve[4] > 1e-12) else None
+  )
   overall_rmse_mrad = (math.sqrt(total_curve[3] / overall_n) * 1000.0) if overall_n > 0 else None
+
+  # Residual steering phase lag beyond liveDelay (ms) via peak cross-correlation + parabolic refine
+  residual_lag_ms: int | None = None
+  lag_corrs: list[float | None] = []
+  for ls in lag_sweep:
+    if ls[0] >= 40 and ls[2] > 1e-12 and ls[3] > 1e-12:
+      lag_corrs.append(ls[1] / math.sqrt(ls[2] * ls[3]))
+    else:
+      lag_corrs.append(None)
+  valid_lags = [(i, c) for i, c in enumerate(lag_corrs) if c is not None]
+  if len(valid_lags) >= 5:
+    best_i, best_c = max(valid_lags, key=lambda pair: pair[1])
+    if best_c >= 0.75:
+      est_ms = float(lag_offsets_ms[best_i])
+      if 0 < best_i < len(lag_offsets_ms) - 1:
+        c_l, c_r = lag_corrs[best_i - 1], lag_corrs[best_i + 1]
+        if c_l is not None and c_r is not None:
+          denom_p = (c_l - 2.0 * best_c + c_r)
+          if denom_p < -1e-9:
+            frac = max(-0.5, min(0.5, 0.5 * (c_l - c_r) / denom_p))
+            est_ms += frac * 30.0
+      residual_lag_ms = int(round(est_ms))
 
   # Finalize lane centering stats
   if lane_offsets_cm:
@@ -1229,15 +1327,24 @@ def analyze_route_segments(
       "pandaFaults": panda_fault_episodes,
       "lagAlerts": lag_alert_episodes,
       "liveDelayS": live_delay_med,
+      "residualLagMs": residual_lag_ms,
+      "effectiveDelayS": (
+        round(live_delay_med + residual_lag_ms * 1e-3, 3)
+        if (live_delay_med is not None and residual_lag_ms is not None) else live_delay_med
+      ),
     },
     "curves": {
       "samples": overall_n,
+      "durationS": round(total_curve[7], 1),
       "lkasLimitedSamples": int(total_lkas_limited),
       "takeoverSamples": int(total_takeovers),
       "lkasMaxCurvMrad": round(FORD_LKAS_MAX_CURV * 1000.0, 1),
       "lkasMaxLatAccelMps2": round(FORD_LKAS_MAX_LAT_ACCEL_MPS2, 1),
       "trackingRatio": round(overall_ratio, 4) if overall_ratio is not None else None,
       "trackingPct": round(overall_ratio * 100.0, 1) if overall_ratio is not None else None,
+      "correlation": round(overall_corr, 4) if overall_corr is not None else None,
+      "correlationPct": round(overall_corr * 100.0, 1) if overall_corr is not None else None,
+      "residualLagMs": residual_lag_ms,
       "rmseMrad": round(overall_rmse_mrad, 3) if overall_rmse_mrad is not None else None,
       "verdict": _bucket_verdict(
         overall_n, overall_ratio,
@@ -1246,9 +1353,19 @@ def analyze_route_segments(
       "buckets": bucket_list,
     },
     "regimes": {
-      "hwyStraight": _format_bucket("hwyStraight", "Highway straight", "55+ mph", regimes["hwyStraight"]),
-      "hwyCurve": _format_bucket("hwyCurve", "Highway curves", "55+ mph", regimes["hwyCurve"]),
-      "cityCurve": _format_bucket("cityCurve", "City curves", "25 – 47 mph", regimes["cityCurve"]),
+      "cityCurve": _format_bucket(
+        "cityCurve", "City curves", "25 – 47 mph", regimes["cityCurve"],
+        target_param=SLIDER_META[KEY_LOW_SPEED]["shortLabel"],
+      ),
+      "hwyCurve": _format_bucket(
+        "hwyCurve", "Highway curves", "49+ mph", regimes["hwyCurve"],
+        target_param=SLIDER_META[KEY_HIGH_SPEED]["shortLabel"],
+      ),
+      "hwyStraight": _format_bucket(
+        "hwyStraight", "Highway straight", "49+ mph · crown-free", regimes["hwyStraight"],
+        crown_removed=True,
+        target_param=SLIDER_META[KEY_HIGH_DAMPENING]["shortLabel"],
+      ),
     },
     "laneCentering": {
       "samples": len(lane_offsets_cm),

@@ -503,6 +503,45 @@ class AviatorAutoTuneTest(unittest.TestCase):
           cmd_fn=lambda _: 0.0032, meas_fn=lambda _: 0.0022)
     self.assertEqual(tuner_hi.get_targets()[KEY_HIGH_SPEED], 1.0)
 
+  def test_correlation_gate_crown_removal_damper_pause_and_two_window_confirmation(self):
+    # 1. Uncorrelated / quadrature-noise curve (r < 0.80) must be rejected and counted in diagnostics
+    tuner_noise = AviatorAngleAutoTuner()
+    _feed(
+      tuner_noise, seconds=14.0, v_ego=15.0, delay_s=0.20,
+      cmd_fn=lambda t: 0.0030 * math.sin(2.0 * math.pi * 0.25 * t),
+      meas_fn=lambda t: 0.0022 * math.cos(2.0 * math.pi * 0.25 * t),
+    )
+    self.assertEqual(tuner_noise.get_targets()[KEY_LOW_SPEED], 1.0)
+    self.assertGreater(tuner_noise.get_diagnostics()[KEY_LOW_SPEED]["rejectedLowCorr"], 0)
+
+    # 2. Constant highway road-crown DC offset (+0.00018) on a nominal 1.00x AC car must NOT chatter dampening
+    tuner_crown = AviatorAngleAutoTuner()
+    _feed(
+      tuner_crown, seconds=14.0, v_ego=29.0, delay_s=0.20,
+      cmd_fn=lambda t: 0.00018 + 0.00028 * math.sin(2.0 * math.pi * 0.18 * t),
+      meas_fn=lambda t: 0.00028 * math.sin(2.0 * math.pi * 0.18 * max(0.0, t - 0.35)),
+    )
+    self.assertEqual(tuner_crown.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+
+    # 3. Active ping-pong damper must pause low-speed curve gain learning too
+    tuner_dmp = AviatorAngleAutoTuner()
+    _feed(tuner_dmp, seconds=6.0, v_ego=15.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.0040, damper_active=True)
+    self.assertEqual(tuner_dmp.get_targets()[KEY_LOW_SPEED], 1.0)
+
+    # 4. Mild 8% error (gain_ratio=1.08 < 1.12 fast threshold) requires 2 agreeing windows;
+    #    1 single mild corner holds steady, and 2 consecutive agreeing corners adapt smoothly.
+    tuner_mild = AviatorAngleAutoTuner()
+    _feed(tuner_mild, seconds=4.2, v_ego=15.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.00324)  # 1.08x for 1st 2.5s window
+    self.assertEqual(tuner_mild.get_targets()[KEY_LOW_SPEED], 1.0)
+    self.assertEqual(tuner_mild.get_diagnostics()[KEY_LOW_SPEED]["streakCount"], 1)
+    # 2nd consecutive agreeing 2.5s window confirms persistent +8% oversteer -> steps down
+    _feed(tuner_mild, seconds=2.6, v_ego=15.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.00324)
+    self.assertLess(tuner_mild.get_targets()[KEY_LOW_SPEED], 1.0)
+    self.assertIn(",r=", tuner_mild.get_last_reason(KEY_LOW_SPEED))
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -29,6 +29,7 @@ function formatReason(reason, source) {
   return reason
     .replaceAll("_", " ")
     .replace(/ratio=([0-9.]+)/g, (_, n) => `ratio ${Number(n).toFixed(2)}`)
+    .replace(/,r=([0-9.]+)/g, (_, n) => ` · ${Math.round(Number(n) * 100)}% fit`)
 }
 
 function formatSliderPreview(slider, rawVal) {
@@ -309,7 +310,7 @@ export const AviatorReviewPanel = {
         <article class="gx-card gx-aviator__stat" :data-tone="review.curves.verdict === 'On target' ? 'good' : 'neutral'">
           <span class="gx-tuner__eyebrow">CURVE TRACKING</span>
           <strong>{{ review.curves.trackingPct != null ? review.curves.trackingPct.toFixed(1) + '%' : '—' }}</strong>
-          <small>{{ review.curves.verdict }}<template v-if="review.curves.rmseMrad != null"> · {{ review.curves.rmseMrad.toFixed(2) }} /km RMS</template></small>
+          <small>{{ review.curves.verdict }}<template v-if="review.curves.rmseMrad != null"> · {{ review.curves.rmseMrad.toFixed(2) }} /km RMS</template><template v-if="review.curves.correlationPct != null"> · {{ review.curves.correlationPct.toFixed(0) }}% fit</template><template v-if="review.curves.residualLagMs != null"> · {{ review.curves.residualLagMs >= 0 ? '+' : '' }}{{ review.curves.residualLagMs }}ms lag</template></small>
         </article>
         <article class="gx-card gx-aviator__stat" :data-tone="(review.laneCentering.pingPongEpisodes || 0) === 0 ? 'good' : 'warn'">
           <span class="gx-tuner__eyebrow">LANE CENTERING</span>
@@ -463,7 +464,28 @@ export const AviatorReviewPanel = {
               <span class="gx-tuner__badge" :data-tone="bucket.verdict === 'On target' ? 'saved' : ['Few samples', 'At LKAS limit', 'Driver takeover'].includes(bucket.verdict) ? 'neutral' : 'review'">{{ bucket.verdict }}</span>
             </div>
             <strong>{{ bucket.trackingPct != null ? bucket.trackingPct.toFixed(1) + '%' : '—' }}</strong>
-            <small>{{ bucket.range }} · {{ bucket.samples.toLocaleString() }} pts<template v-if="bucket.rmseMrad != null"> · {{ bucket.rmseMrad.toFixed(2) }} /km RMS</template><template v-if="(bucket.lkasLimitedSamples || 0) > 0"> · {{ bucket.lkasLimitedSamples.toLocaleString() }} beyond LKAS cap</template><template v-else-if="bucket.samples < 15 && (bucket.takeoverSamples || 0) >= 15"> · {{ bucket.takeoverSamples.toLocaleString() }} takeover pts</template></small>
+            <small>{{ bucket.range }} · {{ bucket.samples.toLocaleString() }} pts<template v-if="bucket.rmseMrad != null"> · {{ bucket.rmseMrad.toFixed(2) }} /km RMS</template><template v-if="bucket.correlationPct != null"> · {{ bucket.correlationPct.toFixed(0) }}% fit</template><template v-if="(bucket.lkasLimitedSamples || 0) > 0"> · {{ bucket.lkasLimitedSamples.toLocaleString() }} beyond LKAS cap</template><template v-else-if="bucket.samples < 15 && (bucket.takeoverSamples || 0) >= 15"> · {{ bucket.takeoverSamples.toLocaleString() }} takeover pts</template></small>
+          </article>
+        </div>
+      </section>
+
+      <section v-if="review?.regimes" class="gx-card gx-tuner__section" aria-label="Auto-Tune learning regimes">
+        <div class="gx-tuner__section-heading">
+          <div>
+            <p class="gx-tuner__eyebrow">AUTO-TUNE LEARNING SIGNALS</p>
+            <h3>Per-regime plant telemetry</h3>
+          </div>
+          <span v-if="review.curves?.residualLagMs != null" class="gx-tuner__pill">Lag err {{ review.curves.residualLagMs >= 0 ? '+' : '' }}{{ review.curves.residualLagMs }} ms</span>
+        </div>
+        <p class="gx-tuner__graph-explainer">Clean hands-free data feeding each Auto-Tune slider. Mild 5–12% deviations require two agreeing windows and ≥ 80% curve fit (≥ 65% crown-free straight fit) before stepping.</p>
+        <div class="gx-aviator__buckets">
+          <article v-for="regime in [review.regimes.cityCurve, review.regimes.hwyCurve, review.regimes.hwyStraight].filter(Boolean)" :key="regime.id" class="gx-aviator__bucket">
+            <div class="gx-aviator__bucket-head">
+              <h4>{{ regime.label }}</h4>
+              <span class="gx-tuner__badge" :data-tone="regime.verdict === 'On target' ? 'saved' : ['Few samples', 'At LKAS limit', 'Driver takeover'].includes(regime.verdict) ? 'neutral' : 'review'">{{ regime.verdict }}</span>
+            </div>
+            <strong>{{ regime.trackingPct != null ? regime.trackingPct.toFixed(1) + '%' : '—' }}</strong>
+            <small><template v-if="regime.targetParam">{{ regime.targetParam }} · </template>{{ regime.range }}<template v-if="regime.durationS != null"> · {{ regime.durationS.toFixed(0) }}s clean</template><template v-if="regime.correlationPct != null"> · {{ regime.correlationPct.toFixed(0) }}% fit</template></small>
           </article>
         </div>
       </section>

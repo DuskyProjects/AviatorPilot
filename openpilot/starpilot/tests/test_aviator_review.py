@@ -547,6 +547,51 @@ class TestAviatorReview(unittest.TestCase):
       self.assertIn(sharp_cap["verdict"], ("At LKAS limit", "Driver takeover"))
       self.assertNotEqual(sharp_cap["verdict"], "Slight understeer")
 
+  def test_review_extracts_correlation_residual_lag_and_crown_free_hwy_straight(self):
+    """Drive Review measures curve correlation, residual phase lag (ms), and crown-free highway straight gain."""
+    events: list[_FakeEvent] = []
+    t0_ns = 4_000_000_000_000
+    dt = 0.05
+    reported_delay = 0.30
+    true_delay = 0.39  # +90 ms extra lag beyond liveDelay
+    events.append(_FakeEvent("lateralDelay", t0_ns, SimpleNamespace(lateralDelay=reported_delay)))
+    for step in range(int(36.0 / dt)):
+      t_s = step * dt
+      t_ns = t0_ns + int(t_s * 1e9)
+      if t_s < 18.0:
+        # 28 m/s highway straightaway with +0.00018 road crown DC bias and 1.00x AC steering response
+        v_ego = 28.0
+        des = 0.00018 + 0.00028 * math.sin(2.0 * math.pi * 0.20 * t_s)
+        act = 0.00028 * math.sin(2.0 * math.pi * 0.20 * max(0.0, t_s - reported_delay))
+      else:
+        # 16 m/s sinusoidal S-curves with +90 ms extra lag beyond liveDelay
+        v_ego = 16.0
+        des = 0.0028 * math.sin(2.0 * math.pi * 0.22 * t_s)
+        act = 0.98 * 0.0028 * math.sin(2.0 * math.pi * 0.22 * max(0.0, t_s - true_delay))
+      events.append(_FakeEvent("carState", t_ns, SimpleNamespace(
+        vEgo=v_ego, steeringPressed=False, steeringTorque=0.0,
+        steerFaultTemporary=False, steerFaultPermanent=False,
+      )))
+      events.append(_FakeEvent("carControl", t_ns, SimpleNamespace(latActive=True)))
+      events.append(_FakeEvent("controlsState", t_ns, SimpleNamespace(
+        desiredCurvature=des, curvature=act,
+      )))
+      events.append(_FakeEvent("pandaStates", t_ns, [SimpleNamespace(faultStatus="none", faults=[])]))
+      events.append(_FakeEvent("selfdriveState", t_ns, SimpleNamespace(alertText1="", alertText2="", alertType="")))
+
+    with tempfile.TemporaryDirectory() as tmp:
+      seg_file = Path(tmp) / "rlog.zst"
+      seg_file.write_bytes(b"fake")
+      rev = analyze_route_segments("0000001e--1122334455", [(0, seg_file)], events_loader=lambda _p: events)
+      self.assertGreater(rev["curves"]["correlationPct"], 90.0)
+      self.assertIsNotNone(rev["curves"]["residualLagMs"])
+      self.assertAlmostEqual(rev["curves"]["residualLagMs"], 90, delta=25)
+      hwy_st = rev["regimes"]["hwyStraight"]
+      self.assertEqual(hwy_st["verdict"], "On target")
+      self.assertAlmostEqual(hwy_st["trackingPct"], 100.0, delta=4.0)
+      self.assertGreater(hwy_st["correlationPct"], 95.0)
+      self.assertGreater(hwy_st["durationS"], 10.0)
+
 
 if __name__ == "__main__":
   unittest.main()

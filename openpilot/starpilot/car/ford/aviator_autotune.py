@@ -157,6 +157,11 @@ MAX_DRIVER_TORQUE_NM = 1.0         # ignore when hands exert >1 Nm on wheel
 # lateral accel; tight >10/km corners exceed LKAS rack/angle authority and require driver takeover).
 FORD_LKAS_MAX_LAT_ACCEL_MPS2 = 2.0
 FORD_LKAS_MAX_CURV = 0.010         # 10.0 /km (~100 m radius, ~31 deg wheel on CD6)
+# Signal-quality & persistence gates so single-corner road camber or highway crown never chatter sliders.
+CURVE_MIN_CORRELATION = 0.80       # minimum cmd/meas cosine similarity on curves & lane changes
+STRAIGHT_MIN_CORRELATION = 0.65    # minimum AC (crown-removed) correlation on highway straights
+STRAIGHT_DC_MIN_CORRELATION = 0.70 # minimum uncentered correlation on steady straight sweeps
+CONFIRM_FAST_DEV = 0.12            # >=12% gain error adapts on 1st window; mild 5-12% needs 2 consecutive agreeing windows
 MAX_EPS_CURRENT_AMPS = 30.0        # pause learning under high EPS motor current / near-thermal load
 EPS_CURRENT_SENTINEL_AMPS = 135.0  # 0xFFF NoDataExists on 0x082 SteMdule_I_Est decodes to 140.75 A
 DEFAULT_DELAY_S = 0.28             # default transport dead-time L (paired with RACK_LPF_TAU_S=0.18 s)
@@ -218,27 +223,55 @@ def format_param(value: float) -> bytes:
 
 
 class _BucketStats:
-  __slots__ = ("duration_s", "sum_cmd_meas_dt", "sum_cmd_sq_dt", "sum_meas_sq_dt", "last_update_t", "manual_grace_until")
+  __slots__ = (
+    "duration_s",
+    "sum_cmd_meas_dt",
+    "sum_cmd_sq_dt",
+    "sum_meas_sq_dt",
+    "sum_cmd_dt",
+    "sum_meas_dt",
+    "last_update_t",
+    "manual_grace_until",
+    "streak_dir",
+    "streak_count",
+    "last_gain_ratio",
+    "last_correlation",
+    "rejected_low_corr",
+  )
 
   def __init__(self) -> None:
     self.duration_s: float = 0.0
     self.sum_cmd_meas_dt: float = 0.0
     self.sum_cmd_sq_dt: float = 0.0
     self.sum_meas_sq_dt: float = 0.0
+    self.sum_cmd_dt: float = 0.0
+    self.sum_meas_dt: float = 0.0
     self.last_update_t: float = -1e9
     self.manual_grace_until: float = -1e9
+    self.streak_dir: int = 0
+    self.streak_count: int = 0
+    self.last_gain_ratio: float | None = None
+    self.last_correlation: float | None = None
+    self.rejected_low_corr: int = 0
 
-  def reset(self) -> None:
+  def reset(self, *, clear_streak: bool = False) -> None:
     self.duration_s = 0.0
     self.sum_cmd_meas_dt = 0.0
     self.sum_cmd_sq_dt = 0.0
     self.sum_meas_sq_dt = 0.0
+    self.sum_cmd_dt = 0.0
+    self.sum_meas_dt = 0.0
+    if clear_streak:
+      self.streak_dir = 0
+      self.streak_count = 0
 
   def add(self, cmd: float, meas: float, dt: float) -> None:
     self.duration_s += dt
     self.sum_cmd_meas_dt += cmd * meas * dt
     self.sum_cmd_sq_dt += cmd * cmd * dt
     self.sum_meas_sq_dt += meas * meas * dt
+    self.sum_cmd_dt += cmd * dt
+    self.sum_meas_dt += meas * dt
 
 
 class AviatorAngleAutoTuner:
@@ -306,7 +339,7 @@ class AviatorAngleAutoTuner:
         self._pending_writes.clear()
         self._cmd_filt = None
         for bucket in self._buckets.values():
-          bucket.reset()
+          bucket.reset(clear_streak=True)
         self._osc_reversals.clear()
         self._osc_side = 0
         self._osc_cmd_sq_ema = 0.0
@@ -363,7 +396,7 @@ class AviatorAngleAutoTuner:
           self._known_disk[key] = val
           self._pending_writes.pop(key, None)
           bucket = self._buckets[key]
-          bucket.reset()
+          bucket.reset(clear_streak=True)
           bucket.manual_grace_until = now + MANUAL_OVERRIDE_GRACE_S
         elif not self._enabled:
           self._targets[key] = val
@@ -548,7 +581,7 @@ class AviatorAngleAutoTuner:
         self._osc_cmd_sq_ema = 0.0
         self._osc_meas_sq_ema = 0.0
         for bucket in self._buckets.values():
-          bucket.reset()
+          bucket.reset(clear_streak=True)
 
       # Prefer Kalman-filtered a_ego from CarState: at 100 Hz (dt=0.01 s), raw 50 Hz
       # speed quantization steps (0.03 m/s) otherwise look like 3.0 m/s^2 accel spikes.
@@ -638,7 +671,7 @@ class AviatorAngleAutoTuner:
 
       # 1. Active lane-change regime
       if lc_d and lane_change:
-        if v_d >= LANE_CHANGE_MIN_MPS and abs_cmd >= 0.0005 and same_sign:
+        if v_d >= LANE_CHANGE_MIN_MPS and abs_cmd >= 0.0005 and not damper_active:
           self._observe_gain_bucket(KEY_LANE_CHANGE, cmd_f, measured_curvature, dt)
         return
 
@@ -649,12 +682,14 @@ class AviatorAngleAutoTuner:
       )
 
       # 2. Low/mid-speed curve regime (FordLowSpeedFactor_ang)
-      if LOW_SPEED_MIN_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= 0.0012 and within_lkas_authority and same_sign:
+      if (LOW_SPEED_MIN_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= 0.0012
+          and within_lkas_authority and not damper_active):
         self._observe_gain_bucket(KEY_LOW_SPEED, cmd_f, measured_curvature, dt)
         return
 
       # 3. High-speed curve regime (FordHighSpeedFactor_ang)
-      if v_d >= HIGH_SPEED_MIN_MPS and abs_cmd >= 0.0010 and within_lkas_authority and same_sign:
+      if (v_d >= HIGH_SPEED_MIN_MPS and abs_cmd >= 0.0010
+          and within_lkas_authority and not damper_active):
         self._observe_gain_bucket(KEY_HIGH_SPEED, cmd_f, measured_curvature, dt)
         return
 
@@ -663,9 +698,9 @@ class AviatorAngleAutoTuner:
         # Compare measured curvature against FOPDT-aligned cmd_f (L + RACK_LPF_TAU_S) so normal
         # EPS rack lag never mimics straightaway hunting, while real oscillation still fires.
         self._observe_straight_oscillation(cmd_f, measured_curvature, dt)
-        # Pause open-loop gain-ratio estimation while the ping-pong damper is actively
-        # reshaping AC commands, while still allowing oscillation & lane-pingpong backoff above.
-        if abs_cmd >= 0.00015 and same_sign and not damper_active:
+        # Keep the full continuous straightaway waveform (no zero-crossing or same-sign chopping)
+        # so road-crown DC removal computes exact unbiased AC covariance; min_energy_s gates noise.
+        if not damper_active:
           self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_f, measured_curvature, dt)
 
   def _observe_straight_oscillation(self, cmd_d: float, meas: float, dt: float) -> None:
@@ -749,6 +784,23 @@ class AviatorAngleAutoTuner:
       self._lane_drift_s = 0.0
       self._lane_drift_side = 0
 
+  def get_diagnostics(self) -> dict[str, dict[str, float | int | None]]:
+    """Return lightweight per-parameter learning diagnostics (thread-safe)."""
+    with self._lock:
+      out: dict[str, dict[str, float | int | None]] = {}
+      for key in AUTOTUNE_KEYS:
+        b = self._buckets[key]
+        out[key] = {
+          "target": self._targets[key],
+          "live": round(self._live[key], 4),
+          "lastGainRatio": round(b.last_gain_ratio, 4) if b.last_gain_ratio is not None else None,
+          "lastCorrelation": round(b.last_correlation, 4) if b.last_correlation is not None else None,
+          "streakDir": b.streak_dir,
+          "streakCount": b.streak_count,
+          "rejectedLowCorr": b.rejected_low_corr,
+        }
+      return out
+
   def _observe_gain_bucket(self, key: str, cmd_d: float, meas: float, dt: float) -> None:
     spec = SPECS[key]
     bucket = self._buckets[key]
@@ -760,20 +812,71 @@ class AviatorAngleAutoTuner:
     if (self._t - bucket.last_update_t) < spec.cooldown_s:
       return
 
-    if key == KEY_HIGH_DAMPENING:
-      # On highway straightaways, phase lag mismatch attenuates the dot product by cos(dphi),
-      # making 0.20 Hz over-gain look like under-gain. Use phase-invariant RMS amplitude ratio
-      # when command and measurement are positively correlated.
-      if bucket.sum_cmd_meas_dt <= 0.0 or bucket.sum_meas_sq_dt <= 0.0:
-        bucket.reset()
-        return
-      gain_ratio = math.sqrt(bucket.sum_meas_sq_dt / bucket.sum_cmd_sq_dt)
-    else:
-      gain_ratio = bucket.sum_cmd_meas_dt / bucket.sum_cmd_sq_dt
-    bucket.reset()
-    if not math.isfinite(gain_ratio) or gain_ratio <= 0.25 or gain_ratio >= 4.0:
+    dur = max(bucket.duration_s, 1e-6)
+    c2 = bucket.sum_cmd_sq_dt
+    m2 = bucket.sum_meas_sq_dt
+    cm = bucket.sum_cmd_meas_dt
+    if c2 <= 1e-18 or m2 <= 1e-18:
+      bucket.reset(clear_streak=True)
       return
+
+    if key == KEY_HIGH_DAMPENING:
+      # On highway straightaways, separate constant road-crown DC bias from active steering corrections
+      # whenever genuine AC steering variance is present, and reject uncorrelated crosswind/bump noise.
+      mean_c = bucket.sum_cmd_dt / dur
+      mean_m = bucket.sum_meas_dt / dur
+      mean_c2 = c2 / dur
+      mean_m2 = m2 / dur
+      mean_cm = cm / dur
+      var_c = max(0.0, mean_c2 - mean_c * mean_c)
+      var_m = max(0.0, mean_m2 - mean_m * mean_m)
+      cov_cm = mean_cm - mean_c * mean_m
+      if var_c >= 0.25 * mean_c2 and var_m > 1e-15:
+        corr = cov_cm / math.sqrt(var_c * var_m)
+        min_corr = STRAIGHT_MIN_CORRELATION
+        gain_ratio = math.sqrt(var_m / var_c)
+      else:
+        corr = cm / math.sqrt(c2 * m2)
+        min_corr = STRAIGHT_DC_MIN_CORRELATION
+        gain_ratio = math.sqrt(m2 / c2)
+    else:
+      corr = cm / math.sqrt(c2 * m2)
+      min_corr = CURVE_MIN_CORRELATION
+      gain_ratio = cm / c2
+
+    bucket.reset()
+    if not (math.isfinite(corr) and math.isfinite(gain_ratio)):
+      bucket.streak_dir = 0
+      bucket.streak_count = 0
+      return
+
+    bucket.last_correlation = corr
+    if corr < min_corr:
+      bucket.rejected_low_corr += 1
+      bucket.streak_dir = 0
+      bucket.streak_count = 0
+      return
+
+    if gain_ratio <= 0.25 or gain_ratio >= 4.0:
+      bucket.streak_dir = 0
+      bucket.streak_count = 0
+      return
+
+    bucket.last_gain_ratio = gain_ratio
     if spec.deadband_low <= gain_ratio <= spec.deadband_high:
+      bucket.streak_dir = 0
+      bucket.streak_count = 0
+      return
+
+    # Mild errors (5-12% outside unity) require 2 consecutive agreeing windows to avoid single-corner
+    # camber or transient noise drift; large miscalibrations (>=12%) adapt immediately.
+    err_dir = 1 if gain_ratio < 1.0 else -1
+    if bucket.streak_dir == err_dir:
+      bucket.streak_count += 1
+    else:
+      bucket.streak_dir = err_dir
+      bucket.streak_count = 1
+    if abs(gain_ratio - 1.0) < CONFIRM_FAST_DEV and bucket.streak_count < 2:
       return
 
     # If gain_ratio < 1 (understeer), desired_scale = 1/gain_ratio > 1 -> nudge factor UP.
@@ -785,4 +888,5 @@ class AviatorAngleAutoTuner:
       return
     if abs(delta) < spec.step:
       delta = math.copysign(spec.step, delta)
-    self._step_factor(key, delta, reason=f"gain_ratio={gain_ratio:.3f}")
+    if self._step_factor(key, delta, reason=f"gain_ratio={gain_ratio:.3f},r={corr:.2f}"):
+      bucket.streak_count = 0

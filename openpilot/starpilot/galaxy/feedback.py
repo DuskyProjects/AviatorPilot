@@ -441,6 +441,7 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
       "rmseMrad": b.get("rmseMrad"),
       "samples": b.get("samples"),
       "verdict": b.get("verdict"),
+      **({"correlationPct": b.get("correlationPct")} if b.get("correlationPct") is not None else {}),
       **({"lkasLimitedSamples": b.get("lkasLimitedSamples")} if b.get("lkasLimitedSamples") else {}),
       **({"takeoverSamples": b.get("takeoverSamples")} if b.get("takeoverSamples") else {}),
     }
@@ -468,6 +469,10 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
     "lagAlerts": health.get("lagAlerts"),
     "liveDelayS": health.get("liveDelayS"),
   }
+  if curves.get("correlationPct") is not None:
+    summary["curveCorrelationPct"] = curves.get("correlationPct")
+  if curves.get("residualLagMs") is not None:
+    summary["residualLagMs"] = curves.get("residualLagMs")
   if "bookmarks" in raw:
     summary["bookmarks"] = bookmarks
   if "longitudinalEvents" in raw:
