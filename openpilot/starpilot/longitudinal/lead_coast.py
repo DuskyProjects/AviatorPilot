@@ -13,6 +13,7 @@ Two daily-driver longitudinal upgrades shared across all openpilot-longitudinal 
 
 from __future__ import annotations
 
+from collections import deque
 import math
 
 import numpy as np
@@ -63,6 +64,27 @@ STANDARD_STOPPED_TRIM_VISION_M = 0.6
 AGGRESSIVE_STOPPED_TRIM_FADE_MS = 20.0
 AGGRESSIVE_TRIM_MAX_FOLLOW_S = 1.05
 STANDARD_TRIM_MAX_FOLLOW_S = 1.30
+# Taper static obstacle trim smoothly to 0 as a lead slows to a stop (< 3.0 m/s) or closes inside 8.0 m
+# so stopped cars and high-clearance trucks always keep a full ~3.8-4.5 m radar bumper margin.
+STOPPED_TRIM_MOVING_LO_MS = 0.5
+STOPPED_TRIM_MOVING_HI_MS = 3.0
+STOPPED_TRIM_DIST_LO_M = 5.0
+STOPPED_TRIM_DIST_HI_M = 8.0
+
+# Fail-safe close-stopped-lead braking/stop backstop (protects against high-clearance truck radar
+# bumper/axle range bounce and low-speed MPC creep when E2E is inactive).
+CLOSE_STOP_WINDOW_S = 1.0
+CLOSE_STOP_MAX_LEAD_SPEED = 0.50   # m/s
+CLOSE_STOP_DEPART_SPEED = 0.60     # m/s - immediate release when lead starts moving away
+CLOSE_STOP_MAX_LATERAL_M = 1.35    # m - strictly in-lane leads
+CLOSE_STOP_BRAKE_DIST_M = 3.60     # m - enforce kinematic stop decel floor inside this gap
+CLOSE_STOP_COMMIT_DIST_M = 3.00    # m - force clean should_stop inside this gap at low crawl speed
+CLOSE_STOP_TARGET_GAP_M = 2.60     # m - kinematic stopping target floor
+CLOSE_STOP_COMMIT_MAX_V = 0.70     # m/s (~1.6 mph)
+CLOSE_STOP_MIN_EGO_V = 0.12        # m/s
+CLOSE_STOP_MIN_BRAKE = -0.65       # m/s^2
+CLOSE_STOP_COMMIT_BRAKE = -0.95    # m/s^2
+CLOSE_STOP_MAX_BRAKE = -3.00       # m/s^2
 
 # Strict fail-closed safety bounds for mild lead-slowdown coasting.
 COAST_MIN_EGO_SPEED = 6.0        # m/s (~13.5 mph) - never interferes with low-speed stops
@@ -117,6 +139,112 @@ def personality_stopped_gap_trim_m(personality, *, radar_unavailable: bool = Fal
       return 0.0
     return STANDARD_STOPPED_TRIM_VISION_M if radar_unavailable else STANDARD_STOPPED_TRIM_RADAR_M
   return 0.0
+
+
+def moving_stopped_gap_trim_scale(v_lead_traj, d_rel: float):
+  """Scale factor in [0, 1] for low-speed gap trim: active in moving traffic, 0 at stopped leads.
+
+  Preserves crisp Bar-1/Bar-2 following distance in moving suburban/city traffic (3-20 m/s) while
+  tapering cleanly to 0 as a lead slows to a stop (< 3 m/s) or closes inside 8 m so stopped vehicles
+  and tall trucks never lose their safe ~3.8-4.5 m radar bumper clearance.
+  """
+  high_fade = np.clip(1.0 - v_lead_traj / AGGRESSIVE_STOPPED_TRIM_FADE_MS, 0.0, 1.0)
+  low_fade = np.clip(
+    (v_lead_traj - STOPPED_TRIM_MOVING_LO_MS) / (STOPPED_TRIM_MOVING_HI_MS - STOPPED_TRIM_MOVING_LO_MS),
+    0.0, 1.0,
+  )
+  d_val = float(d_rel) if (not isinstance(d_rel, bool) and isinstance(d_rel, (int, float))) else math.nan
+  if not math.isfinite(d_val):
+    dist_fade = 0.0
+  else:
+    dist_fade = float(np.clip(
+      (d_val - STOPPED_TRIM_DIST_LO_M) / (STOPPED_TRIM_DIST_HI_M - STOPPED_TRIM_DIST_LO_M),
+      0.0, 1.0,
+    ))
+  return high_fade * low_fade * dist_fade
+
+
+class CloseStoppedLeadGuard:
+  """Fail-safe close-stopped-lead braking/stop backstop with short-window min-distance memory.
+
+  Prevents creeping toward a stopped car or high-clearance truck bumper (whose radar return can
+  bounce between rear bumper and rear axle) when E2E is inactive and MPC relaxes at crawl speeds.
+  Clears immediately the moment the lead begins departing (vLead > 0.60 m/s) or leaves the lane.
+  """
+
+  def __init__(self, dt: float = 0.05) -> None:
+    self.dt = max(float(dt), 1e-3)
+    self._clock_s = 0.0
+    self._samples: deque[tuple[float, float]] = deque(maxlen=40)
+
+  def reset(self) -> None:
+    self._clock_s = 0.0
+    self._samples.clear()
+
+  def update(self, radar_state, v_ego: float, target: float, stopping: bool, *,
+             active: bool, dt: float | None = None) -> tuple[float, bool]:
+    step_dt = self.dt if dt is None else float(dt)
+    if (not active or radar_state is None or not math.isfinite(v_ego) or not math.isfinite(target) or
+        not math.isfinite(step_dt) or step_dt <= 0.0 or v_ego < 0.0):
+      self.reset()
+      return target, stopping
+
+    self._clock_s += step_dt
+    leads = (getattr(radar_state, 'leadOne', None), getattr(radar_state, 'leadTwo', None))
+    closest_stopped_d: float | None = None
+    any_departing = False
+    for lead in leads:
+      if lead is None or not bool(getattr(lead, 'present', False)):
+        continue
+      try:
+        d_rel = float(lead.dRel)
+        v_lead = float(lead.vLead)
+        y_rel = float(lead.yRel)
+        is_radar = bool(getattr(lead, 'radar', False))
+        prob = float(getattr(lead, 'modelProb', 0.0))
+      except (AttributeError, TypeError, ValueError):
+        continue
+      if not (math.isfinite(d_rel) and math.isfinite(v_lead) and math.isfinite(y_rel) and math.isfinite(prob)):
+        continue
+      if d_rel <= 0.0 or abs(y_rel) > CLOSE_STOP_MAX_LATERAL_M or (not is_radar and prob < 0.85):
+        continue
+      if v_lead > CLOSE_STOP_DEPART_SPEED:
+        any_departing = True
+      elif v_lead <= CLOSE_STOP_MAX_LEAD_SPEED and d_rel <= 6.5:
+        closest_stopped_d = d_rel if closest_stopped_d is None else min(closest_stopped_d, d_rel)
+
+    if any_departing and closest_stopped_d is None:
+      self._samples.clear()
+      return target, stopping
+
+    if closest_stopped_d is not None:
+      self._samples.append((self._clock_s, closest_stopped_d))
+    while self._samples and (self._clock_s - self._samples[0][0]) > CLOSE_STOP_WINDOW_S:
+      self._samples.popleft()
+
+    if not self._samples or closest_stopped_d is None:
+      if closest_stopped_d is None and not self._samples:
+        return target, stopping
+      # If no stopped lead is currently present, do not hold stale samples.
+      if closest_stopped_d is None:
+        self._samples.clear()
+        return target, stopping
+
+    eff_d = min(d for _, d in self._samples)
+    if v_ego <= CLOSE_STOP_MIN_EGO_V:
+      return target, stopping
+
+    out_target = target
+    out_stop = stopping
+    if eff_d < CLOSE_STOP_BRAKE_DIST_M:
+      stop_margin = max(eff_d - CLOSE_STOP_TARGET_GAP_M, 0.30)
+      a_kin = -(v_ego * v_ego) / (2.0 * stop_margin)
+      a_floor = max(CLOSE_STOP_MAX_BRAKE, min(CLOSE_STOP_MIN_BRAKE, a_kin - 0.35))
+      out_target = min(out_target, a_floor)
+    if eff_d < CLOSE_STOP_COMMIT_DIST_M and v_ego <= CLOSE_STOP_COMMIT_MAX_V:
+      out_stop = True
+      out_target = min(out_target, CLOSE_STOP_COMMIT_BRAKE)
+    return out_target, out_stop
 
 
 def aggressive_stopped_gap_trim_m(personality, *, radar_unavailable: bool = False,

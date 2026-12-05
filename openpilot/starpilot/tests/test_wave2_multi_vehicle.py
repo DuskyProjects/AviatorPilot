@@ -496,6 +496,22 @@ class TestWave2MultiVehicle(unittest.TestCase):
       intensity = lc._update_pingpong_intensity(0.05 + 0.11 * math.sin(2.0 * math.pi * 0.20 * t), speed=29.0, base=0.0001, dt=0.01)
     self.assertGreater(intensity, 0.80)
 
+    # 40 mph (18 m/s) straightaway weave where base_curvature ALSO oscillates +-0.00055 rad/m:
+    # signed DC base_curvature stays near 0 -> U3 damper engages strongly (instead of blinding),
+    # while a sustained 0.00060 real curve still clears it cleanly!
+    lc.reset()
+    for step in range(1800):
+      t = step * 0.01
+      lc._position_clock = t
+      pos = 0.20 * math.sin(2.0 * math.pi * 0.18 * t)
+      base = 0.00055 * math.sin(2.0 * math.pi * 0.18 * t)
+      intensity = lc._update_pingpong_intensity(pos, speed=18.0, base=base, dt=0.01)
+    self.assertGreater(intensity, 0.85)
+    for step in range(400):
+      lc._position_clock += 0.01
+      intensity = lc._update_pingpong_intensity(0.14, speed=18.0, base=0.00060, dt=0.01)
+    self.assertEqual(intensity, 0.0)
+
 
 if __name__ == "__main__":
   unittest.main()

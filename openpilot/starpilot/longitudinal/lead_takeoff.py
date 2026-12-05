@@ -52,7 +52,7 @@ class Frame:
 
 
 def confident(lead, speed):
-  return (lead.credible() and 3.75 <= lead.distance <= 5.25 and lead.speed >= .3 and
+  return (lead.credible() and 3.75 <= lead.distance <= 6.5 and lead.speed >= .3 and
           lead.speed - speed >= .25 and lead.acceleration >= .2)
 
 

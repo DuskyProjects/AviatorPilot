@@ -72,14 +72,17 @@ _AVIATOR_RECOVERY_RAMP_FRAMES = 10  # 0.5 s @ 20 Hz using ramp_type=3 (Immediate
 #   loaded tire slip gradient in curves). Setting M_lo to ~0.94-0.95x of true small-signal M_plant
 #   eliminates Drive 19's +12-16% straightaway ping-pong over-gain while preserving dead-center DC
 #   tracking (+0.4 cm) and keeping steady-curve M_hi (1.085*v) at 0.99-1.01x perfection.
-_CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 17.5, 20.0, 24.5, 29.0, 32.0)
-_CD6_LOOKAHEAD_LO_M = (0.0, 6.0, 12.5, 17.2, 17.8, 18.1, 19.3, 24.4, 25.4, 26.56)
-_CD6_LOOKAHEAD_HI_M = (0.0, 6.0, 13.0, 18.5, 20.5, 20.8, 23.2, 26.2, 31.5, 34.72)
+_CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 17.5, 20.0, 24.5, 29.0, 32.0)
+_CD6_LOOKAHEAD_LO_M = (0.0, 6.0, 12.5, 17.2, 17.8, 17.9, 17.5, 18.7, 24.4, 25.4, 26.56)
+_CD6_LOOKAHEAD_HI_M = (0.0, 6.0, 13.0, 18.5, 20.5, 20.6, 20.0, 22.4, 26.2, 31.5, 34.72)
 _CD6_LOOKAHEAD_HI_V_MAX = 32.0
 _CD6_LOOKAHEAD_LO_T_S = 0.83
 _CD6_LOOKAHEAD_HI_T_S = 1.085
 _CD6_LOOKAHEAD_CURV_LO = 0.00040
 _CD6_LOOKAHEAD_CURV_HI = 0.00120
+_CD6_LOOKAHEAD_CURV_SPEED_BP = (20.0, 25.0)
+_CD6_LOOKAHEAD_CURV_LO_VALS = (0.00075, _CD6_LOOKAHEAD_CURV_LO)
+_CD6_LOOKAHEAD_CURV_HI_VALS = (0.00180, _CD6_LOOKAHEAD_CURV_HI)
 _GAIN_SPEED_BP = (13.5, 26.82)
 _NEXTGEN_LOW_CURV_BP = (0.0007, 0.0005)   # non-CD6 Next-Gen: calm straightaways at both city & highway
 _NEXTGEN_MID_CURV_BP = (0.0025, 0.0014)   # non-CD6 Next-Gen: reaches hwy_mid cleanly on 1.1-1.2 m/s^2 sweepers
@@ -703,7 +706,9 @@ class StarPilotFordController:
                    else _interp_1d(v_ego, _CD6_LOOKAHEAD_V_BP, _CD6_LOOKAHEAD_HI_M))
       m_lo = m_lo_base * low_scale
       m_hi = m_hi_base * hi_scale
-      k_frac = _clip((_kappa_for_gain - _CD6_LOOKAHEAD_CURV_LO) / (_CD6_LOOKAHEAD_CURV_HI - _CD6_LOOKAHEAD_CURV_LO), 0.0, 1.0)
+      curv_lo = _interp_1d(v_ego, _CD6_LOOKAHEAD_CURV_SPEED_BP, _CD6_LOOKAHEAD_CURV_LO_VALS)
+      curv_hi = _interp_1d(v_ego, _CD6_LOOKAHEAD_CURV_SPEED_BP, _CD6_LOOKAHEAD_CURV_HI_VALS)
+      k_frac = _clip((_kappa_for_gain - curv_lo) / (curv_hi - curv_lo), 0.0, 1.0)
       lookahead_m = m_lo + k_frac * (m_hi - m_lo)
       self.mid_gain_calc = (m_lo / v_ego) if v_ego > 0.5 else 1.0
       self.high_gain_calc = (m_hi / v_ego) if v_ego > 0.5 else 1.0

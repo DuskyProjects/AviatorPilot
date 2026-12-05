@@ -46,7 +46,7 @@ from openpilot.starpilot.longitudinal.highlander_cruise import owner_for as high
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
 from openpilot.starpilot.longitudinal.lead_behavior import adjust as adjust_lead_behavior
 from openpilot.starpilot.longitudinal.lead_coast import (
-  feather_mild_lead_decel, personality_stopped_gap_trim_m, smooth_decel_jerk_override,
+  CloseStoppedLeadGuard, feather_mild_lead_decel, personality_stopped_gap_trim_m, smooth_decel_jerk_override,
 )
 from openpilot.starpilot.longitudinal.hkg_vision_stop import owner_for as vision_stop_owner
 from openpilot.starpilot.car.ford.stopped_lead import owner_for as ford_stop_owner
@@ -203,6 +203,7 @@ class LongitudinalPlanner:
     self.vision_stop_buffer = vision_stop_owner(CP)
     self.ford_stop_approach = ford_stop_owner(CP, STOP_DISTANCE - .5) or vw_stop_owner(CP, STOP_DISTANCE - .5)
     self.preap_adaptive = preap_adaptive_owner(CP)
+    self.close_stopped_lead_guard = CloseStoppedLeadGuard(dt)
 
   def update(self, sm, *, cruise_ceiling: CruiseCeiling | None = None,
              profile_tuning: ProfileTuning | None = None, curve_ceiling: CurveCeiling | None = None,
@@ -649,9 +650,9 @@ class LongitudinalPlanner:
       candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
       # Universal radar queue pull-up: when slowly closing right behind a radar-confirmed
-      # in-lane stopped car (3.8-12 m), vision-only E2E frequently hits shouldStop at 6-10 m back while
-      # radar MPC brings the car cleanly to ~3.4 m. Let radar lead0 own the final gentle pull-up while
-      # preserving hard E2E emergency braking (<= -1.8 m/s^2) and full E2E authority once <= 3.8 m.
+      # in-lane stopped car (4.8-12 m), vision-only E2E frequently hits shouldStop at 6-10 m back while
+      # radar MPC brings the car cleanly to ~3.8-4.4 m. Let radar lead0 own the gentle pull-up while
+      # preserving hard E2E emergency braking (<= -1.8 m/s^2) and full E2E authority once <= 4.8 m.
       lead_one = sm['radarState'].leadOne
       radar_queue_pullup = (
         self.CP.openpilotLongitudinalControl and
@@ -663,7 +664,7 @@ class LongitudinalPlanner:
         0.0 <= v_ego < 5.0 and
         lead_one.present and lead_one.radar and
         math.isfinite(float(lead_one.dRel)) and math.isfinite(float(lead_one.vLead)) and math.isfinite(float(lead_one.yRel)) and
-        3.8 < float(lead_one.dRel) < 12.0 and
+        4.8 < float(lead_one.dRel) < 12.0 and
         float(lead_one.vLead) < 1.0 and
         abs(float(lead_one.yRel)) < 1.3 and
         output_a_target_e2e > -1.8
@@ -749,6 +750,12 @@ class LongitudinalPlanner:
       output_a_target, self.output_should_stop = self.ford_stop_approach.sample(
         sm, now_ns=sample_now_ns, drive_id=drive_id, target=float(output_a_target),
         stopping=self.output_should_stop, accel_min=ACCEL_MIN, active=profile_eligible and not reset_state)
+    output_a_target, self.output_should_stop = self.close_stopped_lead_guard.update(
+      sm['radarState'], v_ego, float(output_a_target), self.output_should_stop,
+      active=bool(self.CP.openpilotLongitudinalControl and not reset_state and
+                  not sm['carState'].gasPressed and not sm['carState'].brakePressed),
+      dt=self.dt,
+    )
     if model_y_no_lead_takeoff and not reset_state and not self.output_should_stop and abs(v_ego) <= MIN_ALLOW_THROTTLE_SPEED:
       # Cruise can be preloaded while CEM holds the brakes. Ramp from the published target when it releases.
       output_a_target = min(output_a_target, max(0., a_prev) + J_CRUISE_VALS[0] * self.dt)

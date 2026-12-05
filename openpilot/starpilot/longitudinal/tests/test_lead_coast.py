@@ -13,6 +13,7 @@ from openpilot.starpilot.longitudinal.lead_coast import (
   AGGRESSIVE_T_FOLLOW_HIGH_VISION,
   AGGRESSIVE_T_FOLLOW_LOW_RADAR,
   AGGRESSIVE_T_FOLLOW_LOW_VISION,
+  CloseStoppedLeadGuard,
   FACTORY_FOLLOW_DEFAULTS,
   RELAXED_T_FOLLOW_HIGH_RADAR,
   RELAXED_T_FOLLOW_HIGH_VISION,
@@ -28,6 +29,7 @@ from openpilot.starpilot.longitudinal.lead_coast import (
   aggressive_stopped_gap_trim_m,
   feather_mild_lead_decel,
   mild_lead_slowdown_context,
+  moving_stopped_gap_trim_scale,
   personality_follow_seconds,
   personality_stopped_gap_trim_m,
   smooth_decel_jerk_override,
@@ -321,6 +323,73 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     self.assertAlmostEqual(float(planner_r.mpc.params[0, 4]), 1.45, places=3)
     planner_v.update(FrameSM(data))
     self.assertAlmostEqual(float(planner_v.mpc.params[0, 4]), 1.55, places=3)
+
+  def test_moving_stopped_gap_trim_scale_protects_stopped_leads_and_preserves_moving_traffic(self):
+    import numpy as np
+    # Moving city/suburban traffic (5-15 m/s, d >= 8 m) gets full low-speed trim
+    s_moving = moving_stopped_gap_trim_scale(np.array([10.0]), d_rel=14.0)
+    self.assertAlmostEqual(float(s_moving[0]), 0.50, places=3)
+    s_slow_move = moving_stopped_gap_trim_scale(np.array([4.0]), d_rel=9.0)
+    self.assertAlmostEqual(float(s_slow_move[0]), 0.80, places=3)
+    # Stopped lead (v_lead = 0 m/s) or close bumper gap (d <= 5.0 m) MUST taper cleanly to 0.0
+    self.assertEqual(float(moving_stopped_gap_trim_scale(np.array([0.0]), d_rel=12.0)[0]), 0.0)
+    self.assertEqual(float(moving_stopped_gap_trim_scale(np.array([0.3]), d_rel=3.5)[0]), 0.0)
+    self.assertEqual(float(moving_stopped_gap_trim_scale(np.array([5.0]), d_rel=4.8)[0]), 0.0)
+
+  def test_close_stopped_lead_guard_blocks_truck_creep_across_radar_bounce_and_releases_on_go(self):
+    guard = CloseStoppedLeadGuard(dt=0.05)
+    # Replay 0000001d--13 white truck approach: radar bounces between bumper (1.81 m) and axle (3.85 m)
+    # while ego is still creeping at 0.32-0.69 m/s with fading MPC target (-0.25) and shouldStop=False.
+    bumper = SimpleNamespace(present=True, dRel=1.81, vLead=0.0, yRel=-0.26, radar=True, modelProb=0.99)
+    axle = SimpleNamespace(present=True, dRel=3.85, vLead=0.0, yRel=0.05, radar=True, modelProb=0.99)
+    out_a, out_stop = guard.update(_radar(bumper), v_ego=0.50, target=-0.43, stopping=False, active=True)
+    self.assertTrue(out_stop)
+    self.assertLessEqual(out_a, -0.95)
+    # Next frame bounces to rear axle (3.85 m): 1 s min-d memory MUST still hold firm braking + stop!
+    out_a2, out_stop2 = guard.update(_radar(axle), v_ego=0.32, target=-0.25, stopping=False, active=True)
+    self.assertTrue(out_stop2)
+    self.assertLessEqual(out_a2, -0.95)
+    # The moment the truck pulls away (vLead = 0.80 m/s), guard clears immediately without holding back takeoff!
+    depart = SimpleNamespace(present=True, dRel=2.8, vLead=0.80, yRel=0.0, radar=True, modelProb=0.99)
+    out_a3, out_stop3 = guard.update(_radar(depart), v_ego=0.20, target=0.50, stopping=False, active=True)
+    self.assertFalse(out_stop3)
+    self.assertEqual(out_a3, 0.50)
+
+  def test_ford_standstill_breakaway_gas_releases_cd6_autohold_safely(self):
+    from opendbc.car.ford.carcontroller import apply_ford_standstill_breakaway_gas
+    from opendbc.car.ford.values import CAR
+
+    # Aviator at standstill (VehStop=1) with decisive launch command (0.48 m/s^2) and no close lead -> breakaway floor
+    g, a = apply_ford_standstill_breakaway_gas(
+      0.48, 0.48, 0.48, CAR.LINCOLN_AVIATOR_MK2,
+      long_active=True, stopping=False, standstill=True,
+      brake_pressed=False, gas_pressed=False, fcw_active=False, lead_one=None,
+    )
+    self.assertGreaterEqual(g, 1.45)
+    self.assertEqual(g, a)
+    # Immediately hands back to native accel once VehStop clears (standstill=False)
+    g2, a2 = apply_ford_standstill_breakaway_gas(
+      0.48, 0.48, 0.48, CAR.LINCOLN_AVIATOR_MK2,
+      long_active=True, stopping=False, standstill=False,
+      brake_pressed=False, gas_pressed=False, fcw_active=False, lead_one=None,
+    )
+    self.assertEqual((g2, a2), (0.48, 0.48))
+    # Never boosts behind a close lead (< 3.5 m), on EVs, while stopping, on FCW, or on tiny creep (< 0.30)
+    self.assertEqual(apply_ford_standstill_breakaway_gas(
+      0.60, 0.60, 0.60, CAR.LINCOLN_AVIATOR_MK2,
+      long_active=True, stopping=False, standstill=True,
+      brake_pressed=False, gas_pressed=False, fcw_active=False, lead_one=(2.9, 0.5, 0.5),
+    ), (0.60, 0.60))
+    self.assertEqual(apply_ford_standstill_breakaway_gas(
+      0.60, 0.60, 0.60, CAR.FORD_MUSTANG_MACH_E_MK1,
+      long_active=True, stopping=False, standstill=True,
+      brake_pressed=False, gas_pressed=False, fcw_active=False, lead_one=None,
+    ), (0.60, 0.60))
+    self.assertEqual(apply_ford_standstill_breakaway_gas(
+      0.20, 0.20, 0.20, CAR.LINCOLN_AVIATOR_MK2,
+      long_active=True, stopping=False, standstill=True,
+      brake_pressed=False, gas_pressed=False, fcw_active=False, lead_one=None,
+    ), (0.20, 0.20))
 
 
 if __name__ == "__main__":

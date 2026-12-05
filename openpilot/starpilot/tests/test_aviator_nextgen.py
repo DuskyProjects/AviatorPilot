@@ -402,6 +402,29 @@ class TestAviatorNextGenControl(unittest.TestCase):
       y_pin = a_pin * y_pin + (1.0 - a_pin) * d
     self.assertGreater(min_trim, -0.00003, f"Pinion-aligned Smith fought turn-in: min_trim={min_trim}")
 
+  def test_straightaway_weave_with_oscillating_model_yaw_rate_never_blinds_nextgen_damper(self):
+    # Reproduces 0000001d--6 40 mph (18 m/s) straightaway ping-pong where near-field modelV2 k0
+    # oscillates +-0.00055 rad/m (exceeding instantaneous 0.00035) while far-horizon k(1.5 s) decays
+    # toward straight road (~0.00018) and signed DC k0 stays ~0.
+    ng = AviatorNextGenLateral(dt=0.01, config=DEFAULT_AVIATOR_PLANT_CONFIG)
+    v = 18.0
+    for step in range(2000):  # 20 s @ 100 Hz
+      t = step * 0.01
+      k0 = 0.00055 * math.sin(2.0 * math.pi * 0.18 * t)
+      yr = [k0 * math.exp(-ti / 1.2) * v for ti in MODEL_T_IDXS]
+      ng.condition_command(k0, v, yr, 0.40, bypass=False, lane_centering_enabled=True)
+    self.assertGreater(ng.last_hunt_intensity, 0.85)
+
+    # Real constant gentle curve (0.00050 rad/m): signed DC stays >= 0.00050 -> damper stays strictly 0.0!
+    ng.reset()
+    for step in range(2000):
+      t = step * 0.01
+      k_curve = 0.00050
+      yr = [k_curve * v] * len(MODEL_T_IDXS)
+      cmd = k_curve + 0.00025 * math.sin(2.0 * math.pi * 0.18 * t)
+      ng.condition_command(cmd, v, yr, 0.40, bypass=False, lane_centering_enabled=True)
+    self.assertEqual(ng.last_hunt_intensity, 0.0)
+
 
 if __name__ == "__main__":
   unittest.main()

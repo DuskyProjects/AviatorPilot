@@ -9,7 +9,7 @@ from openpilot.cereal import log
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.starpilot.longitudinal.lead_takeoff_preferences import MAX_ACCEL as TAKEOFF_ACCEL_MAX
 from openpilot.starpilot.longitudinal.lead_coast import (
-  AGGRESSIVE_STOPPED_TRIM_FADE_MS, AGGRESSIVE_STOPPED_TRIM_RADAR_M, personality_follow_seconds,
+  AGGRESSIVE_STOPPED_TRIM_FADE_MS, AGGRESSIVE_STOPPED_TRIM_RADAR_M, moving_stopped_gap_trim_scale, personality_follow_seconds,
 )
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
@@ -592,11 +592,12 @@ class LongitudinalMpc:
         lead_1_obstacle -= extra_stopped_gap_m * np.clip(1.0 - lead_xv_1[:, 1] / 5.0, 0.0, 1.0)
     elif (type(stopped_gap_trim_m) in (int, float) and math.isfinite(stopped_gap_trim_m) and
           0.0 < stopped_gap_trim_m <= AGGRESSIVE_STOPPED_TRIM_RADAR_M):
-      # Match factory Bar-1 low-speed gap without altering compiled STOP_DISTANCE or physical FCW trajectories.
+      # Match factory Bar-1/Bar-2 low-speed gap in moving traffic while tapering smoothly to 0
+      # for stopped/crawling leads so stopped vehicles and tall trucks keep full bumper clearance.
       if radarstate.leadOne.present:
-        lead_0_obstacle += stopped_gap_trim_m * np.clip(1.0 - lead_xv_0[:, 1] / AGGRESSIVE_STOPPED_TRIM_FADE_MS, 0.0, 1.0)
+        lead_0_obstacle += stopped_gap_trim_m * moving_stopped_gap_trim_scale(lead_xv_0[:, 1], radarstate.leadOne.dRel)
       if radarstate.leadTwo.present:
-        lead_1_obstacle += stopped_gap_trim_m * np.clip(1.0 - lead_xv_1[:, 1] / AGGRESSIVE_STOPPED_TRIM_FADE_MS, 0.0, 1.0)
+        lead_1_obstacle += stopped_gap_trim_m * moving_stopped_gap_trim_scale(lead_xv_1[:, 1], radarstate.leadTwo.dRel)
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]

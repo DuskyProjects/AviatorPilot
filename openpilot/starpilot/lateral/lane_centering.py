@@ -59,17 +59,21 @@ CURB_ESCAPE_MAX_CURV = 0.0010
 
 # Reversal-gated straightaway 0.20 Hz ping-pong damper (universal across all brands).
 # Zero effect on curves or one-sided steady road-crown/drift recoveries (0 reversals -> 0 damping);
-# activates only after >=3/4 alternating >=10 cm straightaway excursions within 14 s.
-PINGPONG_MIN_SPEED = 15.0
+# gates straightness on signed DC base curvature (tau=4.5 s) plus an instantaneous curve ceiling so
+# alternating straightaway weaving never blinds the damper while real curves clear immediately.
+PINGPONG_MIN_SPEED = 13.0
 PINGPONG_MAX_BASE_CURV = 0.00035
-PINGPONG_CLEAR_CURV = 0.00050
+PINGPONG_CLEAR_CURV = 0.00042
+PINGPONG_INSTANT_CLEAR_CURV = 0.00085
+PINGPONG_BASE_DC_TAU_S = 2.5
 PINGPONG_CURVE_CLEAR_S = 0.35
 PINGPONG_ERR_THRESH_M = 0.08
 PINGPONG_DC_TAU_S = 8.0
 PINGPONG_WINDOW_S = 14.0
 PINGPONG_MIN_SPACING_S = 0.50
-PINGPONG_MAX_ATTEN = 0.35
-PINGPONG_ATTACK_TAU_S = 0.6
+PINGPONG_MAX_ATTEN = 0.50
+PINGPONG_TRIM_BLEED_RATE = 2.5
+PINGPONG_ATTACK_TAU_S = 0.5
 PINGPONG_DECAY_TAU_S = 4.0
 
 
@@ -400,6 +404,7 @@ class LaneCenteringController:
     self._clearance_observation = None
     self._pingpong_side = 0
     self._pingpong_dc = 0.0
+    self._pingpong_base_dc: float | None = None
     self._pingpong_last_flip_t = -1e9
     self._pingpong_reversals: deque[float] = deque(maxlen=16)
     self._pingpong_curve_s = 0.0
@@ -415,6 +420,7 @@ class LaneCenteringController:
     self._tracker.reset()
     self._pingpong_side = 0
     self._pingpong_dc = 0.0
+    self._pingpong_base_dc = None
     self._pingpong_last_flip_t = -1e9
     self._pingpong_reversals.clear()
     self._pingpong_curve_s = 0.0
@@ -424,7 +430,13 @@ class LaneCenteringController:
     """Track genuine multi-reversal straightaway sway; 0.0 on curves & one-sided drift."""
     alpha_dc = dt / (PINGPONG_DC_TAU_S + dt)
     self._pingpong_dc += alpha_dc * (position_error - self._pingpong_dc)
-    if abs(base) > PINGPONG_CLEAR_CURV or speed < PINGPONG_MIN_SPEED:
+    if self._pingpong_base_dc is None:
+      self._pingpong_base_dc = base
+    else:
+      alpha_bdc = dt / (PINGPONG_BASE_DC_TAU_S + dt)
+      self._pingpong_base_dc += alpha_bdc * (base - self._pingpong_base_dc)
+    abs_base_dc = abs(self._pingpong_base_dc)
+    if abs_base_dc > PINGPONG_CLEAR_CURV or abs(base) > PINGPONG_INSTANT_CLEAR_CURV or speed < PINGPONG_MIN_SPEED:
       self._pingpong_curve_s += dt
       if self._pingpong_curve_s >= PINGPONG_CURVE_CLEAR_S:
         self._pingpong_side = 0
@@ -433,7 +445,7 @@ class LaneCenteringController:
       return self._pingpong_intensity
     self._pingpong_curve_s = 0.0
     ac_err = position_error - self._pingpong_dc
-    if abs(base) <= PINGPONG_MAX_BASE_CURV and abs(ac_err) >= PINGPONG_ERR_THRESH_M:
+    if abs_base_dc <= PINGPONG_MAX_BASE_CURV and abs(base) <= PINGPONG_INSTANT_CLEAR_CURV and abs(ac_err) >= PINGPONG_ERR_THRESH_M:
       side = 1 if ac_err > 0.0 else -1
       if (self._pingpong_side != 0 and side != self._pingpong_side
           and (self._position_clock - self._pingpong_last_flip_t) >= PINGPONG_MIN_SPACING_S):
@@ -446,7 +458,7 @@ class LaneCenteringController:
     while self._pingpong_reversals and (self._position_clock - self._pingpong_reversals[0]) > PINGPONG_WINDOW_S:
       self._pingpong_reversals.popleft()
     n_rev = len(self._pingpong_reversals)
-    desired = 1.0 if n_rev >= 4 else (0.55 if n_rev == 3 else 0.0)
+    desired = 1.0 if n_rev >= 3 else (0.50 if n_rev == 2 else 0.0)
     tau = PINGPONG_ATTACK_TAU_S if desired > self._pingpong_intensity else PINGPONG_DECAY_TAU_S
     alpha = 1.0 - math.exp(-dt / max(tau, 1e-3))
     self._pingpong_intensity += alpha * (desired - self._pingpong_intensity)
@@ -620,7 +632,9 @@ class LaneCenteringController:
                           if stamp <= self._position_clock - delay), None)
           tracking_error = ((clip_scalar(measured, min(delayed), max(delayed)) - measured) * speed * speed
                             if delayed is not None else None)
-          if (self._position_age >= POSITION_ACQUIRE_SECONDS and tracking_error is not None and
+          hunt = (self._update_pingpong_intensity(position_error, speed, base, dt)
+                  if (self._highway_center_damping <= 0.0 and self._tracker.side is None) else 0.0)
+          if (hunt <= 0.2 and self._position_age >= POSITION_ACQUIRE_SECONDS and tracking_error is not None and
               (error * tracking_error <= 0. or abs(tracking_error) <= POSITION_TRACKING_ERROR)):
             limit = MAX_CORRECTION * speed * speed
             rate = clip_scalar(error * POSITION_GAIN * weight * strength / STRENGTH_BASELINE, -POSITION_MAX_JERK, POSITION_MAX_JERK)
@@ -630,10 +644,9 @@ class LaneCenteringController:
             centered = clip_scalar((0.22 - abs(position_error)) / 0.08, 0.0, 1.0)
             straight = clip_scalar((0.0009 - abs(base)) / 0.0004, 0.0, 1.0)
             target *= 1.0 - self._highway_center_damping * highway * centered * straight
-          elif self._tracker.side is None:
-            hunt = self._update_pingpong_intensity(position_error, speed, base, dt)
-            if hunt > 0.0:
-              target *= 1.0 - PINGPONG_MAX_ATTEN * hunt
+          elif hunt > 0.0:
+            target *= 1.0 - PINGPONG_MAX_ATTEN * hunt
+            self._position_trim *= math.exp(-dt * PINGPONG_TRIM_BLEED_RATE * hunt)
           target = clip_scalar(target + self._position_trim / speed / speed, -MAX_CORRECTION, MAX_CORRECTION)
         else:
           self._position_trim = 0.

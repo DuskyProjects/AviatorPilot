@@ -160,7 +160,7 @@ class AviatorPlantConfig:
   damper_max_road_kappa: float = 0.00035
   damper_max_cmd_kappa: float = 0.00120
   damper_dc_tau_s: float = 10.0
-  damper_peak_thresh: float = 0.00015
+  damper_peak_thresh: float = 0.00018
   damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
   damper_max_atten: float = 0.32      # attenuates genuine >=0.18 mrad/m 0.20 Hz hunting without starving straights
@@ -482,11 +482,15 @@ class AviatorPreviewFeedforward:
     self.preview_delta = 0.0
     self.last_lookahead_s = 0.0
     self.last_road_kappa_max = 0.0
+    self._road_kappa_dc: float | None = None
+    self.last_damper_road_kappa = 0.0
 
   def reset(self) -> None:
     self.preview_delta = 0.0
     self.last_lookahead_s = 0.0
     self.last_road_kappa_max = 0.0
+    self._road_kappa_dc = None
+    self.last_damper_road_kappa = 0.0
 
   def update(
     self,
@@ -517,10 +521,28 @@ class AviatorPreviewFeedforward:
     inv_v = 1.0 / max(v_ego, 1.0)
     k0 = _interp_model_yaw_rate(cfg.preview_t0_s, yaw_rates) * inv_v
     k_ahead = _interp_model_yaw_rate(cfg.preview_t0_s + t_look, yaw_rates) * inv_v
-    # Track near-horizon road curvature magnitude (0..0.8 s) for straightaway oscillation damper.
+    # Track near-horizon road curvature magnitude (0..0.8 s) for preview/Smith straight gates,
+    # and combine signed DC road curvature (tau=2.5 s) with same-sign sustained horizon curvature
+    # (0.05..1.5 s) for the ping-pong damper: real gentle curves clear immediately on frame 1 while
+    # alternating straightaway heading corrections stay below threshold instead of blinding the damper.
     k_mid = _interp_model_yaw_rate(0.45, yaw_rates) * inv_v
     k_far = _interp_model_yaw_rate(0.85, yaw_rates) * inv_v
+    k_road = _interp_model_yaw_rate(1.50, yaw_rates) * inv_v
     self.last_road_kappa_max = max(abs(k0), abs(k_ahead), abs(k_mid), abs(k_far))
+    if math.isfinite(k0):
+      if self._road_kappa_dc is None:
+        self._road_kappa_dc = k0
+      else:
+        alpha_rdc = self.dt / (2.5 + self.dt)
+        self._road_kappa_dc += alpha_rdc * (k0 - self._road_kappa_dc)
+      same_sign_curve = (
+        math.isfinite(k_mid) and math.isfinite(k_road) and
+        (k0 * k_mid > 0.0) and (k0 * k_road > 0.0)
+      )
+      curve_now = min(abs(k0), abs(k_mid), abs(k_road)) if same_sign_curve else 0.0
+      self.last_damper_road_kappa = max(abs(self._road_kappa_dc), curve_now)
+    else:
+      self.last_damper_road_kappa = self.last_road_kappa_max
 
     if not (math.isfinite(k0) and math.isfinite(k_ahead)):
       self.preview_delta = 0.0
@@ -783,9 +805,10 @@ class AviatorNextGenLateral:
       base, v_ego, yaw_rates, lateral_delay_s, bypass=bypass,
     ) if has_model else 0.0
     road_kappa = self.preview.last_road_kappa_max if has_model else None
+    damper_road_kappa = self.preview.last_damper_road_kappa if has_model else None
 
     damped = self.damper.update(
-      base, v_ego, road_kappa, enabled=(lane_centering_enabled and not bypass),
+      base, v_ego, damper_road_kappa, enabled=(lane_centering_enabled and not bypass),
     )
     self.last_hunt_intensity = self.damper.hunt_intensity
 

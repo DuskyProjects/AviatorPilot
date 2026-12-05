@@ -55,6 +55,39 @@ def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *
   return float(accel)
 
 
+def apply_ford_standstill_breakaway_gas(
+  gas: float,
+  accel: float,
+  raw_accel: float,
+  car_fingerprint: str,
+  *,
+  long_active: bool,
+  stopping: bool,
+  standstill: bool,
+  brake_pressed: bool,
+  gas_pressed: bool,
+  fcw_active: bool,
+  lead_one=None,
+  accel_max: float = CarControllerParams.ACCEL_MAX,
+) -> tuple[float, float]:
+  """Break Ford 10-speed ICE ABS standstill Auto-Hold promptly once launch is decisively commanded.
+
+  On Ford CD6 / 10-speed ICE platforms, ABS holds VehStop_D_Stat == 1 at 0.0 mph for ~1.0-1.2 s
+  while AccPrpl_A_Rq ramps slowly across +0.4..+1.8 m/s^2. Applying a bounded standstill-only
+  breakaway floor releases the hydraulic hold promptly and immediately hands back to native
+  actuators.accel the tick VehStop_D_Stat clears.
+  """
+  if (car_fingerprint not in FORD_10SPEED_ICE_CARS or not long_active or stopping or not standstill or
+      brake_pressed or gas_pressed or fcw_active or not math.isfinite(raw_accel) or raw_accel < 0.30):
+    return float(gas), float(accel)
+  if lead_one is not None:
+    d_rel = float(lead_one[0])
+    if not math.isfinite(d_rel) or d_rel < 3.5:
+      return float(gas), float(accel)
+  breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 0.90], [1.35, 1.85])))
+  return float(max(gas, breakaway)), float(max(accel, breakaway))
+
+
 def apply_ford_ice_rpm_shift_guard(gas: float, engine_rpm: float, v_ego: float, car_fingerprint: str) -> float:
   """Prevent Ford ICE automatic transmissions from hanging in a low gear near redline under OP long.
 
@@ -250,6 +283,14 @@ class CarController(CarControllerBase):
       gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, accel_max))
       if CC.longActive:
         gas = apply_ford_ice_rpm_shift_guard(gas, getattr(CS, "engine_rpm", 0.0), CS.out.vEgo, self.CP.carFingerprint)
+        lead_one = getattr(self.bluepilot_inputs, "lead_one", None) if self.bluepilot_inputs is not None else None
+        gas, accel = apply_ford_standstill_breakaway_gas(
+          gas, accel, float(actuators.accel), self.CP.carFingerprint,
+          long_active=bool(CC.longActive), stopping=stopping, standstill=bool(CS.out.standstill),
+          brake_pressed=bool(CS.out.brakePressed), gas_pressed=bool(CS.out.gasPressed),
+          fcw_active=bool(fcw_alert or CS.out.stockFcw or CS.out.stockAeb),
+          lead_one=lead_one, accel_max=accel_max,
+        )
 
       # Both gas and accel are in m/s^2, accel is used solely for braking
       if not CC.longActive or gas < CarControllerParams.MIN_GAS:
