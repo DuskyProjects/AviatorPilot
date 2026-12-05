@@ -1,0 +1,193 @@
+"""Factory-matched Aggressive headway & universal mild lead-slowdown coasting.
+
+Two daily-driver longitudinal upgrades shared across all openpilot-longitudinal vehicles:
+1. Aggressive following matches factory Bar-1 ACC (0.80->0.85 s + 1.8 m low-speed static trim
+   on radar cars; +0.10 s extra safety margin and 1.2 m trim on vision-only radarUnavailable cars)
+   while keeping Standard (1.45 s), Relaxed (1.75 s), FCW, and crash bounds untouched.
+2. Mild lead-slowdown coasting decouples Aggressive braking jerk from acceleration jerk and
+   feathers mild unhurried lead braking into natural coast/regen instead of stabbing brakes,
+   with instant fail-closed bypass on any short TTC, tight headway, hard lead braking, or stop.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from openpilot.cereal import log
+
+LongitudinalPlanSource = log.LongitudinalPlan.LongitudinalPlanSource
+LEAD_SOURCES = (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)
+
+# Factory Bar-1 ACC matched Aggressive headway (speed-shaped 22 -> 56 mph).
+AGGRESSIVE_FOLLOW_SPEED_BP = (10.0, 25.0)
+AGGRESSIVE_T_FOLLOW_LOW_RADAR = 0.80
+AGGRESSIVE_T_FOLLOW_HIGH_RADAR = 0.85
+AGGRESSIVE_T_FOLLOW_LOW_VISION = 0.90
+AGGRESSIVE_T_FOLLOW_HIGH_VISION = 0.95
+
+# Low-speed static gap trim against MPC's compiled STOP_DISTANCE = 6.0 m.
+# Radar: 6.0 -> 4.2 m stopped (~13.8 ft / ~0.9 car length), fading cleanly to 0 by 20 m/s (45 mph).
+# Vision-only (radarUnavailable): 6.0 -> 4.8 m stopped (~15.7 ft) for extra vision margin.
+AGGRESSIVE_STOPPED_TRIM_RADAR_M = 1.8
+AGGRESSIVE_STOPPED_TRIM_VISION_M = 1.2
+AGGRESSIVE_STOPPED_TRIM_FADE_MS = 20.0
+AGGRESSIVE_TRIM_MAX_FOLLOW_S = 1.05
+
+# Strict fail-closed safety bounds for mild lead-slowdown coasting.
+COAST_MIN_EGO_SPEED = 6.0        # m/s (~13.5 mph) - never interferes with low-speed stops
+COAST_MIN_LEAD_SPEED = 4.0       # m/s (~9.0 mph) - never interferes with stopped/stopping leads
+COAST_MAX_LEAD_BRAKE = 1.1       # m/s^2 - instant bypass if lead brakes moderately/hard
+COAST_MAX_CLOSING_SPEED = 2.5    # m/s (~5.6 mph) - instant bypass on fast approach
+COAST_MIN_TTC = 5.5              # s - strict time-to-collision floor
+COAST_MIN_HEADWAY_S = 0.65       # s - absolute headway floor
+COAST_HEADWAY_RATIO = 0.72       # fraction of selected follow time
+COAST_MAX_REQUIRED_BRAKE = 0.45  # m/s^2 - kinematic check (closing^2 / (2 * (dRel - 4.5)))
+COAST_MAX_MPC_DECEL = -2.0       # m/s^2 - instant bypass if MPC asks for hard emergency braking
+COAST_DEFAULT_DECEL = -0.35      # m/s^2 fallback when orientation pitch is unavailable
+COAST_MIN_DECEL = -0.55          # m/s^2 deepest coast/regen shelf
+COAST_MAX_DECEL = -0.25          # m/s^2 shallowest coast/regen shelf
+COAST_THROTTLE_LIFT_JERK = 1.2   # m/s^3 rapid transition from 0 -> natural coast/regen
+
+
+def aggressive_follow_seconds(v_ego: float | None = None, *, radar_unavailable: bool = False) -> float:
+  low = AGGRESSIVE_T_FOLLOW_LOW_VISION if radar_unavailable else AGGRESSIVE_T_FOLLOW_LOW_RADAR
+  high = AGGRESSIVE_T_FOLLOW_HIGH_VISION if radar_unavailable else AGGRESSIVE_T_FOLLOW_HIGH_RADAR
+  if v_ego is None or not math.isfinite(float(v_ego)):
+    return high
+  return float(np.interp(float(v_ego), AGGRESSIVE_FOLLOW_SPEED_BP, (low, high)))
+
+
+def aggressive_stopped_gap_trim_m(personality, *, radar_unavailable: bool = False,
+                                  extra_stopped_gap_m: float = 0.0,
+                                  follow_seconds: float | None = None) -> float:
+  if personality != log.LongitudinalPersonality.aggressive:
+    return 0.0
+  if type(extra_stopped_gap_m) in (int, float) and math.isfinite(extra_stopped_gap_m) and extra_stopped_gap_m > 0.0:
+    return 0.0
+  if follow_seconds is not None and (not math.isfinite(follow_seconds) or follow_seconds > AGGRESSIVE_TRIM_MAX_FOLLOW_S):
+    return 0.0
+  return AGGRESSIVE_STOPPED_TRIM_VISION_M if radar_unavailable else AGGRESSIVE_STOPPED_TRIM_RADAR_M
+
+
+def _lead_metrics(lead, v_ego: float) -> tuple[float, float, float, float, float, float, float] | None:
+  try:
+    if lead is None or not bool(lead.present):
+      return None
+    d_rel = float(lead.dRel)
+    v_lead = float(lead.vLead)
+    a_lead = float(lead.aLeadK)
+  except (AttributeError, TypeError, ValueError):
+    return None
+  if not (math.isfinite(d_rel) and math.isfinite(v_lead) and math.isfinite(a_lead)) or d_rel <= 0.0:
+    return None
+  lead_brake = max(0.0, -a_lead)
+  closing = max(0.0, v_ego - v_lead)
+  ttc = d_rel / max(closing, 1e-3) if closing > 0.1 else 99.0
+  headway = d_rel / max(v_ego, 0.5)
+  req_brake = (closing * closing) / (2.0 * max(d_rel - 4.5, 0.5)) if closing > 0.1 else 0.0
+  return d_rel, v_lead, lead_brake, closing, ttc, min(headway, 99.0), req_brake
+
+
+def mild_lead_slowdown_context(radar_state, v_ego: float, follow_seconds: float) -> tuple[bool, float]:
+  """Return (is_mild_slowdown, urgency in [0, 1]).
+
+  Fail-closed: inspects BOTH leadOne and leadTwo; if ANY present lead violates safety
+  margins (short TTC, tight headway, hard lead brake, slow/stopped lead), returns (False, 1.0).
+  """
+  if (radar_state is None or not math.isfinite(v_ego) or v_ego < COAST_MIN_EGO_SPEED or
+      not math.isfinite(follow_seconds) or not 0.5 <= follow_seconds <= 3.0):
+    return False, 1.0
+
+  leads = (getattr(radar_state, 'leadOne', None), getattr(radar_state, 'leadTwo', None))
+  present_metrics = []
+  for lead in leads:
+    if lead is not None and bool(getattr(lead, 'present', False)):
+      metrics = _lead_metrics(lead, v_ego)
+      if metrics is None:
+        return False, 1.0  # Present lead with invalid/NaN telemetry -> fail closed
+      present_metrics.append(metrics)
+
+  if not present_metrics:
+    return False, 1.0
+
+  min_headway = max(COAST_MIN_HEADWAY_S, COAST_HEADWAY_RATIO * follow_seconds)
+  any_slowing = False
+  max_urgency = 0.0
+
+  for _d_rel, v_lead, lead_brake, closing, ttc, headway, req_brake in present_metrics:
+    if (v_lead < COAST_MIN_LEAD_SPEED or
+        lead_brake > COAST_MAX_LEAD_BRAKE or
+        closing > COAST_MAX_CLOSING_SPEED or
+        ttc < COAST_MIN_TTC or
+        headway < min_headway or
+        req_brake > COAST_MAX_REQUIRED_BRAKE):
+      return False, 1.0
+    if closing > 0.15 or lead_brake > 0.12:
+      any_slowing = True
+      u_closing = closing / COAST_MAX_CLOSING_SPEED
+      u_brake = lead_brake / COAST_MAX_LEAD_BRAKE
+      u_ttc = max(0.0, (8.5 - min(ttc, 8.5)) / (8.5 - COAST_MIN_TTC))
+      u_gap = max(0.0, (follow_seconds - min(headway, follow_seconds)) / max(follow_seconds - min_headway, 0.15))
+      max_urgency = max(max_urgency, min(1.0, max(u_closing, u_brake, u_ttc, u_gap)))
+
+  return any_slowing, max_urgency
+
+
+def smooth_decel_jerk_override(personality, radar_state, v_ego: float, follow_seconds: float,
+                               *, has_custom_profile: bool = False) -> tuple[float | None, float | None]:
+  """Return (acceleration_jerk, speed_jerk) overrides for mild unhurried lead slowdowns.
+
+  Prevents Aggressive's 0.5x acceleration jerk from stabbing the brakes on minor lead dips
+  while immediately reverting to native 0.5x/1.0x jerk on any urgent braking event.
+  """
+  if has_custom_profile:
+    return None, None
+  is_mild, urgency = mild_lead_slowdown_context(radar_state, v_ego, follow_seconds)
+  if not is_mild:
+    return None, None
+  if personality == log.LongitudinalPersonality.aggressive:
+    # Smooth coast/regen on gentle dips (1.15x), tapering toward 0.70x as urgency rises;
+    # urgent events bypass this function entirely and get full 0.50x instantly.
+    jerk = float(np.interp(urgency, (0.0, 0.7, 1.0), (1.15, 0.90, 0.70)))
+    return jerk, jerk
+  jerk = float(np.interp(urgency, (0.0, 0.7, 1.0), (1.20, 1.08, 1.00)))
+  return jerk, jerk
+
+
+def feather_mild_lead_decel(target: float, a_prev: float, *, radar_state, mpc_source,
+                            v_ego: float, follow_seconds: float, accel_coast: float,
+                            dt: float, active: bool, stopping: bool, force_stop: bool,
+                            fcw: bool) -> float:
+  """Feather mild lead-slowdown braking into natural coast/regen like factory ACC.
+
+  - Never delays throttle release (positive -> 0.0 m/s^2 is always immediate).
+  - Never touches strong braking (target <= -1.35 m/s^2), short TTC, tight headway,
+    hard lead braking, low-speed stops, FCW, or non-lead sources (curves, SLC, ForceStop).
+  """
+  if (not active or stopping or force_stop or fcw or mpc_source not in LEAD_SOURCES or
+      not (math.isfinite(target) and math.isfinite(a_prev) and math.isfinite(dt) and 0.0 < dt <= 0.25)):
+    return target
+  if target >= 0.0 or target <= COAST_MAX_MPC_DECEL:
+    return target
+
+  is_mild, urgency = mild_lead_slowdown_context(radar_state, v_ego, follow_seconds)
+  if not is_mild:
+    return target
+
+  if math.isfinite(accel_coast) and -1.5 <= accel_coast <= 0.0:
+    coast_shelf = float(np.clip(accel_coast, COAST_MIN_DECEL, COAST_MAX_DECEL))
+  else:
+    coast_shelf = COAST_DEFAULT_DECEL
+
+  # Immediate lift off throttle to <= 0.0; glide smoothly down to natural coast/regen shelf.
+  start = min(a_prev, 0.0)
+  if start > coast_shelf:
+    floor = max(coast_shelf, start - COAST_THROTTLE_LIFT_JERK * dt)
+    return max(target, floor)
+
+  # Below natural coast/regen shelf, feather brake buildup smoothly by urgency.
+  brake_onset_jerk = float(np.interp(urgency, (0.0, 0.5, 1.0), (0.45, 0.85, 1.60)))
+  floor = start - brake_onset_jerk * dt
+  return max(target, floor)

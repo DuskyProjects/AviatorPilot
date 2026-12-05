@@ -41,7 +41,9 @@ Even if you don't drive a Ford, AviatorPilot upgrades your daily drive out of th
   - Automatically calms down straightaway side-to-side sway ("ping-ponging") without robbing steering power in real highway curves or letting the car drift off-center on crowned roads.
   - Quietly fine-tunes your **Lane Centering Strength** over time (backing off if your car weaves, nudging up if it hugs one side) while always respecting your manual slider adjustments.
   - Refuses to push toward a curb when a lane line disappears or on the outside of curbed bends.
-- **Natural Red-Light & Stopped-Traffic Braking:**
+- **Natural Red-Light, Traffic & Following Behavior:**
+  - **Factory-Matched Aggressive Following:** `Aggressive` now tracks at factory ACC spacing (`0.80–0.85 s` + tighter low-speed stopped gap on radar cars; extra safety margin on vision-only cars like Bolt EUV) instead of leaving huge highway gaps, while keeping `Standard` and `Relaxed` unchanged.
+  - **Coast Instead of Brake-Stabbing:** Gently lifts throttle and coasts (or uses smooth EV motor regen on Mach-E / Lightning) when traffic slows slightly ahead instead of biting the brakes — while keeping instant full-strength braking whenever a lead slows hard or closes fast.
   - Glides smoothly all the way to the stop line instead of braking hard 20+ feet early or slamming the brakes at 1–2 mph right before coming to a stop.
   - Hands control seamlessly to your radar when a stopped car appears ahead, so you pull up to a normal gap behind traffic instead of stopping 30+ feet back.
   - Pressing the gas pedal to override an early stop actually keeps the system out of your way for a full 10 seconds instead of immediately braking again the moment you lift off.

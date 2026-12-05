@@ -262,13 +262,14 @@ class CarController(CarControllerBase):
 
       accel_pitch_compensated = accel + accel_due_to_pitch
       if self.CP.carFingerprint in FORD_ANGLE_CARS:
-        # BluePilot 7.1 highway following smoother (50 mph engage / 45 mph release):
-        # Eliminates gas-brake rubber-banding behind highway traffic across all OP-long Ford/Lincoln models
-        # (including F-150, F-150 Lightning, Mustang Mach-E, Explorer, Aviator) while preserving immediate brake/throttle release.
+        # BluePilot 7.1 + AviatorPilot following smoother (28 mph engage / 24 mph release):
+        # Eliminates gas-brake rubber-banding behind suburban and highway traffic across all OP-long
+        # Ford/Lincoln models (F-150, F-150 Lightning, Mustang Mach-E, Explorer, Aviator) including
+        # Aggressive Bar-1 headway (~0.80-0.85 s), while preserving immediate throttle/brake release.
         v_mph = CS.out.vEgo * 2.23694
-        if v_mph > 50.0:
+        if v_mph > 28.0:
           self.bp_speed_allow = True
-        elif v_mph < 45.0:
+        elif v_mph < 24.0:
           self.bp_speed_allow = False
         lead = getattr(self.bluepilot_inputs, "lead_one", None) if self.bluepilot_inputs is not None else None
         fcw_active = bool(fcw_alert or CS.out.stockFcw or CS.out.stockAeb)
@@ -277,15 +278,15 @@ class CarController(CarControllerBase):
           self.bp_accel_last = accel
         elif self.bp_speed_allow and lead is not None:
           d_rel, v_rel, v_lead = lead
-          if v_lead * 2.23694 > 40.0 and d_rel > 0.0:
+          if v_lead * 2.23694 > 20.0 and d_rel > 0.0:
             headway_s = d_rel / max(CS.out.vEgo, 0.5)
             ttc_s = (d_rel / -v_rel) if v_rel < 0.0 else 60.0
             if v_rel < -0.1 and headway_s < 1.5 and gas > 0.0:
               gas = 0.0
             elif -0.1 <= v_rel <= 0.1 and gas > 0.0:
               gas = min(gas, 0.2 + max(0.0, accel_due_to_pitch))
-            if ttc_s > 10.0 and headway_s > 1.2 and -0.8 < actuators.accel < 0.0 and accel < 0.0:
-              # Feather mild unhurried highway brake onset (-0.8 m/s^3 @ 50 Hz) without ever
+            if ttc_s > 7.5 and headway_s > 0.95 and -0.8 < actuators.accel < 0.0 and accel < 0.0:
+              # Feather mild unhurried brake onset (-0.8 m/s^3 @ 50 Hz) without ever
               # delaying throttle release from positive accel or starving strong braking requests.
               floor = min(self.bp_accel_last, 0.0) - 0.016
               if accel < floor:
@@ -299,15 +300,25 @@ class CarController(CarControllerBase):
 
       if self.CP.carFingerprint in FORD_ANGLE_CARS:
         # Split brake pre-charge vs brake decel and clean release across all angle-steering Ford/Lincoln
-        # platforms (BluePilot 7.1 fleet-proven on CAN-FD & C2/CD4, AviatorPilot-tuned on CD6 10R60):
-        # - Lets EVs use smooth motor regen and ICE/hybrid models coast naturally without early hydraulic
-        #   brake bite or 0.0 -> +0.30 m/s^2 brake drag on release.
+        # platforms (BluePilot 7.1 fleet-proven on CAN-FD & C2/CD4, AviatorPilot-tuned on CD6 & EV):
+        # - Lets Ford EVs (Mach-E, F-150 Lightning) use smooth motor regen via AccPrpl_A_Rq down to -0.34 m/s^2
+        #   before engaging hydraulic ABS pre-charge/decel, and lets ICE/hybrid models coast naturally.
         # - Only latches ABS AccStopStat_B_Rq standstill hold once actually at rest (< 0.3 m/s or standstill)
         #   so distance-controlled Force Stops glide smoothly all the way to the stop line.
         is_cd6 = self.CP.carFingerprint in FORD_CD6_CARS
-        release_thresh = -0.08 if is_cd6 else -0.06
-        precharge_thresh = -0.18 if is_cd6 else -0.14
-        brake_thresh = -0.22 if is_cd6 else -0.18
+        is_ev = self.CP.carFingerprint in FORD_EV_CARS
+        if is_ev:
+          release_thresh = -0.10
+          precharge_thresh = -0.26
+          brake_thresh = -0.34
+        elif is_cd6:
+          release_thresh = -0.08
+          precharge_thresh = -0.18
+          brake_thresh = -0.22
+        else:
+          release_thresh = -0.06
+          precharge_thresh = -0.14
+          brake_thresh = -0.18
         standstill_hold = stopping and (CS.out.standstill or CS.out.vEgo < 0.3)
         if not CC.longActive:
           self.precharge_request = False

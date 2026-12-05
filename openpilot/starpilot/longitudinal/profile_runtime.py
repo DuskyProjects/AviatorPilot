@@ -112,7 +112,7 @@ class ProfileSmoother:
     if traffic_mode and target is None:
       self.applied = None
       return None
-    default_follow = {'traffic': 0.75, 'aggressive': 1.25, 'standard': 1.45, 'relaxed': 1.75}[personality_id]
+    default_follow = {'traffic': 0.75, 'aggressive': 0.85, 'standard': 1.45, 'relaxed': 1.75}[personality_id]
     default_jerk = 0.5 if personality_id == 'aggressive' else 1.0
     default = AppliedProfile(default_follow, DEFAULT_ACCEL_MAX, 1.2, default_jerk, default_jerk,
                              default_jerk, default_jerk, 1.0)
@@ -131,7 +131,7 @@ class ProfileSmoother:
       # The first Traffic frame fades from the ordinary native personality,
       # not from Traffic's low-speed endpoint (which may be below this target).
       ordinary_id = active_personality_id(False, personality)
-      ordinary_follow = {'aggressive': 1.25, 'standard': 1.45, 'relaxed': 1.75}.get(ordinary_id)
+      ordinary_follow = {'aggressive': 0.85, 'standard': 1.45, 'relaxed': 1.75}.get(ordinary_id)
       if ordinary_follow is None:
         return None
       ordinary_jerk = 0.5 if ordinary_id == 'aggressive' else 1.0

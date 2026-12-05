@@ -8,6 +8,9 @@ import numpy as np
 from openpilot.cereal import log
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.starpilot.longitudinal.lead_takeoff_preferences import MAX_ACCEL as TAKEOFF_ACCEL_MAX
+from openpilot.starpilot.longitudinal.lead_coast import (
+  AGGRESSIVE_STOPPED_TRIM_FADE_MS, AGGRESSIVE_STOPPED_TRIM_RADAR_M, aggressive_follow_seconds,
+)
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
 # WARNING: imports outside of constants will not trigger a rebuild
@@ -295,13 +298,14 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
     raise NotImplementedError("Longitudinal personality not supported")
 
 
-def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
+def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard, v_ego: float | None = None, *,
+                 radar_unavailable: bool = False):
   if personality==log.LongitudinalPersonality.relaxed:
     return 1.75
   elif personality==log.LongitudinalPersonality.standard:
     return 1.45
   elif personality==log.LongitudinalPersonality.aggressive:
-    return 1.25
+    return aggressive_follow_seconds(v_ego, radar_unavailable=radar_unavailable)
   else:
     raise NotImplementedError("Longitudinal personality not supported")
 
@@ -570,7 +574,7 @@ class LongitudinalMpc:
 
   def update(self, radarstate, personality=log.LongitudinalPersonality.standard,
              *, follow_seconds: float | None = None, acceleration_max: float | None = None, stop_line_m: float | None = None, faster_takeoffs: bool = False,
-             modelV2=None, extra_stopped_gap_m: float = 0.0):
+             modelV2=None, extra_stopped_gap_m: float = 0.0, stopped_gap_trim_m: float = 0.0):
     t_follow = get_T_FOLLOW(personality)
     if follow_seconds is not None and math.isfinite(follow_seconds) and 0.5 <= follow_seconds <= 3.0:
       t_follow = follow_seconds
@@ -593,6 +597,13 @@ class LongitudinalMpc:
         lead_0_obstacle -= extra_stopped_gap_m * np.clip(1.0 - lead_xv_0[:, 1] / 5.0, 0.0, 1.0)
       if radarstate.leadTwo.present:
         lead_1_obstacle -= extra_stopped_gap_m * np.clip(1.0 - lead_xv_1[:, 1] / 5.0, 0.0, 1.0)
+    elif (type(stopped_gap_trim_m) in (int, float) and math.isfinite(stopped_gap_trim_m) and
+          0.0 < stopped_gap_trim_m <= AGGRESSIVE_STOPPED_TRIM_RADAR_M):
+      # Match factory Bar-1 low-speed gap without altering compiled STOP_DISTANCE or physical FCW trajectories.
+      if radarstate.leadOne.present:
+        lead_0_obstacle += stopped_gap_trim_m * np.clip(1.0 - lead_xv_0[:, 1] / AGGRESSIVE_STOPPED_TRIM_FADE_MS, 0.0, 1.0)
+      if radarstate.leadTwo.present:
+        lead_1_obstacle += stopped_gap_trim_m * np.clip(1.0 - lead_xv_1[:, 1] / AGGRESSIVE_STOPPED_TRIM_FADE_MS, 0.0, 1.0)
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]

@@ -98,6 +98,9 @@ def test_following_bounds_across_speed_personality_and_profiles(tmp_path, speed,
   expected_stock = {log.LongitudinalPersonality.aggressive: 1.25,
                     log.LongitudinalPersonality.standard: 1.45,
                     log.LongitudinalPersonality.relaxed: 1.75}[personality]
+  expected_native = {log.LongitudinalPersonality.aggressive: 0.80 if speed <= 10.0 else (0.85 if speed >= 25.0 else 0.80 + 0.05 * (speed - 10.0) / 15.0),
+                     log.LongitudinalPersonality.standard: 1.45,
+                     log.LongitudinalPersonality.relaxed: 1.75}[personality]
   for traffic in (False, True, False):
     settings = read_traffic_settings(params) if traffic else read_settings(params)
     tuning = resolve(settings, personality, speed, cp, traffic_mode=traffic)
@@ -109,4 +112,4 @@ def test_following_bounds_across_speed_personality_and_profiles(tmp_path, speed,
     assert float(stock.mpc.params[0, 4]) == pytest.approx(expected_stock)
     assert planner.mpc.solution_status == stock.mpc.solution_status == 0
   planner.update(sm, traffic_mode=None)
-  assert float(planner.mpc.params[0, 4]) == pytest.approx(expected_stock)
+  assert float(planner.mpc.params[0, 4]) == pytest.approx(expected_native)
