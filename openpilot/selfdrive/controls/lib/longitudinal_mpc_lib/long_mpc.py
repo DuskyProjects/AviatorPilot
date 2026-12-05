@@ -9,7 +9,7 @@ from openpilot.cereal import log
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.starpilot.longitudinal.lead_takeoff_preferences import MAX_ACCEL as TAKEOFF_ACCEL_MAX
 from openpilot.starpilot.longitudinal.lead_coast import (
-  AGGRESSIVE_STOPPED_TRIM_FADE_MS, AGGRESSIVE_STOPPED_TRIM_RADAR_M, aggressive_follow_seconds,
+  AGGRESSIVE_STOPPED_TRIM_FADE_MS, AGGRESSIVE_STOPPED_TRIM_RADAR_M, personality_follow_seconds,
 )
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
@@ -300,14 +300,7 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
 
 def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard, v_ego: float | None = None, *,
                  radar_unavailable: bool = False):
-  if personality==log.LongitudinalPersonality.relaxed:
-    return 1.75
-  elif personality==log.LongitudinalPersonality.standard:
-    return 1.45
-  elif personality==log.LongitudinalPersonality.aggressive:
-    return aggressive_follow_seconds(v_ego, radar_unavailable=radar_unavailable)
-  else:
-    raise NotImplementedError("Longitudinal personality not supported")
+  return personality_follow_seconds(personality, v_ego, radar_unavailable=radar_unavailable)
 
 def get_stopped_equivalence_factor(v_lead, brake=COMFORT_BRAKE):
   return (v_lead**2) / (2 * brake)

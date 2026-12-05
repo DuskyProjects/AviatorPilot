@@ -13,10 +13,23 @@ from openpilot.starpilot.longitudinal.lead_coast import (
   AGGRESSIVE_T_FOLLOW_HIGH_VISION,
   AGGRESSIVE_T_FOLLOW_LOW_RADAR,
   AGGRESSIVE_T_FOLLOW_LOW_VISION,
+  FACTORY_FOLLOW_DEFAULTS,
+  RELAXED_T_FOLLOW_HIGH_RADAR,
+  RELAXED_T_FOLLOW_HIGH_VISION,
+  RELAXED_T_FOLLOW_LOW_RADAR,
+  RELAXED_T_FOLLOW_LOW_VISION,
+  STANDARD_STOPPED_TRIM_RADAR_M,
+  STANDARD_STOPPED_TRIM_VISION_M,
+  STANDARD_T_FOLLOW_HIGH_RADAR,
+  STANDARD_T_FOLLOW_HIGH_VISION,
+  STANDARD_T_FOLLOW_LOW_RADAR,
+  STANDARD_T_FOLLOW_LOW_VISION,
   aggressive_follow_seconds,
   aggressive_stopped_gap_trim_m,
   feather_mild_lead_decel,
   mild_lead_slowdown_context,
+  personality_follow_seconds,
+  personality_stopped_gap_trim_m,
   smooth_decel_jerk_override,
 )
 from openpilot.starpilot.longitudinal.profile_document import FOLLOWING_PRESET_CURVES
@@ -38,38 +51,70 @@ def _radar(lead_one=None, lead_two=None):
 
 class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
   def test_aggressive_speed_shaped_headway_radar_vs_vision(self):
-    # Radar cars: 0.80 s low speed -> 0.85 s highway (matches factory Bar-1 ACC)
+    # Bar 1 (Aggressive) radar: 0.80 s low speed -> 0.85 s highway
     self.assertAlmostEqual(aggressive_follow_seconds(0.0, radar_unavailable=False), AGGRESSIVE_T_FOLLOW_LOW_RADAR)
     self.assertAlmostEqual(aggressive_follow_seconds(10.0, radar_unavailable=False), AGGRESSIVE_T_FOLLOW_LOW_RADAR)
     self.assertAlmostEqual(aggressive_follow_seconds(17.5, radar_unavailable=False), 0.825)
     self.assertAlmostEqual(aggressive_follow_seconds(25.0, radar_unavailable=False), AGGRESSIVE_T_FOLLOW_HIGH_RADAR)
     self.assertAlmostEqual(aggressive_follow_seconds(35.0, radar_unavailable=False), AGGRESSIVE_T_FOLLOW_HIGH_RADAR)
 
-    # Vision-only cars (e.g. 22 Bolt EUV): +0.10 s extra safety margin
-    self.assertAlmostEqual(aggressive_follow_seconds(10.0, radar_unavailable=True), AGGRESSIVE_T_FOLLOW_LOW_VISION)
-    self.assertAlmostEqual(aggressive_follow_seconds(31.0, radar_unavailable=True), AGGRESSIVE_T_FOLLOW_HIGH_VISION)
+    # Bar 2 (Standard / Normal) radar: 1.10 s -> 1.15 s; Bar 3 (Relaxed) radar: 1.40 s -> 1.45 s
+    self.assertAlmostEqual(personality_follow_seconds(Personality.standard, 10.0, radar_unavailable=False), STANDARD_T_FOLLOW_LOW_RADAR)
+    self.assertAlmostEqual(personality_follow_seconds(Personality.standard, 25.0, radar_unavailable=False), STANDARD_T_FOLLOW_HIGH_RADAR)
+    self.assertAlmostEqual(personality_follow_seconds(Personality.relaxed, 10.0, radar_unavailable=False), RELAXED_T_FOLLOW_LOW_RADAR)
+    self.assertAlmostEqual(personality_follow_seconds(Personality.relaxed, 25.0, radar_unavailable=False), RELAXED_T_FOLLOW_HIGH_RADAR)
 
-    # Close preset matches new Aggressive curve; legacy_close remains 1.25 s
+    # Vision-only cars (e.g. 22 Bolt EUV): +0.10 s extra safety margin on all 3 bars
+    self.assertAlmostEqual(personality_follow_seconds(Personality.aggressive, 10.0, radar_unavailable=True), AGGRESSIVE_T_FOLLOW_LOW_VISION)
+    self.assertAlmostEqual(personality_follow_seconds(Personality.aggressive, 31.0, radar_unavailable=True), AGGRESSIVE_T_FOLLOW_HIGH_VISION)
+    self.assertAlmostEqual(personality_follow_seconds(Personality.standard, 10.0, radar_unavailable=True), STANDARD_T_FOLLOW_LOW_VISION)
+    self.assertAlmostEqual(personality_follow_seconds(Personality.standard, 31.0, radar_unavailable=True), STANDARD_T_FOLLOW_HIGH_VISION)
+    self.assertAlmostEqual(personality_follow_seconds(Personality.relaxed, 10.0, radar_unavailable=True), RELAXED_T_FOLLOW_LOW_VISION)
+    self.assertAlmostEqual(personality_follow_seconds(Personality.relaxed, 31.0, radar_unavailable=True), RELAXED_T_FOLLOW_HIGH_VISION)
+
+    # All 3 named presets & scalar slider defaults match Factory 1-2-3 bars; legacy_* remain preserved
     self.assertEqual(FOLLOWING_PRESET_CURVES["close"], (0.80, 0.85))
+    self.assertEqual(FOLLOWING_PRESET_CURVES["medium"], (1.10, 1.15))
+    self.assertEqual(FOLLOWING_PRESET_CURVES["far"], (1.40, 1.45))
     self.assertEqual(FOLLOWING_PRESET_CURVES["legacy_close"], (1.25, 1.25))
+    self.assertEqual(FOLLOWING_PRESET_CURVES["legacy_medium"], (1.45, 1.45))
+    self.assertEqual(FOLLOWING_PRESET_CURVES["legacy_far"], (1.75, 1.75))
+    self.assertEqual(FACTORY_FOLLOW_DEFAULTS, {
+      "AggressiveFollow": 0.80, "AggressiveFollowHigh": 0.85,
+      "StandardFollow": 1.10, "StandardFollowHigh": 1.15,
+      "RelaxedFollow": 1.40, "RelaxedFollowHigh": 1.45,
+    })
 
   def test_stopped_gap_trim_respects_personality_vision_and_user_overrides(self):
+    # Bar 1 (Aggressive): 1.8 m radar / 1.2 m vision
     self.assertAlmostEqual(
-      aggressive_stopped_gap_trim_m(Personality.aggressive, radar_unavailable=False, follow_seconds=0.80),
+      personality_stopped_gap_trim_m(Personality.aggressive, radar_unavailable=False, follow_seconds=0.80),
       AGGRESSIVE_STOPPED_TRIM_RADAR_M,
     )
     self.assertAlmostEqual(
       aggressive_stopped_gap_trim_m(Personality.aggressive, radar_unavailable=True, follow_seconds=0.90),
       AGGRESSIVE_STOPPED_TRIM_VISION_M,
     )
-    # Never trims Standard or Relaxed
-    self.assertEqual(aggressive_stopped_gap_trim_m(Personality.standard, follow_seconds=1.45), 0.0)
-    self.assertEqual(aggressive_stopped_gap_trim_m(Personality.relaxed, follow_seconds=1.75), 0.0)
-    # Never fights explicit user extra_stopped_gap_m or far custom Aggressive follow
+    # Bar 2 (Standard): 1.0 m radar / 0.6 m vision
+    self.assertAlmostEqual(
+      personality_stopped_gap_trim_m(Personality.standard, radar_unavailable=False, follow_seconds=1.10),
+      STANDARD_STOPPED_TRIM_RADAR_M,
+    )
+    self.assertAlmostEqual(
+      personality_stopped_gap_trim_m(Personality.standard, radar_unavailable=True, follow_seconds=1.20),
+      STANDARD_STOPPED_TRIM_VISION_M,
+    )
+    # Bar 3 (Relaxed): full 6.0 m cushion (0.0 trim)
+    self.assertEqual(personality_stopped_gap_trim_m(Personality.relaxed, follow_seconds=1.40), 0.0)
+    # Never fights explicit user extra_stopped_gap_m or far custom follows
     self.assertEqual(
-      aggressive_stopped_gap_trim_m(Personality.aggressive, extra_stopped_gap_m=1.0, follow_seconds=0.80), 0.0)
+      personality_stopped_gap_trim_m(Personality.aggressive, extra_stopped_gap_m=1.0, follow_seconds=0.80), 0.0)
     self.assertEqual(
-      aggressive_stopped_gap_trim_m(Personality.aggressive, follow_seconds=1.40), 0.0)
+      personality_stopped_gap_trim_m(Personality.standard, extra_stopped_gap_m=0.5, follow_seconds=1.10), 0.0)
+    self.assertEqual(
+      personality_stopped_gap_trim_m(Personality.aggressive, follow_seconds=1.40), 0.0)
+    self.assertEqual(
+      personality_stopped_gap_trim_m(Personality.standard, follow_seconds=1.60), 0.0)
 
   def test_aggressive_braking_jerk_decoupled_on_mild_slowdown_only(self):
     # Highway 65 mph (29 m/s), lead 30 m ahead gently slowing at -0.35 m/s^2 (28.5 m/s)
@@ -249,13 +294,18 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     planner_v.update(sm)
     self.assertAlmostEqual(float(planner_v.mpc.params[0, 4]), 0.95, places=3)
 
-    # 4. Standard & Relaxed remain completely untouched (1.45 s / 1.75 s)
+    # 4. Standard (Bar 2) & Relaxed (Bar 3) match factory 2-bar (1.15 s) / 3-bar (1.45 s) on radar,
+    #    and 1.25 s / 1.55 s on vision-only Bolt EUV!
     data['selfdriveState'].personality = Personality.standard
     planner_r.update(FrameSM(data))
-    self.assertAlmostEqual(float(planner_r.mpc.params[0, 4]), 1.45, places=3)
+    self.assertAlmostEqual(float(planner_r.mpc.params[0, 4]), 1.15, places=3)
+    planner_v.update(FrameSM(data))
+    self.assertAlmostEqual(float(planner_v.mpc.params[0, 4]), 1.25, places=3)
     data['selfdriveState'].personality = Personality.relaxed
     planner_r.update(FrameSM(data))
-    self.assertAlmostEqual(float(planner_r.mpc.params[0, 4]), 1.75, places=3)
+    self.assertAlmostEqual(float(planner_r.mpc.params[0, 4]), 1.45, places=3)
+    planner_v.update(FrameSM(data))
+    self.assertAlmostEqual(float(planner_v.mpc.params[0, 4]), 1.55, places=3)
 
 
 if __name__ == "__main__":

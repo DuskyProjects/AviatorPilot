@@ -46,7 +46,7 @@ from openpilot.starpilot.longitudinal.highlander_cruise import owner_for as high
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
 from openpilot.starpilot.longitudinal.lead_behavior import adjust as adjust_lead_behavior
 from openpilot.starpilot.longitudinal.lead_coast import (
-  aggressive_stopped_gap_trim_m, feather_mild_lead_decel, smooth_decel_jerk_override,
+  feather_mild_lead_decel, personality_stopped_gap_trim_m, smooth_decel_jerk_override,
 )
 from openpilot.starpilot.longitudinal.hkg_vision_stop import owner_for as vision_stop_owner
 from openpilot.starpilot.car.ford.stopped_lead import owner_for as ford_stop_owner
@@ -352,7 +352,7 @@ class LongitudinalPlanner:
       if preap_acceleration_cap is not None:
         acceleration_cap = preap_acceleration_cap
     extra_stopped_gap_m = selected_profiles.extra_stopped_gap_m if profile_eligible and selected_profiles is not None else 0.0
-    stopped_gap_trim_m = aggressive_stopped_gap_trim_m(
+    stopped_gap_trim_m = personality_stopped_gap_trim_m(
       sm['selfdriveState'].personality, radar_unavailable=radar_unavailable,
       extra_stopped_gap_m=extra_stopped_gap_m, follow_seconds=selected_follow)
     self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality,

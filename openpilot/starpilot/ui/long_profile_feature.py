@@ -135,7 +135,8 @@ class LongProfileFeature:
           return False
         if request.expected != expected[key]:
           return False
-        default = self.params.get_default_value(key)
+        from openpilot.starpilot.longitudinal.lead_coast import FACTORY_FOLLOW_DEFAULTS
+        default = FACTORY_FOLLOW_DEFAULTS.get(key, self.params.get_default_value(key))
         if key == "CustomPersonalities":
           default = False
         if default is None or not self._fresh(request, expected):

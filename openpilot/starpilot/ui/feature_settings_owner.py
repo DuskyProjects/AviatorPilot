@@ -604,6 +604,9 @@ class FeatureSettingsOwner:
       return "0"
     if key in SLC_OFFSET_KEYS or key in ("ForceStopDistanceOffset", *ADVANCE_KEYS):
       return "0"
+    from openpilot.starpilot.longitudinal.lead_coast import FACTORY_FOLLOW_DEFAULTS
+    if key in FACTORY_FOLLOW_DEFAULTS:
+      return str(FACTORY_FOLLOW_DEFAULTS[key])
     value = self.params.get_default_value(key)
     return str(value) if value is not None else ""
 
@@ -1423,8 +1426,9 @@ class FeatureSettingsOwner:
           elif category == "braking":
             default_curve = [TRAFFIC_CRUISE_BRAKE_MAGNITUDE] * len(ACCELERATION_SPEEDS_MPH)
           else:
+            from openpilot.starpilot.longitudinal.lead_coast import FACTORY_FOLLOW_DEFAULTS
             low = float(self.params.get_default_value("TrafficFollow"))
-            high = float(self.params.get_default_value("AggressiveFollow"))
+            high = float(FACTORY_FOLLOW_DEFAULTS.get("AggressiveFollow", self.params.get_default_value("AggressiveFollow")))
             default_curve = [low + (high - low) * min(speed * MPH_TO_MPS / 25.0, 1.0)
                              for speed in FOLLOWING_SPEEDS_MPH]
           for index, speed in enumerate(range(0, 91, 10)):

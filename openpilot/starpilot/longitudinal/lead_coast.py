@@ -1,9 +1,11 @@
-"""Factory-matched Aggressive headway & universal mild lead-slowdown coasting.
+"""Factory-matched 1-2-3 following distances & universal mild lead-slowdown coasting.
 
 Two daily-driver longitudinal upgrades shared across all openpilot-longitudinal vehicles:
-1. Aggressive following matches factory Bar-1 ACC (0.80->0.85 s + 1.8 m low-speed static trim
-   on radar cars; +0.10 s extra safety margin and 1.2 m trim on vision-only radarUnavailable cars)
-   while keeping Standard (1.45 s), Relaxed (1.75 s), FCW, and crash bounds untouched.
+1. All three Driving Personalities map directly to factory ACC distance bars (1-2-3):
+   - Aggressive (Bar 1, closest): 0.80->0.85 s + 1.8 m low-speed trim (radar); 0.90->0.95 s + 1.2 m (vision-only)
+   - Standard   (Bar 2, medium):  1.10->1.15 s + 1.0 m low-speed trim (radar); 1.20->1.25 s + 0.6 m (vision-only)
+   - Relaxed    (Bar 3, furthest): 1.40->1.45 s + 0.0 m trim (radar); 1.50->1.55 s + 0.0 m (vision-only)
+   FCW and physical crash trajectories remain completely untouched.
 2. Mild lead-slowdown coasting decouples Aggressive braking jerk from acceleration jerk and
    feathers mild unhurried lead braking into natural coast/regen instead of stabbing brakes,
    with instant fail-closed bypass on any short TTC, tight headway, hard lead braking, or stop.
@@ -20,20 +22,47 @@ from openpilot.cereal import log
 LongitudinalPlanSource = log.LongitudinalPlan.LongitudinalPlanSource
 LEAD_SOURCES = (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)
 
-# Factory Bar-1 ACC matched Aggressive headway (speed-shaped 22 -> 56 mph).
-AGGRESSIVE_FOLLOW_SPEED_BP = (10.0, 25.0)
+# Factory 1-2-3 ACC matched headways (speed-shaped 22 -> 56 mph).
+# Vision-only (radarUnavailable) cars receive +0.10 s extra safety margin across all 3 bars.
+FOLLOW_SPEED_BP = (10.0, 25.0)
+AGGRESSIVE_FOLLOW_SPEED_BP = FOLLOW_SPEED_BP
+
 AGGRESSIVE_T_FOLLOW_LOW_RADAR = 0.80
 AGGRESSIVE_T_FOLLOW_HIGH_RADAR = 0.85
 AGGRESSIVE_T_FOLLOW_LOW_VISION = 0.90
 AGGRESSIVE_T_FOLLOW_HIGH_VISION = 0.95
 
-# Low-speed static gap trim against MPC's compiled STOP_DISTANCE = 6.0 m.
-# Radar: 6.0 -> 4.2 m stopped (~13.8 ft / ~0.9 car length), fading cleanly to 0 by 20 m/s (45 mph).
-# Vision-only (radarUnavailable): 6.0 -> 4.8 m stopped (~15.7 ft) for extra vision margin.
+STANDARD_T_FOLLOW_LOW_RADAR = 1.10
+STANDARD_T_FOLLOW_HIGH_RADAR = 1.15
+STANDARD_T_FOLLOW_LOW_VISION = 1.20
+STANDARD_T_FOLLOW_HIGH_VISION = 1.25
+
+RELAXED_T_FOLLOW_LOW_RADAR = 1.40
+RELAXED_T_FOLLOW_HIGH_RADAR = 1.45
+RELAXED_T_FOLLOW_LOW_VISION = 1.50
+RELAXED_T_FOLLOW_HIGH_VISION = 1.55
+
+# Default values for Custom Driving Profile low/high-speed Follow sliders (Bar 1 / 2 / 3).
+FACTORY_FOLLOW_DEFAULTS: dict[str, float] = {
+  "AggressiveFollow": AGGRESSIVE_T_FOLLOW_LOW_RADAR,
+  "AggressiveFollowHigh": AGGRESSIVE_T_FOLLOW_HIGH_RADAR,
+  "StandardFollow": STANDARD_T_FOLLOW_LOW_RADAR,
+  "StandardFollowHigh": STANDARD_T_FOLLOW_HIGH_RADAR,
+  "RelaxedFollow": RELAXED_T_FOLLOW_LOW_RADAR,
+  "RelaxedFollowHigh": RELAXED_T_FOLLOW_HIGH_RADAR,
+}
+
+# Low-speed static gap trim against MPC's compiled STOP_DISTANCE = 6.0 m (fades cleanly to 0 by 20 m/s / 45 mph).
+# Bar 1 (Aggressive): 6.0 -> 4.2 m radar / 4.8 m vision.
+# Bar 2 (Standard):   6.0 -> 5.0 m radar / 5.4 m vision.
+# Bar 3 (Relaxed):    6.0 -> 6.0 m (full relaxed cushion).
 AGGRESSIVE_STOPPED_TRIM_RADAR_M = 1.8
 AGGRESSIVE_STOPPED_TRIM_VISION_M = 1.2
+STANDARD_STOPPED_TRIM_RADAR_M = 1.0
+STANDARD_STOPPED_TRIM_VISION_M = 0.6
 AGGRESSIVE_STOPPED_TRIM_FADE_MS = 20.0
 AGGRESSIVE_TRIM_MAX_FOLLOW_S = 1.05
+STANDARD_TRIM_MAX_FOLLOW_S = 1.30
 
 # Strict fail-closed safety bounds for mild lead-slowdown coasting.
 COAST_MIN_EGO_SPEED = 6.0        # m/s (~13.5 mph) - never interferes with low-speed stops
@@ -51,24 +80,52 @@ COAST_MAX_DECEL = -0.25          # m/s^2 shallowest coast/regen shelf
 COAST_THROTTLE_LIFT_JERK = 1.2   # m/s^3 rapid transition from 0 -> natural coast/regen
 
 
-def aggressive_follow_seconds(v_ego: float | None = None, *, radar_unavailable: bool = False) -> float:
-  low = AGGRESSIVE_T_FOLLOW_LOW_VISION if radar_unavailable else AGGRESSIVE_T_FOLLOW_LOW_RADAR
-  high = AGGRESSIVE_T_FOLLOW_HIGH_VISION if radar_unavailable else AGGRESSIVE_T_FOLLOW_HIGH_RADAR
+def personality_follow_seconds(personality=log.LongitudinalPersonality.standard,
+                               v_ego: float | None = None, *,
+                               radar_unavailable: bool = False) -> float:
+  if personality == log.LongitudinalPersonality.aggressive:
+    low = AGGRESSIVE_T_FOLLOW_LOW_VISION if radar_unavailable else AGGRESSIVE_T_FOLLOW_LOW_RADAR
+    high = AGGRESSIVE_T_FOLLOW_HIGH_VISION if radar_unavailable else AGGRESSIVE_T_FOLLOW_HIGH_RADAR
+  elif personality == log.LongitudinalPersonality.standard:
+    low = STANDARD_T_FOLLOW_LOW_VISION if radar_unavailable else STANDARD_T_FOLLOW_LOW_RADAR
+    high = STANDARD_T_FOLLOW_HIGH_VISION if radar_unavailable else STANDARD_T_FOLLOW_HIGH_RADAR
+  elif personality == log.LongitudinalPersonality.relaxed:
+    low = RELAXED_T_FOLLOW_LOW_VISION if radar_unavailable else RELAXED_T_FOLLOW_LOW_RADAR
+    high = RELAXED_T_FOLLOW_HIGH_VISION if radar_unavailable else RELAXED_T_FOLLOW_HIGH_RADAR
+  else:
+    raise NotImplementedError("Longitudinal personality not supported")
   if v_ego is None or not math.isfinite(float(v_ego)):
     return high
-  return float(np.interp(float(v_ego), AGGRESSIVE_FOLLOW_SPEED_BP, (low, high)))
+  return float(np.interp(float(v_ego), FOLLOW_SPEED_BP, (low, high)))
+
+
+def aggressive_follow_seconds(v_ego: float | None = None, *, radar_unavailable: bool = False) -> float:
+  return personality_follow_seconds(log.LongitudinalPersonality.aggressive, v_ego, radar_unavailable=radar_unavailable)
+
+
+def personality_stopped_gap_trim_m(personality, *, radar_unavailable: bool = False,
+                                   extra_stopped_gap_m: float = 0.0,
+                                   follow_seconds: float | None = None) -> float:
+  if type(extra_stopped_gap_m) in (int, float) and math.isfinite(extra_stopped_gap_m) and extra_stopped_gap_m > 0.0:
+    return 0.0
+  if personality == log.LongitudinalPersonality.aggressive:
+    if follow_seconds is not None and (not math.isfinite(follow_seconds) or follow_seconds > AGGRESSIVE_TRIM_MAX_FOLLOW_S):
+      return 0.0
+    return AGGRESSIVE_STOPPED_TRIM_VISION_M if radar_unavailable else AGGRESSIVE_STOPPED_TRIM_RADAR_M
+  if personality == log.LongitudinalPersonality.standard:
+    if follow_seconds is not None and (not math.isfinite(follow_seconds) or follow_seconds > STANDARD_TRIM_MAX_FOLLOW_S):
+      return 0.0
+    return STANDARD_STOPPED_TRIM_VISION_M if radar_unavailable else STANDARD_STOPPED_TRIM_RADAR_M
+  return 0.0
 
 
 def aggressive_stopped_gap_trim_m(personality, *, radar_unavailable: bool = False,
                                   extra_stopped_gap_m: float = 0.0,
                                   follow_seconds: float | None = None) -> float:
-  if personality != log.LongitudinalPersonality.aggressive:
-    return 0.0
-  if type(extra_stopped_gap_m) in (int, float) and math.isfinite(extra_stopped_gap_m) and extra_stopped_gap_m > 0.0:
-    return 0.0
-  if follow_seconds is not None and (not math.isfinite(follow_seconds) or follow_seconds > AGGRESSIVE_TRIM_MAX_FOLLOW_S):
-    return 0.0
-  return AGGRESSIVE_STOPPED_TRIM_VISION_M if radar_unavailable else AGGRESSIVE_STOPPED_TRIM_RADAR_M
+  return personality_stopped_gap_trim_m(
+    personality, radar_unavailable=radar_unavailable,
+    extra_stopped_gap_m=extra_stopped_gap_m, follow_seconds=follow_seconds,
+  )
 
 
 def _lead_metrics(lead, v_ego: float) -> tuple[float, float, float, float, float, float, float] | None:

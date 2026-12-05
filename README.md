@@ -42,7 +42,7 @@ Even if you don't drive a Ford, AviatorPilot upgrades your daily drive out of th
   - Quietly fine-tunes your **Lane Centering Strength** over time (backing off if your car weaves, nudging up if it hugs one side) while always respecting your manual slider adjustments.
   - Refuses to push toward a curb when a lane line disappears or on the outside of curbed bends.
 - **Natural Red-Light, Traffic & Following Behavior:**
-  - **Factory-Matched Aggressive Following:** `Aggressive` now tracks at factory ACC spacing (`0.80–0.85 s` + tighter low-speed stopped gap on radar cars; extra safety margin on vision-only cars like Bolt EUV) instead of leaving huge highway gaps, while keeping `Standard` and `Relaxed` unchanged.
+  - **Factory 1–2–3 Following Distances:** All three Driving Personalities (and following sliders/presets) match factory ACC distance bars — **Aggressive = 1 bar** (`0.80–0.85 s`, closest), **Standard = 2 bars** (`1.10–1.15 s`, medium), **Relaxed = 3 bars** (`1.40–1.45 s`, furthest) — with `+0.10 s` extra safety margin on vision-only cars (like Bolt EUV).
   - **Coast Instead of Brake-Stabbing:** Gently lifts throttle and coasts (or uses smooth EV motor regen on Mach-E / Lightning) when traffic slows slightly ahead instead of biting the brakes — while keeping instant full-strength braking whenever a lead slows hard or closes fast.
   - Glides smoothly all the way to the stop line instead of braking hard 20+ feet early or slamming the brakes at 1–2 mph right before coming to a stop.
   - Hands control seamlessly to your radar when a stopped car appears ahead, so you pull up to a normal gap behind traffic instead of stopping 30+ feet back.
@@ -92,7 +92,7 @@ Even if you don't drive a Ford, AviatorPilot upgrades your daily drive out of th
 <details>
 <summary><strong>Pre-Configured Out-of-the-Box Defaults</strong></summary>
 
-- **All vehicles:** Bundled **Polaris Vega 2** driving model, Curve Speed Controller + status indicator (`Normal` comfort, Slippery Road Slowdown & Map-Ahead Curve Preview enabled), Lane Centering (`100%` strength, `35%` E2E authority), Automatic Lane Changes (requires cruise, close gap), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Force Stops, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic offroad updates, sensible SLC offset presets, and Standard (`1.45 s`) following distance.
+- **All vehicles:** Bundled **Polaris Vega 2** driving model, Curve Speed Controller + status indicator (`Normal` comfort, Slippery Road Slowdown & Map-Ahead Curve Preview enabled), Lane Centering (`100%` strength, `35%` E2E authority), Automatic Lane Changes (requires cruise, close gap), Faster Takeoffs, Coast Downhills, Automatic Turn Initiation, Force Stops, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic offroad updates, sensible SLC offset presets, and Factory 1–2–3 ACC distance bars (Standard Bar 2 default).
 - **Angle-Steering Fords & Lincolns:** Unified **Stratosphere Controller** (`20 Hz` Next-Gen on CAN-FD & Classic CAN; **`100 Hz`** + **Use Pinion Yaw Sensor** on CD6 Aviator & Explorer) with live **Auto-Learn** enabled.
 
 </details>

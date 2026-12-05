@@ -54,7 +54,7 @@ class LongProfileFeatureTests(unittest.TestCase):
     self.assertTrue(repair.available)
     self.assertIsNone(row_change(repair))
     self.assertTrue(self.owner.apply(self.confirm(repair)))
-    self.assertAlmostEqual(self.params.get("RelaxedFollow"), 1.6)
+    self.assertAlmostEqual(self.params.get("RelaxedFollow"), 1.40)
     self.assertIsNotNone(read_settings(self.params))
 
   def test_onroad_profile_values_edit_but_repair_remains_parked(self):
@@ -249,7 +249,7 @@ class LongProfileFeatureTests(unittest.TestCase):
       next(item for item in page.items if item.text == "restore low-speed follow default").click()
       self.assertIn("may resume", pushed[-1].question)
       pushed[-1].confirm()
-    self.assertAlmostEqual(self.params.get("AggressiveFollow"), 1.25)
+    self.assertAlmostEqual(self.params.get("AggressiveFollow"), 0.80)
 
 
 if __name__ == "__main__":

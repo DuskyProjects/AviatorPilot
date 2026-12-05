@@ -28,10 +28,11 @@ class TogglesLayoutMici(NavScroller):
     self._rhd_toggle.set_enabled(lambda: self._localization.snapshot().rows[1].available)
 
     self._personality_toggle = BigMultiParamToggle("driving personality", "LongitudinalPersonality", ["aggressive", "standard", "relaxed"],
-                                                   description="Standard is recommended.\n" +
-                                                               "Aggressive follows closer, with firmer gas and braking.\n" +
-                                                               "Relaxed leaves more space.\n" +
-                                                               "Use the steering wheel distance button on supported cars.")
+                                                   description="Matches factory 1-2-3 ACC distance bars.\n" +
+                                                               "Aggressive (1 bar) follows closest.\n" +
+                                                               "Standard (2 bars) is medium distance.\n" +
+                                                               "Relaxed (3 bars) leaves the most space.\n" +
+                                                               "Use your steering wheel distance button on supported cars.")
     self._safe_mode_btn = BigParamControl("safe mode", "SafeMode", toggle_callback=restart_needed_callback)
     self._experimental_btn = BigParamControl("End to End", "ExperimentalMode",
                                        description_icon=gui_app.texture("icons_mici/experimental_mode.png", 64, 64),
