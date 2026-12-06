@@ -337,7 +337,7 @@ def _detect_vehicle(params: Any) -> tuple[bool, str | None, bool | None, Any]:
     pass
 
   # Lightweight fallback for tests or fresh boots without capnp CarParams.
-  for key in ("SelectedVehicle", "CarModel"):
+  for key in ("VehicleSelection", "SelectedVehicle", "CarModel"):
     try:
       raw = params.get(key)
       if raw:
@@ -358,12 +358,17 @@ def _detect_vehicle(params: Any) -> tuple[bool, str | None, bool | None, Any]:
 
 def _resolve_controller(params: Any, vehicle_fp: str) -> tuple[int, str, bool]:
   """Return (effective_code, label, is_curvature) matching controller_selection.py encoding."""
-  raw = _read_float_param(params, "FordPrefLateralControl", 0.0)
-  code = int(round(raw))
   is_cd6 = vehicle_fp in CD6_FINGERPRINTS
-  if code in (0, 1, 2, 3):
+  if hasattr(params, "get_param_path"):
+    from openpilot.starpilot.car.ford.controller_selection import read_controller
+    choice, _, readable = read_controller(None, params)
+    if not readable or choice is None:
+      return -1, "Unavailable (invalid Ford lateral setting)", False
     return 3, ("Stratosphere Controller (100 Hz)" if is_cd6 else "Stratosphere Controller (20 Hz)"), False
-  return code, f"Ford Lateral ({code})", False
+  raw = params.get("FordPrefLateralControl")
+  if raw is None or raw in (b"0", b"1", b"2", b"3", "0", "1", "2", "3", 0, 1, 2, 3):
+    return 3, ("Stratosphere Controller (100 Hz)" if is_cd6 else "Stratosphere Controller (20 Hz)"), False
+  return -1, "Unavailable (invalid Ford lateral setting)", False
 
 
 def _read_auto_learn_status(params: Any, cp: Any, *, is_curvature: bool = False) -> bool:
@@ -703,6 +708,8 @@ def analyze_route_segments(
   autotune_events: list[dict[str, Any]] = []
   bookmarks: list[dict[str, Any]] = []
   longitudinal_events: list[dict[str, Any]] = []
+  from openpilot.starpilot.galaxy.plant_sysid import PlantSysIdAccumulator
+  sysid = PlantSysIdAccumulator()
   segments_scanned = 0
 
   for idx, (seg_num, seg_path) in enumerate(selected, 1):
@@ -722,6 +729,7 @@ def analyze_route_segments(
       continue
 
     segments_scanned += 1
+    sysid.start_segment()
     seg_first_t: float | None = None
     seg_last_t: float | None = None
     last_ctrl_t: float | None = None
@@ -818,6 +826,7 @@ def analyze_route_segments(
           "carState", "controlsState", "carControl", "modelV2",
           "pandaStates", "selfdriveState", "lateralDelay", "liveDelay", "logMessage",
           "longitudinalPlan", "starpilotLongitudinalPlan", "radarState", "userBookmark",
+          "sendcan", "can",
         ):
           continue
 
@@ -826,6 +835,14 @@ def analyze_route_segments(
           seg_first_t = t_s
         if t_s > 0:
           seg_last_t = t_s
+
+        if which == "sendcan":
+          sysid.observe_sendcan(t_s, event.sendcan)
+          continue
+
+        if which == "can":
+          sysid.observe_can(event.can)
+          continue
 
         if which == "carState":
           cs = event.carState
@@ -841,6 +858,16 @@ def analyze_route_segments(
           if sf and not prev_steer_fault:
             steer_fault_episodes += 1
           prev_steer_fault = sf
+          sysid.observe_car_state(
+            t_s,
+            v_ego=v_ego,
+            yaw_rate=float(getattr(cs, "yawRate", 0.0)),
+            steering_angle_deg=float(getattr(cs, "steeringAngleDeg", 0.0)),
+            standstill=bool(getattr(cs, "standstill", False)),
+            a_ego=float(getattr(cs, "aEgo", 0.0)),
+            gas_pressed=gas_pressed,
+            brake_pressed=brake_pressed,
+          )
 
         elif which == "carControl":
           cc = event.carControl
@@ -861,6 +888,7 @@ def analyze_route_segments(
           if (long_active and not lead_present and not brake_pressed and not gas_pressed
               and v_ego >= 6.0 and a_target <= -1.4):
             _record_long_ev("phantom_brake_candidate", t_s)
+          sysid.observe_long_plan(t_s, long_active=long_active, a_target=a_target, should_stop=plan_should_stop)
 
         elif which == "starpilotLongitudinalPlan":
           slp = event.starpilotLongitudinalPlan
@@ -946,6 +974,14 @@ def analyze_route_segments(
           else:
             clean_since_t = None
           settled_now = (clean_since_t is not None) and ((t_s - clean_since_t) >= ENGAGED_SETTLE_S)
+          sysid.observe_controls(
+            t_s,
+            desired_curv=desired_curv,
+            actual_curv=actual_curv,
+            v_ego=v_ego,
+            clean_settled=bool(is_clean_now and settled_now),
+            live_delay_s=live_delay_s,
+          )
 
           cmd_buf.append((t_s, desired_curv, settled_now, v_ego))
           lag_buf.append((t_s, desired_curv))
@@ -1379,6 +1415,7 @@ def analyze_route_segments(
     "routeAdaptations": autotune_events,
     "bookmarks": bookmarks,
     "longitudinalEvents": longitudinal_events,
+    "plantSystemId": sysid.finalize(),
   }
 
 
@@ -1647,6 +1684,11 @@ class AviatorReviewManager:
         "Online Angle Auto-Tune",
       ]
 
+    try:
+      from opendbc.bluepilot_lateral.core.values_ext import FORD_PINION_GEOMETRY_INDEX
+      pinion_supported = vehicle_fp in FORD_PINION_GEOMETRY_INDEX
+    except Exception:
+      pinion_supported = is_cd6
     return {
       "version": 1,
       "isAviator": True,
@@ -1661,7 +1703,7 @@ class AviatorReviewManager:
       "controller": {
         "mode": mode_label,
         "curvatureMode": is_curvature,
-        "steerAngleCurvature": _read_bool_param(params, "FordPrefSteerAngleCurvature", is_cd6),
+        "steerAngleCurvature": bool(pinion_supported and _read_bool_param(params, "FordPrefSteerAngleCurvature", is_cd6)),
         "laneCentering": _read_bool_param(params, "LaneCentering", False),
         "laneCenterOffsetCm": round(_read_float_param(params, "LaneCenterOffset", 0.0) * 100.0, 1),
         "alwaysOnLateral": _read_bool_param(params, "AlwaysOnLateral", False),
@@ -1689,6 +1731,11 @@ class AviatorReviewManager:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
       raise AviatorReviewError("Slider value must be a finite number.")
     params = self._get_params()
+    is_angle_ford, _, _, _ = self._vehicle_detector(params)
+    if not is_angle_ford:
+      raise AviatorReviewError("Ford angle tuning is only available on supported angle-steering Ford & Lincoln vehicles.")
+    if _read_bool_param(params, "SafeMode", False):
+      raise AviatorReviewError("Ford angle tuning cannot be modified while Safe Mode is enabled.")
     spec = SPECS[key]
     old_val = _read_float_param(params, key, spec.default)
     snapped = snap_to_step(float(value), spec, clamp_auto=False)
@@ -1701,7 +1748,11 @@ class AviatorReviewManager:
 
   def reset_baseline(self) -> dict[str, Any]:
     params = self._get_params()
-    _, vehicle, _, _ = self._vehicle_detector(params)
+    is_angle_ford, vehicle, _, _ = self._vehicle_detector(params)
+    if not is_angle_ford:
+      raise AviatorReviewError("Ford angle tuning is only available on supported angle-steering Ford & Lincoln vehicles.")
+    if _read_bool_param(params, "SafeMode", False):
+      raise AviatorReviewError("Ford angle tuning cannot be reset while Safe Mode is enabled.")
     vehicle_fp = vehicle if vehicle in FORD_ANGLE_FINGERPRINTS else AVIATOR_FINGERPRINT
     baselines = _baselines_for_vehicle(vehicle_fp)
     reason = "reset_aviator_baseline" if vehicle_fp in CD6_FINGERPRINTS else "reset_ford_baseline"

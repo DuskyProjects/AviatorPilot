@@ -346,10 +346,16 @@ class Car:
     migrate_lkas_default(self.CP, self.params)
     self.is_metric = self.params.get_bool("IsMetric")
     aol_policy = aol_policy_for(self.CP)
+    prev_panda_states = None
     if aol_policy.full_axis_runtime_required and not self.aol_replay:
       self.aol_replay = True
-      subscribed_services.extend(('aolSafetyWire', 'managerState', 'aolAxisState', 'selfdriveState'))
-      self.sm = messaging.SubMaster(subscribed_services)
+      if self.sm.valid['pandaStates'] and self.sm.alive['pandaStates']:
+        prev_panda_states = self.sm['pandaStates']
+      for service in ('aolSafetyWire', 'managerState', 'aolAxisState', 'selfdriveState'):
+        if service not in subscribed_services:
+          subscribed_services.append(service)
+      self.sm = messaging.SubMaster(subscribed_services, ignore_alive=['autoSteeringLearning'],
+                                    ignore_valid=['autoSteeringLearning'], ignore_avg_freq=['autoSteeringLearning'])
       self.pm.sock['aolIntentWire'] = messaging.pub_sock('aolIntentWire')
     initialize_aol_preference(self.CP)
     self.aol_settings = read_settings(self.params) if self.aol_replay else None
@@ -378,6 +384,8 @@ class Car:
         self.sm.update(0)
         if self.sm.valid['pandaStates'] and self.sm.alive['pandaStates']:
           configure_kona_factory_handoff(self.CP, self.sm['pandaStates'])
+        elif prev_panda_states is not None:
+          configure_kona_factory_handoff(self.CP, prev_panda_states)
     self.vehicle_startup.finalize_aol_configuration(self.CI)
     from openpilot.starpilot.car.hyundai.redneck_cruise import configure
     self.redneck_cruise = configure(self, subscribed_services)
@@ -406,7 +414,8 @@ class Car:
     if self.slc_transport_available:
       if 'slcState' not in subscribed_services:
         subscribed_services.append('slcState')
-        self.sm = messaging.SubMaster(subscribed_services)
+        self.sm = messaging.SubMaster(subscribed_services, ignore_alive=['autoSteeringLearning'],
+                                      ignore_valid=['autoSteeringLearning'], ignore_avg_freq=['autoSteeringLearning'])
       for ignored in (self.sm.ignore_alive, self.sm.ignore_valid, self.sm.ignore_average_freq):
         if isinstance(ignored, set):
           ignored.add('slcState')

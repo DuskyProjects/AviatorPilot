@@ -553,6 +553,14 @@ def starpilot_main():
           extra_curve_refresh_ns = now_ns
           extra = read_curve_extra_prefs(params)
           gentle_scale = extra.prefs.comfort_scale if extra.valid else 1.0
+          if extra.valid and extra.prefs.slippery:
+            from openpilot.starpilot.curve_speed.extra_prefs import SLIPPERY_WEATHER_REDUCTION, read_ford_slippery_mode
+            from openpilot.starpilot.curve_speed.host import FORD_CD6_FINGERPRINTS
+            slippery_active = bool(getattr(sm['carState'], 'espActive', False))
+            if not slippery_active and str(getattr(CP, 'carFingerprint', '')) in FORD_CD6_FINGERPRINTS:
+              slippery_active = read_ford_slippery_mode(now_ns)
+            if slippery_active:
+              gentle_scale *= (1.0 - SLIPPERY_WEATHER_REDUCTION)
           longitudinal_planner.curve_speed.max_lat_accel = min(max(base_gentle_lat_accel * gentle_scale, 1.2), 3.2)
         conditional_handoff = (conditional_handoff_for_frame(conditional_host, sm, CP, clock_pair[0], current_start_ns)
                                if clock_pair is not None else None)

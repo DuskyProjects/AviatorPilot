@@ -27,9 +27,11 @@ DISARM_SPEED_MPS = 3.0               # ~6.7 mph hysteresis floor once already ar
 POST_BLINKER_GRACE_S = 3.5           # let an auto-cancelled blinkered turn finish unwinding
 POST_MANUAL_TURN_GRACE_S = 3.0       # never fight intentional unsignaled manual turns
 MANUAL_WHEEL_ANGLE_DEG = 40.0        # large manual wheel input triggers manual-turn grace
-DRIVER_ASSIST_TORQUE_NM = 0.55       # gentle torque into turn dir yields after brief confirmation
-DRIVER_ASSIST_FAST_TORQUE_NM = 0.85  # strong torque into turn dir yields immediately
-DRIVER_ASSIST_HOLD_S = 0.08          # debounce for gentle torque (well below steeringPressed lag)
+DRIVER_ASSIST_TORQUE_NM = 0.55       # gentle torque into turn dir yields after brief confirmation (Nm platforms)
+DRIVER_ASSIST_FAST_TORQUE_NM = 0.85  # strong torque into turn dir yields immediately (Nm platforms)
+DRIVER_ASSIST_RATE_DEG_S = 18.0      # fast physical wheel-rate assist yield (all brands, +LEFT / -RIGHT)
+DRIVER_ASSIST_SLOW_RATE_DEG_S = 6.0  # gentle physical wheel-rate assist yield with hold debounce
+DRIVER_ASSIST_HOLD_S = 0.08          # debounce for gentle torque/rate (well below steeringPressed lag)
 
 # Desire prediction indices (4 time horizons x 8 desires, matching signal_turn.py)
 _DESIRE_TURN_LEFT = int(log.Desire.turnLeft)
@@ -209,7 +211,7 @@ class UncommandedTurnGuard:
     self._blend = 0.0
     self._assist_hold_s = 0.0
     self._last_output_k: float | None = None
-    self._release_offset = 0.0
+    self._release_k: float | None = None
     self._release_tau_s = RELEASE_TAU_S
     self._lead_y_ema: float | None = None
     self._lead_y_base: float | None = None
@@ -219,9 +221,8 @@ class UncommandedTurnGuard:
 
   def _disarm(self, *, desired_curvature: float | None = None, release_tau_s: float = RELEASE_TAU_S) -> None:
     if self._guarded_dir != 0 and desired_curvature is not None and self._last_output_k is not None:
-      offset = self._last_output_k - desired_curvature
-      if abs(offset) > 1e-5:
-        self._release_offset = offset
+      if abs(self._last_output_k - desired_curvature) > 1e-5:
+        self._release_k = self._last_output_k
         self._release_tau_s = max(release_tau_s, 0.05)
     self._guarded_dir = 0
     self._armed_at = -1e9
@@ -230,15 +231,22 @@ class UncommandedTurnGuard:
     self._assist_hold_s = 0.0
 
   def _apply_release(self, desired_curvature: float, dt: float) -> float:
-    if self._release_offset != 0.0:
-      self._release_offset *= math.exp(-dt / self._release_tau_s)
-      if abs(self._release_offset) < 1e-5:
-        self._release_offset = 0.0
+    if self._release_k is not None:
+      prev_k = self._release_k
+      alpha = 1.0 - math.exp(-dt / self._release_tau_s)
+      next_k = prev_k + alpha * (desired_curvature - prev_k)
+      # Strictly monotonic blend inside [min(prev_k, desired), max(prev_k, desired)]:
+      # mathematically impossible to overshoot or swerve opposite when desired drops to 0.
+      lo = min(prev_k, desired_curvature)
+      hi = max(prev_k, desired_curvature)
+      next_k = max(lo, min(hi, next_k))
+      if abs(next_k - desired_curvature) < 1e-5:
+        self._release_k = None
         self._last_output_k = desired_curvature
         return desired_curvature
-      out = desired_curvature + self._release_offset
-      self._last_output_k = out
-      return out
+      self._release_k = next_k
+      self._last_output_k = next_k
+      return next_k
     self._last_output_k = desired_curvature
     return desired_curvature
 
@@ -256,6 +264,8 @@ class UncommandedTurnGuard:
     lane_change_active: bool,
     model_v2: Any,
     model_valid: bool,
+    steering_rate_deg: float = 0.0,
+    torque_units_nm: bool = True,
     dt: float = DT_CTRL,
   ) -> float:
     self.last_clamped = False
@@ -271,39 +281,60 @@ class UncommandedTurnGuard:
     if signaling:
       self._blinker_grace_until = self._t + POST_BLINKER_GRACE_S
       self._rearm_block_dir = 0
+      self._lead_y_ema = None
+      self._lead_y_base = None
       self._disarm(desired_curvature=desired_curvature, release_tau_s=YIELD_RELEASE_TAU_S)
       return self._apply_release(desired_curvature, dt)
 
     if lane_change_active:
       self._blinker_grace_until = max(self._blinker_grace_until, self._t + 1.5)
       self._rearm_block_dir = 0
+      self._lead_y_ema = None
+      self._lead_y_base = None
       self._disarm(desired_curvature=desired_curvature, release_tau_s=YIELD_RELEASE_TAU_S)
       return self._apply_release(desired_curvature, dt)
 
     tq = float(steering_torque) if math.isfinite(steering_torque) else 0.0
     ang = float(steering_angle_deg) if math.isfinite(steering_angle_deg) else 0.0
+    rate = float(steering_rate_deg) if math.isfinite(steering_rate_deg) else 0.0
 
     # Large manual wheel input always wins and opens a post-manual-turn unwind grace.
-    if abs(ang) >= MANUAL_WHEEL_ANGLE_DEG and (steering_pressed or abs(tq) >= DRIVER_ASSIST_TORQUE_NM):
+    # Only compare raw steeringTorque against Nm thresholds on calibrated Nm platforms (Ford);
+    # on raw-count / inverted-sign platforms use steering_pressed + physical steeringAngleRateDeg.
+    manual_effort = bool(steering_pressed or (torque_units_nm and abs(tq) >= DRIVER_ASSIST_TORQUE_NM))
+    if abs(ang) >= MANUAL_WHEEL_ANGLE_DEG and manual_effort:
       self._manual_grace_until = self._t + POST_MANUAL_TURN_GRACE_S
       self._rearm_block_dir = 0
+      self._lead_y_ema = None
+      self._lead_y_base = None
       self._disarm(desired_curvature=desired_curvature, release_tau_s=YIELD_RELEASE_TAU_S)
       return self._apply_release(desired_curvature, dt)
 
-    # If currently guarded and the driver actively steers INTO the guarded turn direction
-    # (+torque = LEFT, -torque = RIGHT, while dir +1 = RIGHT, -1 = LEFT -> tq * dir < 0),
-    # yield promptly WITHOUT waiting for steeringPressed debounce so we never resist an
-    # intentional turn, while staying firm when the driver fights the pull (tq * dir > 0).
+    # If currently guarded and the driver actively steers INTO the guarded turn direction:
+    # - On Nm platforms: +torque = LEFT, -torque = RIGHT, dir +1 = RIGHT / -1 = LEFT -> -(tq * dir) > 0
+    # - On all platforms: +steeringAngleRateDeg = LEFT, -rate = RIGHT -> -(rate * dir) > 0
+    # Yield promptly without fighting an intentional turn, while staying firm when driver fights the pull.
     if self._guarded_dir != 0:
-      assist_tq = -(tq * self._guarded_dir)  # positive when driver steers INTO guarded turn
-      if assist_tq >= DRIVER_ASSIST_FAST_TORQUE_NM:
+      assist_rate = -(rate * self._guarded_dir)
+      if torque_units_nm:
+        assist_tq = -(tq * self._guarded_dir)
+        fast_yield = (assist_tq >= DRIVER_ASSIST_FAST_TORQUE_NM) or (steering_pressed and assist_rate >= DRIVER_ASSIST_RATE_DEG_S)
+        gentle_yield = (assist_tq >= DRIVER_ASSIST_TORQUE_NM) or (steering_pressed and assist_rate >= DRIVER_ASSIST_SLOW_RATE_DEG_S)
+      else:
+        fast_yield = bool(steering_pressed and assist_rate >= DRIVER_ASSIST_RATE_DEG_S)
+        gentle_yield = bool(steering_pressed and assist_rate >= DRIVER_ASSIST_SLOW_RATE_DEG_S)
+      if fast_yield:
         self._manual_grace_until = self._t + POST_MANUAL_TURN_GRACE_S
+        self._lead_y_ema = None
+        self._lead_y_base = None
         self._disarm(desired_curvature=desired_curvature, release_tau_s=YIELD_RELEASE_TAU_S)
         return self._apply_release(desired_curvature, dt)
-      if assist_tq >= DRIVER_ASSIST_TORQUE_NM:
+      if gentle_yield:
         self._assist_hold_s += dt
         if self._assist_hold_s >= DRIVER_ASSIST_HOLD_S:
           self._manual_grace_until = self._t + POST_MANUAL_TURN_GRACE_S
+          self._lead_y_ema = None
+          self._lead_y_base = None
           self._disarm(desired_curvature=desired_curvature, release_tau_s=YIELD_RELEASE_TAU_S)
           return self._apply_release(desired_curvature, dt)
       else:
@@ -312,13 +343,22 @@ class UncommandedTurnGuard:
     in_grace = (self._t < self._blinker_grace_until) or (self._t < self._manual_grace_until)
     too_slow = v_ego < (DISARM_SPEED_MPS if self._guarded_dir != 0 else ARM_SPEED_MPS)
     if too_slow or in_grace:
+      self._lead_y_ema = None
+      self._lead_y_base = None
       self._disarm(desired_curvature=desired_curvature, release_tau_s=RELEASE_TAU_S)
       return self._apply_release(desired_curvature, dt)
 
-    # Track nearby lead lateral excursion (model frame: +y = right, -y = left)
+    p_left, p_right = _turn_probabilities(model_v2)
+    p_l, p_r, lane_k, div_y = _lane_geometry(model_v2, v_ego)
+
+    # Track nearby lead lateral excursion relative to the road lane (model frame: +y = right, -y = left).
+    # Subtract visible road curvature 0.5*lane_k*lx^2 so an in-lane lead rounding a real curve is not
+    # misclassified as turning out of the lane.
     lead = _lead_observation(model_v2)
     if lead is not None:
-      _, ly, lv = lead
+      lx, ly, lv = lead
+      if lane_k is not None and max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB:
+        ly = ly - 0.5 * lane_k * lx * lx
       if self._lead_y_ema is None:
         self._lead_y_ema = ly
         self._lead_y_base = ly
@@ -342,9 +382,6 @@ class UncommandedTurnGuard:
       self._lead_y_base = None
 
     recent_lead_dir = self._recent_lead_dir if self._t <= self._recent_lead_until else 0
-
-    p_left, p_right = _turn_probabilities(model_v2)
-    p_l, p_r, lane_k, div_y = _lane_geometry(model_v2, v_ego)
 
     # Clear post-timeout re-arm lockout once both the turn prediction and turning lead have cleared.
     if self._rearm_block_dir != 0:
@@ -379,24 +416,35 @@ class UncommandedTurnGuard:
         cand_dir = recent_lead_dir
 
       if cand_dir != 0:
-        # Never arm if already inside a sharp road curve or both lane lines confirm a curve.
+        # Never arm if already inside a sharp road curve or visible lane geometry confirms a curve.
         already_curving = (self._baseline_k * cand_dir) >= PRE_CURVE_ABORT_K
-        lanes_confirm_curve = (
-          min(p_l, p_r) >= LANE_CURVE_CONFIRM_PROB
-          and lane_k is not None
-          and (lane_k * cand_dir) >= LANE_CURVE_CONFIRM_K
+        lanes_confirm_curve = lane_k is not None and (
+          (min(p_l, p_r) >= LANE_CURVE_CONFIRM_PROB and (lane_k * cand_dir) >= LANE_CURVE_CONFIRM_K)
+          or (max(p_l, p_r) >= 0.65 and (lane_k * cand_dir) >= 0.0022)
         )
-        # Never arm if driver is already steering into cand_dir (no steeringPressed wait)
-        driver_steering_in = (-(tq * cand_dir)) >= DRIVER_ASSIST_TORQUE_NM
+        # Never arm if driver is already steering into cand_dir
+        if torque_units_nm:
+          driver_steering_in = (-(tq * cand_dir)) >= DRIVER_ASSIST_TORQUE_NM or (
+            steering_pressed and (-(rate * cand_dir)) >= DRIVER_ASSIST_SLOW_RATE_DEG_S
+          )
+        else:
+          driver_steering_in = bool(steering_pressed and (-(rate * cand_dir)) >= DRIVER_ASSIST_SLOW_RATE_DEG_S)
         if not already_curving and not lanes_confirm_curve and not driver_steering_in:
           self._guarded_dir = cand_dir
           self._armed_at = self._t
           self._hold_until = self._t + LATCH_HOLD_S
-          self._release_offset = 0.0
           ref = max(-REF_CLAMP_K, min(REF_CLAMP_K, self._baseline_k))
           if max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB and lane_k is not None and (lane_k * cand_dir) <= REF_CLAMP_K:
             ref = min(ref, lane_k) if cand_dir > 0 else max(ref, lane_k)
           self._frozen_ref_k = max(-REF_CLAMP_K, min(REF_CLAMP_K, ref))
+          # Seed _blend seamlessly if re-arming during an in-progress release (zero step jump).
+          if self._release_k is not None:
+            cap_init = (max(self._frozen_ref_k, 0.0) + GUARD_MARGIN_K) if cand_dir > 0 else (min(self._frozen_ref_k, 0.0) - GUARD_MARGIN_K)
+            clamped_init = min(desired_curvature, cap_init) if cand_dir > 0 else max(desired_curvature, cap_init)
+            denom_init = clamped_init - desired_curvature
+            if abs(denom_init) > 1e-6:
+              self._blend = max(0.0, min(1.0, (self._release_k - desired_curvature) / denom_init))
+            self._release_k = None
 
     # Maintain or release active guard
     if self._guarded_dir != 0:

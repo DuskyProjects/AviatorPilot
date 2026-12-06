@@ -235,6 +235,9 @@ def resolve(settings: ProfileSettings | TrafficSettings | None, personality, v_e
         not FOLLOW_MIN_SECONDS <= follow <= FOLLOW_MAX_SECONDS or
         acceleration_max < 0.0 or not 0.35 <= cruise_brake_magnitude <= abs(ACCEL_MIN)):
       return None
+    if bool(getattr(CP, 'radarUnavailable', False)):
+      # Preserve +0.10 s vision-only safety margin in Traffic Mode (matches personality_follow_seconds).
+      follow = min(FOLLOW_MAX_SECONDS, follow + 0.10)
     acceleration, deceleration, speed, speed_decrease, danger = (
       _traffic_value(points, v_ego) for points in settings.jerk
     )

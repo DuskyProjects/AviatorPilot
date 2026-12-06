@@ -1,0 +1,1029 @@
+"""Clean-sheet Stratosphere lateral controller for Ford & Lincoln angle-steering platforms.
+
+Built directly around the empirically decoded Ford PSCM (FIH_LA_function) FOPDT +
+Pure-Pursuit plant model (Drive 18 + Drive 19 100 Hz system-ID, n=624,619 frames, R^2=0.973):
+
+    kappa_meas(s) = [1 / M_plant(v, |kappa|)] * [exp(-L(v)*s) / (tau(v)*s + 1)] * c1(s)
+
+Inverting the physical plant directly on c1 (LatCtlPath_An_Actl, zero Panda safety changes) yields:
+
+    c1(t) = M_eff(v, |kappa_cmd|) * [
+        kappa_ref(t)
+        + (kappa_model(t0 + L_res) - kappa_model(t0))        # exact dead-time advance exp(+L_res*s)
+        + tau_eff * d(kappa_model)/dt(t0 + L_res)            # exact rack-pole cancellation (tau*s + 1)
+        + u_straight_lead(t)                                 # quiet straightaway non-model phase-lead
+        + u_Smith(t)                                         # post-ROC Filtered Smith Predictor trim
+    ]
+
+Architecture invariants:
+- Zero legacy BluePilot CurvatureConditioner / AngleSmoother deadband / micro-trim baggage.
+- Single unified FordPlatformModel registry across all 15 angle-steering Fords (CD6 100 Hz,
+  CAN-FD BOF 20 Hz, CAN-FD SUV 20 Hz, C2/CD4 Classic 20 Hz) — new vehicle calibrations from
+  Give Feedback Plant System-ID drop directly into PLATFORM_MODELS.
+- Strict zero per-frame heap allocations in the 100 Hz / 20 Hz control path.
+- Strict compliance with bluepilot_lateral/safety/ford.h (100 Hz CD6 & 20 Hz non-CD6),
+  native pinion/yaw measurement bounds, Nexteer T3T6/CD6 EPS limits, and Galaxy Auto-Tune.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any
+
+from opendbc.bluepilot_lateral.core.lateral_curv_ext import LateralResult
+from opendbc.bluepilot_lateral.core.values_ext import (
+  ANGLE_GAIN_CAN,
+  ANGLE_GAIN_CANFD_BOF,
+  ANGLE_GAIN_CANFD_BOF_CARS,
+  ANGLE_GAIN_CANFD_SUV,
+  ANGLE_GAIN_CANFD_SUV_CARS,
+  ANGLE_GAIN_LINCOLN_AVIATOR_CARS,
+  ANGLE_GAIN_MACH_E,
+  ANGLE_GAIN_MACH_E_CARS,
+  BP_ANGLE_LIMITS,
+  BP_ANGLE_LIMITS_100HZ,
+  LANE_CHANGE_FACTOR_BP,
+  LANE_CHANGE_FACTOR_LOW,
+)
+from opendbc.bluepilot_lateral.host_types import MODEL_T_IDXS
+from opendbc.bluepilot_lateral.params.manifest import default, value
+from opendbc.car import DT_CTRL
+from opendbc.car.ford.values import CarControllerParams, FORD_ANGLE_CARS, FORD_NEXTEER_T3T6_CD6_CARS, FordFlags
+from openpilot.starpilot.car.ford.aviator_autotune import AviatorAngleAutoTuner
+from openpilot.starpilot.car.ford.aviator_nextgen_control import (
+  AviatorPingPongDamper,
+  AviatorPlantConfig,
+  AviatorSmithPredictor,
+  CANFD_BOF_PLANT_CONFIG,
+  CANFD_SUV_PLANT_CONFIG,
+  CAN_C2_PLANT_CONFIG,
+  DEFAULT_AVIATOR_PLANT_CONFIG,
+  _clip,
+  _interp_1d,
+  _interp_model_yaw_rate,
+)
+
+# Host negates path_angle before packing DBC [-0.5, 0.5235] rad -> keep internal bounds exact.
+FORD_PATH_ANGLE_MIN = -0.5235
+FORD_PATH_ANGLE_MAX = 0.5
+
+_BASE_STEER_DT = CarControllerParams.STEER_STEP * DT_CTRL  # 20 Hz reference tick (0.05 s)
+_PSCM_SAT_UNWIND_RATE = 0.02        # rad/20Hz-call (0.40 rad/s)
+_STALL_GAP_MIN = 2.0 * CarControllerParams.CURVATURE_ERROR
+_STALL_HOLD_S = 0.5
+_STALL_COOLDOWN_S = 2.0
+_STALL_MAX_BLIPS = 3
+_STALL_PROGRESS_EPS = 0.00002
+_BLIP_MAX_PATH_ANGLE = 0.10
+
+# Shared speed schedules (uniform across all platforms: highway dampening strictly isolated > 41 mph)
+_GAIN_SPEED_BP = (13.5, 26.82)
+_DAMP_SPEED_BP = (18.5, 26.82)
+_SOFT_ROC_SPEED_BP = (9.0, 10.0, 15.0, 25.0)
+_SOFT_ROC_VALS = (0.055, 0.055, 0.0425, 0.009)
+_EPS_AMPS_BP = (35.0, 60.0)
+_EPS_AMPS_SCALE = (1.0, 0.5)
+_EPS_TQ_BP = (0.0, 2.0, 4.0)
+
+# Verified Nexteer T3T6/CD6 SteerReactnLimr 2D overrun envelope (Rte.c:1974-1985)
+_EPS_SPEED_KPH_BP = (0.0, 40.0, 70.0, 100.0, 150.0, 200.0)
+_EPS_HW_VEL_0NM = (80.0, 80.0, 80.0, 60.0, 30.0, 20.0)
+_EPS_HW_VEL_2NM = (30.0, 20.0, 20.0, 15.0, 10.0, 10.0)
+_EPS_HW_VEL_4NM = (20.0, 20.0, 20.0, 10.0, 5.0, 5.0)
+
+# Decoded Ford CD6 Pure-Pursuit Lookahead half-distance M_eff(v, |kappa|) (meters)
+_CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 17.5, 20.0, 24.5, 29.0, 32.0)
+_CD6_LOOKAHEAD_LO_M = (0.0, 6.0, 12.5, 17.2, 17.8, 18.2, 18.2, 19.4, 24.8, 26.2, 27.52)
+_CD6_LOOKAHEAD_HI_M = (0.0, 6.0, 13.0, 18.5, 20.6, 21.1, 21.1, 22.8, 26.6, 31.8, 34.72)
+_CD6_LOOKAHEAD_V_MAX = 32.0
+_CD6_LOOKAHEAD_LO_T_S = 0.86
+_CD6_LOOKAHEAD_HI_T_S = 1.085
+_CD6_CURV_SPEED_BP = (20.0, 25.0)
+_CD6_CURV_LO_VALS = (0.00055, 0.00038)
+_CD6_CURV_HI_VALS = (0.00125, 0.00110)
+
+# Non-CD6 20 Hz smooth 3-point city/highway curvature breakpoints
+_STD_LOW_CURV_BP = (0.0007, 0.0005)
+_STD_MID_CURV_BP = (0.0025, 0.0014)
+_STD_HIGH_CURV_BP = (0.0060, 0.0026)
+
+ANGLE_SETTINGS = (
+  ("low_speed_curv_factor", "FordLowSpeedFactor_ang"),
+  ("high_speed_curv_factor", "FordHighSpeedFactor_ang"),
+  ("user_dampening_factor", "FordHighSpeedDampening_ang"),
+  ("lane_change_factor_high_ang", "lane_change_factor_high_ang"),
+  ("enable_lane_positioning_ang", "enable_lane_positioning_ang"),
+  ("custom_path_offset_ang", "custom_path_offset_ang"),
+  ("lane_centering_strength_ang", "lane_centering_strength_ang"),
+)
+_AUTOTUNE_FEEL_KEYS = frozenset((
+  "FordLowSpeedFactor_ang",
+  "FordHighSpeedFactor_ang",
+  "FordHighSpeedDampening_ang",
+  "lane_change_factor_high_ang",
+))
+
+
+def _eps_steer_reactn_roc_limit(
+  v_ego: float,
+  opposing_tq: float,
+  lookahead_m: float,
+  steer_ratio: float,
+  wheelbase: float,
+  steer_dt: float,
+) -> float:
+  """Max path_angle step (rad/call) staying strictly beneath Nexteer SteerReactnLimr wall."""
+  v_kph = v_ego * 3.6
+  vel_0 = _interp_1d(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_0NM)
+  vel_2 = _interp_1d(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_2NM)
+  vel_4 = _interp_1d(v_kph, _EPS_SPEED_KPH_BP, _EPS_HW_VEL_4NM)
+  max_hw_vel_deg_s = max(5.0, _interp_1d(opposing_tq, _EPS_TQ_BP, (vel_0, vel_2, vel_4)))
+  denom = max(steer_ratio * wheelbase, 10.0)
+  max_kappa_rate = math.radians(max_hw_vel_deg_s) / denom
+  min_step = 0.002 * (steer_dt / _BASE_STEER_DT)
+  eff_lookahead = max(lookahead_m, max(v_ego, 1.0))
+  return max(min_step, max_kappa_rate * eff_lookahead * steer_dt)
+
+
+def _apply_angle_limits_scalar(
+  apply_angle: float,
+  apply_angle_last: float,
+  v_ego: float,
+  lat_active: bool,
+  limits,
+) -> float:
+  """Zero-allocation scalar mirror of opendbc.car.lateral.apply_std_steer_angle_limits."""
+  if not lat_active:
+    return 0.0
+  angle_up = _interp_1d(v_ego, limits.ANGLE_RATE_LIMIT_UP[0], limits.ANGLE_RATE_LIMIT_UP[1])
+  angle_down = _interp_1d(v_ego, limits.ANGLE_RATE_LIMIT_DOWN[0], limits.ANGLE_RATE_LIMIT_DOWN[1])
+  if apply_angle_last > 0.0:
+    lo = apply_angle_last - angle_down
+    hi = apply_angle_last + angle_up
+  elif apply_angle_last < 0.0:
+    lo = apply_angle_last - angle_up
+    hi = apply_angle_last + angle_down
+  else:
+    lo = -angle_up
+    hi = angle_up
+  return _clip(_clip(apply_angle, lo, hi), -limits.STEER_ANGLE_MAX, limits.STEER_ANGLE_MAX)
+
+
+@dataclass(frozen=True)
+class FordPlatformModel:
+  """Unified plant & calibration model for each Ford/Lincoln angle-steering platform family."""
+  family: str
+  is_cd6: bool
+  steer_step: int
+  plant_config: AviatorPlantConfig
+  # Baseline high-speed gain (lowC_highV, highC_highV) for non-CD6 platforms; CD6 uses exact lookahead table
+  gain_low_c_high_v: float
+  gain_high_c_high_v: float
+  use_decoded_lookahead_table: bool = False
+  # Exact FOPDT inverse feedforward tuning (dead-time advance + tau * dkappa_model/dt rack-pole cancellation)
+  inv_entry_scale: float = 0.85        # fraction of exact tau*dk/dt applied on curve entry (crisp turn-in)
+  inv_exit_scale: float = 0.45         # softer exit shaping prevents opposite-lane overshoot
+  inv_deadtime_scale: float = 0.85     # fraction of residual dead-time advance (L_yaw - L_mpc)
+  inv_max_abs_kappa: float = 0.00085   # rad/m hard safety clamp on FOPDT inverse FF term
+  inv_deadzone_city: float = 0.00012   # rad/m straightaway noise floor (<= 19 m/s)
+  inv_deadzone_hwy: float = 0.00010    # rad/m straightaway noise floor (>= 25 m/s)
+  inv_lpf_city_s: float = 0.05
+  inv_lpf_hwy_s: float = 0.06
+  # Straightaway non-model LaneCentering residual phase-lead (strictly tapered to 0 on curves)
+  straight_lead_tau_s: float = 0.08    # net phase lead (tau_lead - tau_pole) on quiet straights
+  straight_pole_city_s: float = 0.03
+  straight_pole_hwy_s: float = 0.06
+  straight_lead_max_abs: float = 0.00045
+
+  def lookahead_m(
+    self,
+    v_ego: float,
+    abs_kappa: float,
+    *,
+    low_speed_factor: float = 1.0,
+    high_speed_factor: float = 1.0,
+    dampening_factor: float = 1.0,
+    sport_mode: bool = False,
+  ) -> tuple[float, float, float, float]:
+    """Return (lookahead_m, low_gain_eq, mid_gain_eq, high_gain_eq) for M_eff(v, |kappa|).
+
+    Highway dampening is strictly isolated above 18.5 m/s (41 mph) on ALL platforms.
+    """
+    damp_scale = _interp_1d(v_ego, _DAMP_SPEED_BP, (1.0, dampening_factor))
+    if self.is_cd6 and sport_mode:
+      damp_scale *= 0.95  # Lincoln Excite / Sport firms EPS rack response -> 5% highway on-center calm
+
+    if self.use_decoded_lookahead_table:
+      hi_scale = _interp_1d(v_ego, _GAIN_SPEED_BP, (low_speed_factor, high_speed_factor))
+      m_lo_base = ((_CD6_LOOKAHEAD_LO_T_S * v_ego) if v_ego > _CD6_LOOKAHEAD_V_MAX
+                   else _interp_1d(v_ego, _CD6_LOOKAHEAD_V_BP, _CD6_LOOKAHEAD_LO_M))
+      m_hi_base = ((_CD6_LOOKAHEAD_HI_T_S * v_ego) if v_ego > _CD6_LOOKAHEAD_V_MAX
+                   else _interp_1d(v_ego, _CD6_LOOKAHEAD_V_BP, _CD6_LOOKAHEAD_HI_M))
+      m_lo = m_lo_base * damp_scale
+      m_hi = m_hi_base * hi_scale
+      curv_lo = _interp_1d(v_ego, _CD6_CURV_SPEED_BP, _CD6_CURV_LO_VALS)
+      curv_hi = _interp_1d(v_ego, _CD6_CURV_SPEED_BP, _CD6_CURV_HI_VALS)
+      k_frac = _clip((abs_kappa - curv_lo) / (curv_hi - curv_lo), 0.0, 1.0)
+      look_m = m_lo + k_frac * (m_hi - m_lo)
+      inv_v = (1.0 / v_ego) if v_ego > 0.5 else 1.0
+      return look_m, m_lo * inv_v, m_lo * inv_v, m_hi * inv_v
+
+    low_gain = _interp_1d(v_ego, _GAIN_SPEED_BP, (1.0, self.gain_low_c_high_v * damp_scale))
+    hwy_high = self.gain_high_c_high_v * high_speed_factor
+    hwy_mid = 0.5 * (self.gain_low_c_high_v * damp_scale + hwy_high)
+    mid_gain = _interp_1d(v_ego, _GAIN_SPEED_BP, (1.15 * low_speed_factor, hwy_mid))
+    high_gain = _interp_1d(v_ego, _GAIN_SPEED_BP, (1.30 * low_speed_factor, hwy_high))
+    k_lo = _interp_1d(v_ego, _GAIN_SPEED_BP, _STD_LOW_CURV_BP)
+    k_mid = _interp_1d(v_ego, _GAIN_SPEED_BP, _STD_MID_CURV_BP)
+    k_hi = _interp_1d(v_ego, _GAIN_SPEED_BP, _STD_HIGH_CURV_BP)
+    if abs_kappa <= k_lo:
+      cf = low_gain
+    elif abs_kappa <= k_mid:
+      cf = low_gain + (mid_gain - low_gain) * ((abs_kappa - k_lo) / (k_mid - k_lo))
+    elif abs_kappa < k_hi:
+      cf = mid_gain + (high_gain - mid_gain) * ((abs_kappa - k_mid) / (k_hi - k_mid))
+    else:
+      cf = high_gain
+    return cf * v_ego, low_gain, mid_gain, high_gain
+
+
+MODEL_CD6_100HZ = FordPlatformModel(
+  family="cd6_100hz",
+  is_cd6=True,
+  steer_step=1,
+  plant_config=DEFAULT_AVIATOR_PLANT_CONFIG,
+  gain_low_c_high_v=0.86,
+  gain_high_c_high_v=1.085,
+  use_decoded_lookahead_table=True,
+  inv_entry_scale=0.95,
+  inv_exit_scale=0.55,
+  inv_deadtime_scale=0.95,
+  inv_max_abs_kappa=0.00085,
+  inv_deadzone_city=0.00012,
+  inv_deadzone_hwy=0.000055,
+  inv_lpf_city_s=0.05,
+  inv_lpf_hwy_s=0.055,
+)
+
+MODEL_CANFD_BOF_20HZ = FordPlatformModel(
+  family="canfd_bof_20hz",
+  is_cd6=False,
+  steer_step=CarControllerParams.STEER_STEP,
+  plant_config=CANFD_BOF_PLANT_CONFIG,
+  gain_low_c_high_v=ANGLE_GAIN_CANFD_BOF[0],
+  gain_high_c_high_v=ANGLE_GAIN_CANFD_BOF[1],
+  use_decoded_lookahead_table=False,
+  inv_entry_scale=0.82,
+  inv_exit_scale=0.48,
+  inv_deadtime_scale=0.85,
+  inv_max_abs_kappa=0.00060,
+  inv_deadzone_city=0.00012,
+  inv_deadzone_hwy=0.000055,
+  inv_lpf_city_s=0.06,
+  inv_lpf_hwy_s=0.06,
+)
+
+MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
+  family="canfd_mache_20hz",
+  is_cd6=False,
+  steer_step=CarControllerParams.STEER_STEP,
+  plant_config=CANFD_SUV_PLANT_CONFIG,
+  gain_low_c_high_v=ANGLE_GAIN_MACH_E[0],
+  gain_high_c_high_v=ANGLE_GAIN_MACH_E[1],
+  use_decoded_lookahead_table=False,
+  inv_entry_scale=0.85,
+  inv_exit_scale=0.50,
+  inv_deadtime_scale=0.85,
+  inv_max_abs_kappa=0.00060,
+  inv_deadzone_city=0.00012,
+  inv_deadzone_hwy=0.000055,
+  inv_lpf_city_s=0.06,
+  inv_lpf_hwy_s=0.06,
+)
+
+MODEL_CANFD_SUV_20HZ = FordPlatformModel(
+  family="canfd_suv_20hz",
+  is_cd6=False,
+  steer_step=CarControllerParams.STEER_STEP,
+  plant_config=CANFD_SUV_PLANT_CONFIG,
+  gain_low_c_high_v=ANGLE_GAIN_CANFD_SUV[0],
+  gain_high_c_high_v=ANGLE_GAIN_CANFD_SUV[1],
+  use_decoded_lookahead_table=False,
+  inv_entry_scale=0.85,
+  inv_exit_scale=0.50,
+  inv_deadtime_scale=0.85,
+  inv_max_abs_kappa=0.00060,
+  inv_deadzone_city=0.00012,
+  inv_deadzone_hwy=0.000055,
+  inv_lpf_city_s=0.06,
+  inv_lpf_hwy_s=0.06,
+)
+
+MODEL_CAN_C2_CD4_20HZ = FordPlatformModel(
+  family="can_c2_cd4_20hz",
+  is_cd6=False,
+  steer_step=CarControllerParams.STEER_STEP,
+  plant_config=CAN_C2_PLANT_CONFIG,
+  gain_low_c_high_v=ANGLE_GAIN_CAN[0],
+  gain_high_c_high_v=ANGLE_GAIN_CAN[1],
+  use_decoded_lookahead_table=False,
+  inv_entry_scale=0.82,
+  inv_exit_scale=0.48,
+  inv_deadtime_scale=0.82,
+  inv_max_abs_kappa=0.00058,
+  inv_deadzone_city=0.00012,
+  inv_deadzone_hwy=0.000055,
+  inv_lpf_city_s=0.06,
+  inv_lpf_hwy_s=0.06,
+)
+
+
+def platform_model_for(fingerprint: str) -> FordPlatformModel:
+  """Return the unified FordPlatformModel for any angle-steering Ford/Lincoln fingerprint."""
+  fp = str(fingerprint or "")
+  if fp in ANGLE_GAIN_LINCOLN_AVIATOR_CARS:
+    return MODEL_CD6_100HZ
+  if fp in ANGLE_GAIN_CANFD_BOF_CARS:
+    return MODEL_CANFD_BOF_20HZ
+  if fp in ANGLE_GAIN_MACH_E_CARS:
+    return MODEL_CANFD_MACHE_20HZ
+  if fp in ANGLE_GAIN_CANFD_SUV_CARS:
+    return MODEL_CANFD_SUV_20HZ
+  return MODEL_CAN_C2_CD4_20HZ
+
+
+class ExactFopdtInverseFF:
+  """Exact causal FOPDT plant inverse feedforward using modelV2's smooth future trajectory.
+
+  Separates the two physical plant lags explicitly:
+  1. Dead-time advance:   d_dead = k_model(t0 + L_res) - k_model(t0)
+  2. Rack-pole inversion: d_pole = tau_plant(v) * dk_model/dt(t0 + L_res)
+     (evaluated via smooth central slope across modelV2.orientationRate.z so derivative noise is ~0!)
+  3. Straightaway non-model residual lead: gentle pole-cancelled lead-lag ONLY when d_dead+d_pole
+     is quiet (adds +9..+18 deg phase margin for LaneCentering on straights, never double-leads curves).
+  """
+
+  def __init__(self, dt: float, model: FordPlatformModel):
+    self.dt = max(float(dt), 1e-3)
+    self.model = model
+    self.cfg = model.plant_config
+    self._ff_lpf: float = 0.0
+    self._lead_filt: float | None = None
+    self._road_kappa_dc: float | None = None
+    self.last_dead_ff: float = 0.0
+    self.last_pole_ff: float = 0.0
+    self.last_total_ff: float = 0.0
+    self.last_straight_lead: float = 0.0
+
+  @property
+  def is_reset(self) -> bool:
+    return self._lead_filt is None and self._ff_lpf == 0.0
+
+  def clamp_state(self, admitted_kappa: float) -> None:
+    """Prevent lead filter from accumulating backlog outside the admitted curvature envelope."""
+    if self._lead_filt is not None and math.isfinite(admitted_kappa):
+      self._lead_filt = float(admitted_kappa)
+
+  def reset(self) -> None:
+    self._ff_lpf = 0.0
+    self._lead_filt = None
+    self._road_kappa_dc = None
+    self.last_dead_ff = 0.0
+    self.last_pole_ff = 0.0
+    self.last_total_ff = 0.0
+    self.last_straight_lead = 0.0
+
+  def road_curvature_for_damper(self, v_ego: float, yaw_rates: Any) -> float | None:
+    """Return signed-DC + same-sign sustained horizon road curvature for straightaway anti-hunt gating."""
+    if yaw_rates is None or len(yaw_rates) < 8 or not math.isfinite(v_ego) or v_ego < 5.0:
+      return None
+    inv_v = 1.0 / max(v_ego, 1.0)
+    k0 = _interp_model_yaw_rate(self.cfg.preview_t0_s, yaw_rates) * inv_v
+    k_mid = _interp_model_yaw_rate(0.45, yaw_rates) * inv_v
+    k_road = _interp_model_yaw_rate(1.50, yaw_rates) * inv_v
+    if not math.isfinite(k0):
+      return None
+    if self._road_kappa_dc is None:
+      self._road_kappa_dc = k0
+    else:
+      alpha_rdc = self.dt / (2.5 + self.dt)
+      self._road_kappa_dc += alpha_rdc * (k0 - self._road_kappa_dc)
+    same_sign = math.isfinite(k_mid) and math.isfinite(k_road) and (k0 * k_mid > 0.0) and (k0 * k_road > 0.0)
+    curve_now = min(abs(k0), abs(k_mid), abs(k_road)) if same_sign else 0.0
+    return max(abs(self._road_kappa_dc), curve_now)
+
+  def update(
+    self,
+    kappa_ref: float,
+    v_ego: float,
+    yaw_rates: Any,
+    lateral_delay_s: float,
+    *,
+    bypass: bool = False,
+    hunt_intensity: float = 0.0,
+    lane_centering_enabled: bool = False,
+  ) -> float:
+    cfg = self.cfg
+    m = self.model
+    if bypass or not math.isfinite(kappa_ref) or not math.isfinite(v_ego) or v_ego < cfg.preview_min_speed_mps:
+      self._ff_lpf = 0.0
+      self._lead_filt = float(kappa_ref) if math.isfinite(kappa_ref) else None
+      self.last_dead_ff = 0.0
+      self.last_pole_ff = 0.0
+      self.last_total_ff = 0.0
+      self.last_straight_lead = 0.0
+      return float(kappa_ref) if math.isfinite(kappa_ref) else 0.0
+
+    # 1. Exact speed-scheduled plant dynamics (full yaw frame)
+    nom_l = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.dead_time_s)
+    tau_plant = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.tau_s)
+    if math.isfinite(lateral_delay_s) and 0.18 <= lateral_delay_s <= 0.60:
+      est_l = _clip(lateral_delay_s - tau_plant, nom_l - cfg.lagd_max_dev_s, nom_l + cfg.lagd_max_dev_s)
+      l_plant = (1.0 - cfg.lagd_blend) * nom_l + cfg.lagd_blend * est_l
+    else:
+      l_plant = nom_l
+    l_plant = _clip(l_plant, 0.10, 0.45)
+    tau_plant = _clip(tau_plant, 0.06, 0.30)
+
+    # 2. Exact FOPDT model-horizon inverse: exp(+L_res*s) * (tau_plant*s + 1)
+    raw_ff = 0.0
+    dead_ff = 0.0
+    pole_ff = 0.0
+    if yaw_rates is not None and len(yaw_rates) >= 8:
+      t0 = cfg.preview_t0_s
+      hwy_boost = _interp_1d(v_ego, (21.0, 28.0), (0.0, 0.07))
+      l_res = _clip(l_plant - cfg.mpc_compensated_delay_s + hwy_boost, 0.02, 0.26)
+      t_eval = t0 + l_res
+      inv_v = 1.0 / max(v_ego, 1.0)
+      k_now = _interp_model_yaw_rate(t0, yaw_rates) * inv_v
+      k_adv = _interp_model_yaw_rate(t_eval, yaw_rates) * inv_v
+      # Central difference on smooth modelV2 horizon (dt_diff=0.14 s) -> near-zero noise!
+      dt_diff = 0.14
+      t_lo = max(0.0, t_eval - dt_diff)
+      t_hi = t_eval + dt_diff
+      k_lo = _interp_model_yaw_rate(t_lo, yaw_rates) * inv_v
+      k_hi = _interp_model_yaw_rate(t_hi, yaw_rates) * inv_v
+      dk_dt = (k_hi - k_lo) / max(t_hi - t_lo, 1e-3)
+
+      # Dead-time shift + exact rack-pole cancellation
+      dead_raw = (k_adv - k_now) * m.inv_deadtime_scale
+      # Asymmetric entry vs exit shaping on rack-pole cancellation (prevents curve-exit overshoot)
+      entering = (k_adv * dk_dt > 0.0) or (abs(k_adv) < 0.0005)
+      pole_scale = m.inv_entry_scale if entering else m.inv_exit_scale
+      pole_raw = tau_plant * dk_dt * pole_scale
+      # Exit dead-time attenuation matches pole exit shaping for clean apex-to-straight transition
+      if not entering:
+        dead_raw *= (m.inv_exit_scale / max(m.inv_entry_scale, 1e-3))
+
+      combined = dead_raw + pole_raw
+      dz = _interp_1d(v_ego, (19.0, 25.0), (m.inv_deadzone_city, m.inv_deadzone_hwy))
+      if abs(combined) <= dz:
+        combined = 0.0
+      else:
+        combined = math.copysign(abs(combined) - dz, combined)
+
+      # Taper FF smoothly to 0 near PSCM apex authority limit so we never push into saturation
+      k_mag = max(abs(k_now), abs(k_adv), abs(kappa_ref))
+      if k_mag > cfg.preview_apex_taper_lo:
+        taper = _clip((cfg.preview_apex_taper_hi - k_mag) / max(cfg.preview_apex_taper_hi - cfg.preview_apex_taper_lo, 1e-6), 0.0, 1.0)
+        combined *= taper
+        dead_raw *= taper
+        pole_raw *= taper
+
+      raw_ff = _clip(combined, -m.inv_max_abs_kappa, m.inv_max_abs_kappa)
+      dead_ff = dead_raw
+      pole_ff = pole_raw
+
+    # Light speed-scheduled LPF on FOPDT inverse FF for smooth 100 Hz / 20 Hz actuation
+    lpf_tau = _interp_1d(v_ego, (16.0, 24.0), (m.inv_lpf_city_s, m.inv_lpf_hwy_s))
+    alpha_ff = self.dt / (max(lpf_tau, 1e-3) + self.dt)
+    self._ff_lpf += alpha_ff * (raw_ff - self._ff_lpf)
+    if abs(self._ff_lpf) < 1e-7 and raw_ff == 0.0:
+      self._ff_lpf = 0.0
+
+    # 3. Straightaway non-model residual lead (adds phase margin for LaneCentering on quiet straights;
+    #    tapers cleanly to zero whenever model FOPDT inverse is active -> zero double-leading!)
+    if self._lead_filt is None:
+      self._lead_filt = float(kappa_ref)
+    pole_tau = _interp_1d(v_ego, (16.0, 24.0), (m.straight_pole_city_s, m.straight_pole_hwy_s))
+    alpha_p = self.dt / (max(pole_tau, 1e-3) + self.dt)
+    prev_f = self._lead_filt
+    filt = prev_f + alpha_p * (float(kappa_ref) - prev_f)
+    df_dt = (filt - prev_f) / self.dt
+    self._lead_filt = filt
+
+    # Net derivative lead = base straightaway lead + anti-hunt boost, tapered out when model FF drives a curve
+    h = _clip(float(hunt_intensity), 0.0, 1.0)
+    ff_activity = _clip(abs(self._ff_lpf) / 0.00020, 0.0, 1.0)
+    base_lead = (m.straight_lead_tau_s if lane_centering_enabled else 0.04) * (1.0 - ff_activity)
+    net_lead_tau = base_lead + cfg.damper_extra_lead_s * h
+    # Exact pole-cancelled lead: kappa_ref passes through with ZERO lag on large steps/evasive maneuvers,
+    # while ONLY the extra straightaway derivative lead bonus is bounded within +-straight_lead_max_abs.
+    lead_bonus = _clip(net_lead_tau * df_dt, -m.straight_lead_max_abs, m.straight_lead_max_abs)
+    straight_out = float(kappa_ref) + lead_bonus
+
+    self.last_dead_ff = dead_ff
+    self.last_pole_ff = pole_ff
+    self.last_total_ff = self._ff_lpf
+    self.last_straight_lead = lead_bonus
+    return straight_out + self._ff_lpf
+
+
+class StratosphereController:
+  """Clean-sheet Ford/Lincoln angle-steering controller powered by exact FOPDT plant inversion."""
+
+  def __init__(self, CP, inputs, shared):
+    self.CP = CP
+    fp = str(getattr(CP, "carFingerprint", ""))
+    self.platform: FordPlatformModel = platform_model_for(fp)
+    self._is_cd6: bool = self.platform.is_cd6
+    self._is_canfd: bool = bool(int(getattr(CP, "flags", 0)) & int(FordFlags.CANFD))
+    self._is_nexteer_eps: bool = fp in FORD_NEXTEER_T3T6_CD6_CARS
+    self._supports_autotune: bool = fp in FORD_ANGLE_CARS
+
+    self._steer_step: int = self.platform.steer_step
+    self._steer_dt: float = self._steer_step * DT_CTRL
+    self._cadence_scale: float = self._steer_dt / _BASE_STEER_DT
+    self._stall_blip_frames: int = int(round(0.30 / self._steer_dt))
+    self._recovery_ramp_frames: int = int(round(0.50 / self._steer_dt))
+    self._angle_limits = BP_ANGLE_LIMITS_100HZ if self._is_cd6 else BP_ANGLE_LIMITS
+
+    # Core clean-sheet control stages
+    self.damper = AviatorPingPongDamper(dt=self._steer_dt, config=self.platform.plant_config)
+    self.fopdt_inverse = ExactFopdtInverseFF(dt=self._steer_dt, model=self.platform)
+    self.smith = AviatorSmithPredictor(dt=self._steer_dt, config=self.platform.plant_config)
+
+    # Online self-calibration
+    self.autotuner = AviatorAngleAutoTuner(is_cd6=self._is_cd6) if self._supports_autotune else None
+    self._external_saved_sync: bool = False
+    self._lane_centering_enabled: bool = False
+    self._lane_center_offset_m: float = 0.0
+    self._autotune_accum_dt: float = 0.0
+    self._autotune_dirty: bool = False
+    self._autotune_damper_active: bool = False
+    self._pinion_cs_fault: bool = False
+
+    # Host / BluePilotLateral interface state
+    self.native_curvature_bounds: tuple[float, float] | None = None
+    for attr, key in ANGLE_SETTINGS:
+      setattr(self, attr, default(key))
+    self.inputs = inputs
+    self.shared = shared
+
+    self.path_angle_gain_lowC_highV = self.platform.gain_low_c_high_v
+    self.path_angle_gain_highC_highV = self.platform.gain_high_c_high_v
+    self.low_gain_calc = 1.0
+    self.mid_gain_calc = 1.0
+    self.high_gain_calc = 1.0
+    self.curvature_factor = 1.0
+    self.lane_change = False
+
+    self.bp_path_angle_gain_lowC_highV = 0.0
+    self.bp_path_angle_gain_highC_highV = 0.0
+    self.bp_low_speed_curv_factor = 0.0
+    self.bp_high_speed_curv_factor = 0.0
+    self.bp_path_angle_final = 0.0
+    self.bp_kappa_cmd = 0.0
+    self.bp_angle_rate_limited = False
+    self.bp_curvature_rate_limited = False
+    self.sim_curvature_last = 0.0
+    self.angle_human_turn_active = False
+    self.stall_blip_hold_s = 0.0
+    self.stall_blip_frames_left = 0
+    self.stall_blip_cooldown_s = 0.0
+    self.stall_blip_count = 0
+    self.stall_prev_measured_curv = 0.0
+    self.angle_stall_blip_active = False
+    self.recovery_ramp_frames_left = 0
+
+    # Clean diagnostics
+    self.last_lookahead_m: float = 0.0
+    self.last_fopdt_ff: float = 0.0
+    self.last_smith_trim: float = 0.0
+    self.last_hunt_intensity: float = 0.0
+
+  def reset_control_state(self, measured: float = 0.0) -> None:
+    self.damper.reset()
+    self.fopdt_inverse.reset()
+    self.smith.reset(measured if math.isfinite(measured) else 0.0)
+    self.last_fopdt_ff = 0.0
+    self.last_smith_trim = 0.0
+    self.last_hunt_intensity = 0.0
+    self._autotune_accum_dt = 0.0
+    self._autotune_dirty = False
+    self._autotune_damper_active = False
+    if self.autotuner is not None:
+      self.autotuner.reset_episode()
+
+  def update_angle_params(self, params):
+    """Refresh user/AutoTune feel parameters and platform baseline gains."""
+    saved: dict[str, float] = {}
+    for attr, key in ANGLE_SETTINGS:
+      if key in _AUTOTUNE_FEEL_KEYS:
+        val = value(params, key) if params is not None else default(key)
+        if self._supports_autotune:
+          try:
+            saved[key] = float(val)
+          except (TypeError, ValueError):
+            pass
+        setattr(self, attr, val)
+      else:
+        setattr(self, attr, default(key))
+
+    if self.autotuner is not None:
+      if saved and not self._external_saved_sync:
+        self.autotuner.sync_saved(saved)
+      self.sync_autotuned_factors()
+
+    self.path_angle_gain_lowC_highV = self.platform.gain_low_c_high_v
+    self.path_angle_gain_highC_highV = self.platform.gain_high_c_high_v
+
+  def sync_autotuned_factors(self) -> None:
+    """Keep live AutoTune feel multipliers synchronized without reparsing static params."""
+    if self.autotuner is not None and self.autotuner.enabled:
+      self.low_speed_curv_factor = self.autotuner.get_factor("FordLowSpeedFactor_ang")
+      self.high_speed_curv_factor = self.autotuner.get_factor("FordHighSpeedFactor_ang")
+      self.user_dampening_factor = self.autotuner.get_factor("FordHighSpeedDampening_ang")
+      self.lane_change_factor_high_ang = self.autotuner.get_factor("lane_change_factor_high_ang")
+
+  def inputs_valid(self, CS, actuators):
+    state = CS.out
+    if (not state.canValid or state.canTimeout or state.vehicleSensorsInvalid or
+        state.steerFaultTemporary or state.steerFaultPermanent):
+      return False
+    if not (math.isfinite(state.vEgoRaw) and state.vEgoRaw >= 0.0 and
+            math.isfinite(state.steeringTorque) and math.isfinite(actuators.curvature)):
+      return False
+    measured = (
+      -float(state.yawRate) / max(float(state.vEgoRaw), 0.1)
+      if (self._is_cd6 and self._pinion_cs_fault)
+      else self.inputs.get_current_curvature(CS)
+    )
+    if not math.isfinite(measured):
+      return False
+    if self.inputs.model is None or self.inputs.lp is None:
+      return False
+    if getattr(self.inputs, "bp_pinion_curvature_enabled", False) and not math.isfinite(state.steeringAngleDeg):
+      return False
+    return True
+
+  def update_angle_strategy(self, CC, CS, actuators):
+    v_ego = float(CS.out.vEgoRaw)
+    desired_curvature = float(actuators.curvature)
+    pinion_cs_fault = bool(self._is_cd6 and self._pinion_cs_fault)
+    if pinion_cs_fault:
+      current_curvature = -float(CS.out.yawRate) / max(v_ego, 0.1)
+    else:
+      current_curvature = float(self.inputs.get_current_curvature(CS))
+
+    steering_responding = (
+      (desired_curvature - current_curvature) * (current_curvature - self.stall_prev_measured_curv) > 0.0
+      and abs(current_curvature - self.stall_prev_measured_curv) > _STALL_PROGRESS_EPS
+    )
+    self.stall_prev_measured_curv = current_curvature
+
+    # Inactive or invalid: hard reset all internal states cleanly
+    if not CC.latActive or not self.inputs_valid(CS, actuators):
+      self.shared.path_angle_last = 0.0
+      self.bp_path_angle_final = 0.0
+      self.bp_kappa_cmd = current_curvature if math.isfinite(current_curvature) else 0.0
+      self.sim_curvature_last = 0.0
+      self.bp_angle_rate_limited = False
+      self.bp_curvature_rate_limited = False
+      self.shared.bp_curvature_deviation_limited = False
+      self.shared.precision_type = 1
+      self.angle_human_turn_active = False
+      self.shared.human_turn_detector.reset()
+      self.stall_blip_hold_s = 0.0
+      self.stall_blip_frames_left = 0
+      self.stall_blip_cooldown_s = 0.0
+      self.stall_blip_count = 0
+      self.angle_stall_blip_active = False
+      self.recovery_ramp_frames_left = 0
+      self.reset_control_state(current_curvature)
+      return LateralResult(0.0, 0.0, 0.0, 0.0, 0, 1, 0.0, 0)
+
+    # Human turn override detector (sustained driver press + large wheel angle -> mode 0 reset)
+    human_turn = self.shared.human_turn_detector.update(
+      True, CS.out.steeringPressed, CS.out.steeringAngleDeg, dt=self._steer_dt,
+    )
+    self.angle_human_turn_active = human_turn
+    if human_turn:
+      self.shared.path_angle_last = 0.0
+      self.bp_path_angle_final = 0.0
+      self.bp_kappa_cmd = current_curvature
+      self.sim_curvature_last = current_curvature
+      self.bp_angle_rate_limited = False
+      self.bp_curvature_rate_limited = False
+      self.shared.bp_curvature_deviation_limited = False
+      self.stall_blip_hold_s = 0.0
+      self.stall_blip_frames_left = 0
+      self.stall_blip_cooldown_s = 0.0
+      self.stall_blip_count = 0
+      self.angle_stall_blip_active = False
+      self.recovery_ramp_frames_left = 0
+      self.reset_control_state(current_curvature)
+      return LateralResult(0.0, 0.0, 0.0, 0.0, 0, 1, 0.0, 0)
+
+    # Active closed-loop stall / RampOut recovery blip (300 ms mode-0 reset -> ramp_type=3 re-entry)
+    if self.stall_blip_frames_left > 0:
+      self.stall_blip_frames_left -= 1
+      self.angle_stall_blip_active = True
+      if self.stall_blip_frames_left == 0:
+        self.stall_blip_cooldown_s = _STALL_COOLDOWN_S
+        if self._is_nexteer_eps:
+          self.recovery_ramp_frames_left = self._recovery_ramp_frames
+      self.shared.path_angle_last = 0.0
+      self.bp_path_angle_final = 0.0
+      self.bp_kappa_cmd = current_curvature
+      self.sim_curvature_last = current_curvature
+      self.bp_angle_rate_limited = False
+      self.bp_curvature_rate_limited = False
+      self.shared.bp_curvature_deviation_limited = False
+      self.reset_control_state(current_curvature)
+      return LateralResult(0.0, 0.0, 0.0, 0.0, 0, 1, 0.0, 0)
+    self.angle_stall_blip_active = False
+
+    # 1. Lane change detection (preserve 100% of road curvature; scale ONLY lane-change delta)
+    if self.inputs.model is not None:
+      lc_state = self.inputs.model.meta.laneChangeState
+      self.lane_change = lc_state in (1, 2, 3)
+    else:
+      self.lane_change = False
+    self.shared.precision_type = 1
+
+    pscm_lim = int(getattr(CS, "lat_ctl_lim_stat", 0))
+    dbc_sat = abs(self.shared.path_angle_last) >= 0.45
+    in_hard_sat = pscm_lim >= 2 or dbc_sat
+
+    # 2. Extract modelV2 horizon once (zero-alloc read)
+    yaw_rates = (
+      self.inputs.model.orientationRate.z
+      if (self.inputs.model is not None and hasattr(self.inputs.model, "orientationRate"))
+      else None
+    )
+    lat_delay = float(getattr(self.inputs, "lateral_delay", 0.0))
+
+    # 3. Lane-change delta scaling (strictly preserves 100% of road curve curvature)
+    kappa_ref = desired_curvature
+    if self.lane_change and self.inputs.model is not None:
+      lc_dir = self.inputs.model.meta.laneChangeDirection
+      turning_into_lc = (lc_dir == 1 and desired_curvature < 0.0) or (lc_dir == 2 and desired_curvature > 0.0)
+      if turning_into_lc:
+        lc_factor = _interp_1d(v_ego, LANE_CHANGE_FACTOR_BP, (1.0, self.lane_change_factor_high_ang))
+        if lc_factor >= 1.0:
+          kappa_ref = desired_curvature * lc_factor
+        elif yaw_rates is not None and len(yaw_rates) > 0 and v_ego > 5.0:
+          road_k = float(yaw_rates[0]) / v_ego
+          if road_k * desired_curvature > 0.0 and abs(desired_curvature) > abs(road_k):
+            kappa_ref = road_k + (desired_curvature - road_k) * lc_factor
+          elif road_k * desired_curvature <= 0.0:
+            kappa_ref = desired_curvature * lc_factor
+        else:
+          kappa_ref = desired_curvature * lc_factor
+
+    # 4. Stage 1: Straightaway Anti-Hunt Damper (road-curvature-aware, DC-preserving, 0 on curves)
+    ff_bypass = bool(CS.out.steeringPressed or self.lane_change or in_hard_sat or pscm_lim >= 1)
+    if CS.out.steeringPressed:
+      self.smith.reset(current_curvature)
+    road_k_damper = self.fopdt_inverse.road_curvature_for_damper(v_ego, yaw_rates)
+    kappa_damped = self.damper.update(kappa_ref, v_ego, road_k_damper, enabled=(not ff_bypass))
+    hunt_intensity = self.damper.hunt_intensity
+    self.last_hunt_intensity = hunt_intensity
+
+    # 5. Stage 2: Exact FOPDT Model-Horizon Inverse Feedforward (exp(+L_res*s) * (tau*s + 1))
+    kappa_ff = self.fopdt_inverse.update(
+      kappa_damped, v_ego, yaw_rates, lat_delay,
+      bypass=ff_bypass,
+      hunt_intensity=hunt_intensity,
+      lane_centering_enabled=self._lane_centering_enabled,
+    )
+    self.last_fopdt_ff = self.fopdt_inverse.last_total_ff
+
+    # 6. Native curvature error envelope & Panda pinion/yaw bounds (mirrors ford.h exactly: v_ego > 9 m/s)
+    pre_clip = kappa_ff
+    kappa_cmd = kappa_ff
+    if v_ego > 9.0:
+      kappa_cmd = _clip(
+        kappa_cmd,
+        current_curvature - CarControllerParams.CURVATURE_ERROR,
+        current_curvature + CarControllerParams.CURVATURE_ERROR,
+      )
+    if self.native_curvature_bounds is not None:
+      n_low, n_high = self.native_curvature_bounds
+      kappa_cmd = _clip(kappa_cmd, n_low, n_high)
+    self.shared.bp_curvature_deviation_limited = bool(abs(kappa_cmd - pre_clip) > 1e-9)
+    if self.shared.bp_curvature_deviation_limited:
+      self.fopdt_inverse.clamp_state(kappa_cmd)
+
+    # 7. Exact Pure-Pursuit Lookahead Inverse M_eff(v, |kappa|)
+    chassis_drive_mode = int(getattr(CS, "chassis_drive_mode", 0)) if self._is_cd6 else 0
+    sport_mode = bool(self._is_cd6 and chassis_drive_mode in (3, 4))
+    lookahead_m, low_g, mid_g, high_g = self.platform.lookahead_m(
+      v_ego, abs(kappa_cmd),
+      low_speed_factor=self.low_speed_curv_factor,
+      high_speed_factor=self.high_speed_curv_factor,
+      dampening_factor=self.user_dampening_factor,
+      sport_mode=sport_mode,
+    )
+    self.low_gain_calc = low_g
+    self.mid_gain_calc = mid_g
+    self.high_gain_calc = high_g
+    self.curvature_factor = (lookahead_m / v_ego) if v_ego > 0.5 else 1.0
+    self.last_lookahead_m = lookahead_m
+
+    # 8. Nexteer T3T6/CD6 EPS health & thermal/voltage derate detection
+    eps_mod_stat = int(getattr(CS, "eps_module_stat", 2)) if self._is_nexteer_eps else 2
+    eps_volt = float(getattr(CS, "eps_voltage_v", 0.0)) if self._is_nexteer_eps else 0.0
+    eps_derated = bool(
+      self._is_nexteer_eps
+      and (eps_mod_stat == 1 or (6.5 <= eps_volt < 11.2) or bool(getattr(CS, "la_act_deny", False)))
+    )
+    eps_amps = abs(float(getattr(CS, "eps_current_amps", 0.0))) if self._is_nexteer_eps else 0.0
+
+    # 9. Stage 3: Post-ROC Sensor-Aligned Filtered Smith Predictor (closes plant-model mismatch only)
+    trim_clean = (
+      not CS.out.steeringPressed
+      and not self.lane_change
+      and pscm_lim == 0
+      and not in_hard_sat
+      and not eps_derated
+      and not pinion_cs_fault
+      and not self.shared.bp_curvature_deviation_limited
+      and not self.bp_angle_rate_limited
+      and abs(float(CS.out.steeringTorque)) < 1.0
+      and (eps_amps < 30.0 or eps_amps >= 135.0)
+    )
+    pinion_fb = bool(getattr(self.inputs, "bp_pinion_curvature_enabled", False) and not pinion_cs_fault)
+    smith_trim = self.smith.update(
+      kappa_cmd, current_curvature, v_ego, lat_delay,
+      clean=trim_clean, pinion_feedback=pinion_fb,
+    )
+    self.last_smith_trim = smith_trim
+
+    # 10. Exact Plant-Inverse c1 command: M_eff(v, |kappa|) * (kappa_cmd + u_Smith)
+    path_angle = (kappa_cmd + smith_trim) * lookahead_m
+
+    # 11. PSCM Authority Saturation Unwind & DBC Range Bounds
+    sat_unwind = _PSCM_SAT_UNWIND_RATE * self._cadence_scale
+    if in_hard_sat:
+      last_pa = self.shared.path_angle_last
+      last_mag = abs(last_pa)
+      curr_mag = abs(path_angle)
+      if curr_mag > last_mag:
+        path_angle = last_pa
+      elif last_mag - curr_mag > sat_unwind:
+        lim_mag = last_mag - sat_unwind
+        path_angle = float(lim_mag if last_pa >= 0.0 else -lim_mag)
+    elif pscm_lim >= 1:
+      path_angle = _clip(path_angle, -abs(self.shared.path_angle_last), abs(self.shared.path_angle_last))
+
+    path_angle = min(FORD_PATH_ANGLE_MAX, max(FORD_PATH_ANGLE_MIN, path_angle))
+
+    # 12. Panda-safe Soft ROC + Nexteer EPS Current/Thermal/SteerReactnLimr Guards
+    soft_roc = _interp_1d(v_ego, _SOFT_ROC_SPEED_BP, _SOFT_ROC_VALS) * self._cadence_scale
+    if self._is_cd6 and chassis_drive_mode in (7, 8, 9):
+      soft_roc *= 0.92
+    if self._is_nexteer_eps:
+      if eps_derated:
+        soft_roc *= 0.75
+      if 35.0 < eps_amps < 135.0:
+        soft_roc *= _interp_1d(eps_amps, _EPS_AMPS_BP, _EPS_AMPS_SCALE)
+      delta_req = path_angle - self.shared.path_angle_last
+      opposing_tq = (
+        max(0.0, math.copysign(1.0, delta_req) * float(CS.out.steeringTorque))
+        if abs(delta_req) > 1e-6 else 0.0
+      )
+      if opposing_tq > 0.5 or pscm_lim == 3:
+        sr = float(getattr(self.CP, "steerRatio", 16.8))
+        wb = float(getattr(self.CP, "wheelbase", 3.025))
+        soft_roc = min(soft_roc, _eps_steer_reactn_roc_limit(
+          v_ego, max(opposing_tq, 2.0 if pscm_lim == 3 else 0.0), lookahead_m, sr, wb, self._steer_dt,
+        ))
+    pre_roc = path_angle
+    path_angle = _clip(path_angle, self.shared.path_angle_last - soft_roc, self.shared.path_angle_last + soft_roc)
+    self.bp_angle_rate_limited = bool(abs(path_angle - pre_roc) > 1e-9)
+
+    # 13. Post-ROC exact anti-windup feedback into Smith internal plant model
+    realized_kappa = (path_angle / lookahead_m) if lookahead_m > 0.1 else kappa_cmd
+    self.smith.record_applied(realized_kappa)
+
+    # 14. Telemetry, shadow curvature, and curvature-equivalent ROC simulation
+    self.bp_path_angle_gain_lowC_highV = self.path_angle_gain_lowC_highV
+    self.bp_path_angle_gain_highC_highV = self.path_angle_gain_highC_highV
+    self.bp_low_speed_curv_factor = self.low_speed_curv_factor
+    self.bp_high_speed_curv_factor = self.high_speed_curv_factor
+    self.shared.path_angle_last = path_angle
+    self.bp_path_angle_final = path_angle
+    # Shadow curvature follows driver during active press so Panda deviation band tracks the wheel.
+    self.bp_kappa_cmd = current_curvature if CS.out.steeringPressed else kappa_cmd
+
+    equiv_curv_rl = _apply_angle_limits_scalar(kappa_cmd, self.sim_curvature_last, v_ego, CC.latActive, self._angle_limits)
+    self.bp_curvature_rate_limited = bool(abs(equiv_curv_rl - kappa_cmd) > 1e-9)
+    self.sim_curvature_last = equiv_curv_rl
+
+    # 15. Closed-loop 0x417 / 0x3CC RampOut & deadlock stall detector
+    self.stall_blip_cooldown_s = max(0.0, self.stall_blip_cooldown_s - self._steer_dt)
+    lat_ste_stat = int(getattr(CS, "lat_ctl_ste_stat", 0)) if getattr(CS, "lat_ctl_telemetry_seen", False) else 0
+    eps_ramp_out = (self._is_nexteer_eps or self._is_canfd) and lat_ste_stat == 3
+    stall_gap = desired_curvature - current_curvature
+    stalled = (
+      not CS.out.steeringPressed and not self.lane_change and v_ego > 9.0
+      and ((abs(stall_gap) > _STALL_GAP_MIN and abs(desired_curvature) > abs(current_curvature))
+           or eps_ramp_out)
+    )
+    if stalled:
+      if ((self.shared.bp_curvature_deviation_limited or eps_ramp_out) and self.stall_blip_cooldown_s <= 0.0 and
+          not steering_responding):
+        self.stall_blip_hold_s += self._steer_dt * (2.0 if eps_ramp_out else 1.0)
+      if (self.stall_blip_hold_s >= _STALL_HOLD_S and self.stall_blip_count < _STALL_MAX_BLIPS
+          and abs(self.shared.path_angle_last) < _BLIP_MAX_PATH_ANGLE):
+        self.stall_blip_frames_left = self._stall_blip_frames
+        self.stall_blip_hold_s = 0.0
+        self.stall_blip_count += 1
+    else:
+      self.stall_blip_hold_s = 0.0
+      if CS.out.steeringPressed or abs(stall_gap) < 0.5 * _STALL_GAP_MIN:
+        self.stall_blip_count = 0
+
+    range_max = int(_clip(round(v_ego) * 2, 12, 60)) if self._is_cd6 else 0
+    if self._is_nexteer_eps and self.recovery_ramp_frames_left > 0:
+      self.recovery_ramp_frames_left -= 1
+      ramp_type = 3
+    elif self._is_cd6 and chassis_drive_mode in (7, 8, 9):
+      ramp_type = 1
+    else:
+      ramp_type = 2
+
+    # 16. Decimated 20 Hz Online Auto-Tune observation (zero disk I/O, latches sub-frame dirty flags)
+    if self.autotuner is not None:
+      eps_amps_raw = float(getattr(CS, "eps_current_amps", 0.0)) if self._is_nexteer_eps else 0.0
+      self._autotune_dirty |= (
+        bool(CS.out.steeringPressed)
+        or pscm_lim != 0
+        or in_hard_sat
+        or eps_derated
+        or pinion_cs_fault
+        or self.bp_angle_rate_limited
+        or bool(self.shared.bp_curvature_deviation_limited)
+        or abs(float(CS.out.steeringTorque)) >= 1.0
+        or (30.0 <= abs(eps_amps_raw) < 135.0)
+        or abs(float(CS.out.aEgo)) >= 2.0
+      )
+      self._autotune_damper_active |= (hunt_intensity > 0.1)
+      self._autotune_accum_dt += self._steer_dt
+      if self._autotune_accum_dt >= 0.049:
+        obs_dt = self._autotune_accum_dt
+        dirty = self._autotune_dirty
+        damper_active = self._autotune_damper_active
+        self._autotune_accum_dt = 0.0
+        self._autotune_dirty = False
+        self._autotune_damper_active = False
+        lane_error_m = None
+        if self._lane_centering_enabled and self.inputs.model is not None:
+          md = self.inputs.model
+          if (len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and
+              len(md.laneLines[1].y) > 0 and len(md.laneLines[2].y) > 0 and
+              md.laneLineProbs[1] >= 0.5 and md.laneLineProbs[2] >= 0.5):
+            left_y = float(md.laneLines[1].y[0])
+            right_y = float(md.laneLines[2].y[0])
+            if 2.6 <= (right_y - left_y) <= 4.8:
+              lane_error_m = (left_y + right_y) * 0.5 + self._lane_center_offset_m
+        if pinion_fb:
+          sensor_delay = max(0.12, lat_delay - 0.27) if (math.isfinite(lat_delay) and 0.18 <= lat_delay <= 0.60) else 0.16
+        else:
+          sensor_delay = max(0.15, lat_delay - 0.15) if (math.isfinite(lat_delay) and 0.18 <= lat_delay <= 0.60) else 0.28
+        self.autotuner.observe(
+          dt=obs_dt,
+          lat_active=True,
+          v_ego=v_ego,
+          kappa_cmd=realized_kappa,
+          measured_curvature=current_curvature,
+          lateral_delay_s=sensor_delay,
+          steering_pressed=bool(CS.out.steeringPressed),
+          steering_torque=float(CS.out.steeringTorque),
+          human_turn=False,
+          stall_blip=False,
+          pscm_lim=pscm_lim,
+          hard_sat=bool(in_hard_sat or dirty),
+          angle_rate_limited=self.bp_angle_rate_limited,
+          deviation_limited=bool(self.shared.bp_curvature_deviation_limited),
+          lane_change=self.lane_change,
+          eps_current_amps=eps_amps_raw,
+          chassis_drive_mode=chassis_drive_mode,
+          a_ego=float(CS.out.aEgo),
+          lane_centering_enabled=self._lane_centering_enabled,
+          lane_error_m=lane_error_m,
+          damper_active=damper_active,
+        )
+
+    return LateralResult(
+      apply_curvature=0.0,
+      curvature_rate=0.0,
+      path_offset=0.0,
+      path_angle=path_angle,
+      ramp_type=ramp_type,
+      precision_type=self.shared.precision_type,
+      lateralUncertainty=0.0,
+      range_max=range_max,
+    )

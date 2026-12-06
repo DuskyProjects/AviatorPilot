@@ -68,6 +68,8 @@ def apply_ford_standstill_breakaway_gas(
   gas_pressed: bool,
   fcw_active: bool,
   lead_one=None,
+  lead_two=None,
+  radar_valid: bool = True,
   accel_max: float = CarControllerParams.ACCEL_MAX,
 ) -> tuple[float, float]:
   """Break Ford 10-speed ICE ABS standstill Auto-Hold promptly once launch is decisively commanded.
@@ -75,27 +77,38 @@ def apply_ford_standstill_breakaway_gas(
   On Ford CD6 / 10-speed ICE platforms, ABS holds VehStop_D_Stat == 1 at 0.0 mph for ~1.0-1.2 s
   while AccPrpl_A_Rq ramps slowly across +0.4..+1.8 m/s^2. Applying a bounded standstill-only
   breakaway floor releases the hydraulic hold promptly and immediately hands back to native
-  actuators.accel the tick VehStop_D_Stat clears.
+  actuators.accel the tick VehStop_D_Stat clears. Fails closed if radarState is stale/unavailable
+  or a close/stopped lead is detected.
   """
   if (car_fingerprint not in FORD_10SPEED_ICE_CARS or not long_active or stopping or not standstill or
-      brake_pressed or gas_pressed or fcw_active or not math.isfinite(raw_accel) or raw_accel < 0.30):
+      brake_pressed or gas_pressed or fcw_active or not radar_valid or
+      not math.isfinite(raw_accel) or raw_accel < 0.30):
     return float(gas), float(accel)
   if lead_one is not None:
     d_rel = float(lead_one[0])
-    if not math.isfinite(d_rel) or d_rel < 3.5:
+    v_lead = float(lead_one[2]) if len(lead_one) >= 3 else 0.0
+    if not math.isfinite(d_rel) or d_rel < 3.5 or (math.isfinite(v_lead) and v_lead < 0.3 and d_rel < 5.5):
+      return float(gas), float(accel)
+  if lead_two is not None:
+    d_rel2 = float(lead_two[0])
+    if not math.isfinite(d_rel2) or d_rel2 < 3.5:
       return float(gas), float(accel)
   breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 0.90], [1.35, 1.85])))
-  return float(max(gas, breakaway)), float(max(accel, breakaway))
+  # Lift gas to breakaway while keeping accel just above zero (+0.05) to release ABS hold cleanly
+  # without poisoning self.accel to +1.85 m/s^2 if immediate braking follows on the next frame.
+  return float(max(gas, breakaway)), float(max(accel, 0.05))
 
 
 def apply_ford_ice_rpm_shift_guard(gas: float, engine_rpm: float, v_ego: float, car_fingerprint: str) -> float:
-  """Prevent Ford ICE automatic transmissions from hanging in a low gear near redline under OP long.
+  """Prevent Ford 10-speed ICE automatic transmissions from hanging in a low gear near redline under OP long.
 
   Below ~49 mph (22 m/s), normal shifts complete well below 3,200 RPM. If engine RPM climbs past
   3,500 RPM under positive ACC propulsion demand, smoothly taper AccPrpl_A_Rq toward 0.25 m/s^2 by
   4,200 RPM so the PCM/TCM always receives a clean torque-lift upshift opportunity.
+  Ignores > 8,500 RPM DBC fault sentinels (0x1FFF = 16,382 RPM) and non-10-speed/hybrid/EV platforms.
   """
-  if car_fingerprint in FORD_EV_CARS or gas <= 0.25 or v_ego >= 22.0 or not math.isfinite(engine_rpm):
+  if (car_fingerprint not in FORD_10SPEED_ICE_CARS or gas <= 0.25 or v_ego >= 22.0 or
+      not math.isfinite(engine_rpm) or engine_rpm > 8500.0):
     return float(gas)
   if engine_rpm <= 3500.0:
     return float(gas)
@@ -105,12 +118,16 @@ def apply_ford_ice_rpm_shift_guard(gas: float, engine_rpm: float, v_ego: float, 
 
 def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: float, car_fingerprint: str,
                           *, stopping: bool, standstill: bool, fcw: bool) -> tuple[float, float]:
+  if fcw:
+    return float(accel), float(gas)
   mild_braking = (
-    -1.0 < gas < 0.0 and v_ego >= 5.0 and not (stopping or standstill or fcw)
+    -1.0 < gas < 0.0 and v_ego >= 5.0 and not (stopping or standstill)
   )
   if mild_braking:
     accel = max(accel, min(accel_last, 0.0) - 2.0 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL)
     gas = accel
+  elif accel < 0.0:
+    accel = max(accel, min(accel_last, 0.0) - 3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL)
   else:
     accel = max(accel, accel_last - 3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL)
   return float(accel), float(gas)
@@ -283,13 +300,15 @@ class CarController(CarControllerBase):
       gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, accel_max))
       if CC.longActive:
         gas = apply_ford_ice_rpm_shift_guard(gas, getattr(CS, "engine_rpm", 0.0), CS.out.vEgo, self.CP.carFingerprint)
-        lead_one = getattr(self.bluepilot_inputs, "lead_one", None) if self.bluepilot_inputs is not None else None
+        radar_valid = bool(getattr(self.bluepilot_inputs, "radar_valid", False)) if self.bluepilot_inputs is not None else False
+        lead_one = getattr(self.bluepilot_inputs, "lead_one", None) if radar_valid else None
+        lead_two = getattr(self.bluepilot_inputs, "lead_two", None) if radar_valid else None
         gas, accel = apply_ford_standstill_breakaway_gas(
           gas, accel, float(actuators.accel), self.CP.carFingerprint,
           long_active=bool(CC.longActive), stopping=stopping, standstill=bool(CS.out.standstill),
           brake_pressed=bool(CS.out.brakePressed), gas_pressed=bool(CS.out.gasPressed),
           fcw_active=bool(fcw_alert or CS.out.stockFcw or CS.out.stockAeb),
-          lead_one=lead_one, accel_max=accel_max,
+          lead_one=lead_one, lead_two=lead_two, radar_valid=radar_valid, accel_max=accel_max,
         )
 
       # Both gas and accel are in m/s^2, accel is used solely for braking
@@ -298,7 +317,7 @@ class CarController(CarControllerBase):
 
       # PCM applies pitch compensation to gas/accel, but we need to compensate for the brake/pre-charge bits
       accel_due_to_pitch = 0.0
-      if len(CC.orientationNED) == 3:
+      if len(CC.orientationNED) == 3 and math.isfinite(CC.orientationNED[1]):
         accel_due_to_pitch = math.sin(CC.orientationNED[1]) * ACCELERATION_DUE_TO_GRAVITY
 
       accel_pitch_compensated = accel + accel_due_to_pitch
@@ -319,7 +338,8 @@ class CarController(CarControllerBase):
           self.bp_accel_last = accel
         elif self.bp_speed_allow and lead is not None:
           d_rel, v_rel, v_lead = lead
-          if v_lead * 2.23694 > 20.0 and d_rel > 0.0:
+          if (math.isfinite(d_rel) and math.isfinite(v_rel) and math.isfinite(v_lead) and
+              v_lead * 2.23694 > 20.0 and d_rel > 0.0):
             headway_s = d_rel / max(CS.out.vEgo, 0.5)
             ttc_s = (d_rel / -v_rel) if v_rel < 0.0 else 60.0
             if v_rel < -0.1 and headway_s < 1.5 and gas > 0.0:
@@ -382,7 +402,7 @@ class CarController(CarControllerBase):
         elif accel_pitch_compensated < 0.0:
           self.brake_request = True
         self.precharge_request = self.brake_request
-        acc_stopping = stopping
+        acc_stopping = stopping and (CS.out.standstill or CS.out.vEgo < 0.3)
 
       # TODO: look into using the actuators packet to send the desired speed
       can_sends.append(fordcan.create_acc_msg(

@@ -181,10 +181,14 @@ class ForceStopRuntime:
                     drive_id < int(sm.recv_time[name] * 1e9) <= now_ns and
                     0 <= now_ns - int(sm.recv_time[name] * 1e9) <= SOURCE_AGE_NS for name in services)
       car, control, state, model = (sm[name] for name in ('carState', 'carControl', 'selfdriveState', 'modelV2'))
+      gas_override_handoff = bool(
+        state.enabled and not car.brakePressed and
+        (car.gasPressed or self.policy.override_until_ns > now_ns)
+      )
       if ((not self.enabled and not takeoff_enabled) or (takeoff_enabled and not self.takeoff_preferences_valid) or
           not identity[1] or any(identity[2:]) or drive_id <= 0 or not current or
           not car.canValid or car.canTimeout or
-          (not (control.longActive or control.latActive) and not (state.enabled and car.gasPressed and not car.brakePressed)) or
+          (not (control.longActive or control.latActive) and not gas_override_handoff) or
           sm['controlsState'].forceDecel or (traffic_mode is not False and not self.policy.forcing) or
           not 0 < model.timestampEof <= now_boot_ns or now_boot_ns - model.timestampEof > SOURCE_AGE_NS):
         self.reset()

@@ -51,6 +51,7 @@ _F32_0_01_KPH_TO_MS = np.float32(0.01 / 3.6)
 
 if TYPE_CHECKING:
   from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+  from openpilot.starpilot.car.ford.stratosphere_controller import StratosphereController
 
 
 STARTUP_KEYS = ("FordPrefSteerAngleCurvature",)
@@ -254,6 +255,8 @@ class BluePilotInputs:
     self._latest_saved_factors: dict[str, float] = {}
     self._legacy_heal_checked = False
     self.lead_one: tuple[float, float, float] | None = None
+    self.lead_two: tuple[float, float, float] | None = None
+    self.radar_valid: bool = False
     self.sm = messaging.SubMaster(["modelV2", "vehicleParameters", "lateralDelay", "radarState"])
     self.frames = 0
     self.settings = []
@@ -397,12 +400,19 @@ class BluePilotInputs:
     self.frames += 1
 
     updated = getattr(self.sm, "updated", None)
-    if updated is None or updated.get("radarState", False):
-      if self.sm.seen.get("radarState", False):
-        lead = self.sm["radarState"].leadOne
-        self.lead_one = (float(lead.dRel), float(lead.vRel), float(lead.vLead)) if lead.present else None
-      else:
-        self.lead_one = None
+    radar_seen = bool(self.sm.seen.get("radarState", False))
+    radar_alive = bool(self.sm.alive.get("radarState", True)) if hasattr(self.sm, "alive") else True
+    radar_valid_map = bool(self.sm.valid.get("radarState", True)) if hasattr(self.sm, "valid") else True
+    self.radar_valid = bool(radar_seen and radar_alive and radar_valid_map)
+    if not self.radar_valid:
+      self.lead_one = None
+      self.lead_two = None
+    elif updated is None or updated.get("radarState", False):
+      rs = self.sm["radarState"]
+      lead = getattr(rs, "leadOne", None)
+      self.lead_one = (float(lead.dRel), float(lead.vRel), float(lead.vLead)) if (lead is not None and lead.present) else None
+      lead2 = getattr(rs, "leadTwo", None)
+      self.lead_two = (float(lead2.dRel), float(lead2.vRel), float(lead2.vLead)) if (lead2 is not None and lead2.present) else None
     inputs_updated = True if updated is None else bool(
       updated["modelV2"] or updated["vehicleParameters"] or updated["lateralDelay"]
     )
@@ -516,8 +526,15 @@ class FordBluePilotController(BluePilotLateral):
         FrameInputs.Param(p.key, str(mode).encode()) if p.key == "FordPrefLateralControl" else p
         for p in frame_inputs.params])
     if selected != self.starpilot_selected:
-      from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
-      self.angle = (StarPilotFordController if selected else LateralAngleExt)(self.CP, self.inputs, self.shared)
+      if selected:
+        if is_ford_angle_car(self.CP):
+          from openpilot.starpilot.car.ford.stratosphere_controller import StratosphereController
+          self.angle = StratosphereController(self.CP, self.inputs, self.shared)
+        else:
+          from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+          self.angle = StarPilotFordController(self.CP, self.inputs, self.shared)
+      else:
+        self.angle = LateralAngleExt(self.CP, self.inputs, self.shared)
       self.angle.bp_kappa_cmd = self.last_measured_curvature
       self.shared.human_turn_detector.reset()
       self.starpilot_controller = self.angle if selected else None
@@ -608,15 +625,15 @@ class FordBluePilotController(BluePilotLateral):
     dirty = self._bp_autotune_dirty
     self._bp_autotune_accum_dt = 0.0
     self._bp_autotune_dirty = False
-    self._bad_pinion_cs_count = 0
-    self._pinion_cs_fault = False
     md = self.inputs.model
     lane_change = bool(md is not None and md.meta.laneChangeState in (1, 2, 3))
     lc_enabled = bool(getattr(self.inputs_source, "lane_centering_enabled", False))
     lc_offset = float(getattr(self.inputs_source, "lane_center_offset_m", 0.0))
     lane_error_m = None
     if lc_enabled and md is not None:
-      if len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and md.laneLineProbs[1] >= 0.5 and md.laneLineProbs[2] >= 0.5:
+      if (len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and
+          len(md.laneLines[1].y) > 0 and len(md.laneLines[2].y) > 0 and
+          md.laneLineProbs[1] >= 0.5 and md.laneLineProbs[2] >= 0.5):
         left_y = float(md.laneLines[1].y[0])
         right_y = float(md.laneLines[2].y[0])
         width = right_y - left_y
@@ -624,9 +641,9 @@ class FordBluePilotController(BluePilotLateral):
           lane_error_m = (left_y + right_y) * 0.5 + lc_offset
     raw_lat_delay = float(getattr(self.inputs, "lateral_delay", 0.0))
     if bool(getattr(self.inputs, "bp_pinion_curvature_enabled", False)):
-      sensor_delay = max(0.12, raw_lat_delay - 0.27) if (math.isfinite(raw_lat_delay) and 0.25 <= raw_lat_delay <= 0.60) else 0.16
+      sensor_delay = max(0.12, raw_lat_delay - 0.27) if (math.isfinite(raw_lat_delay) and 0.18 <= raw_lat_delay <= 0.60) else 0.16
     else:
-      sensor_delay = max(0.15, raw_lat_delay - 0.15) if (math.isfinite(raw_lat_delay) and 0.25 <= raw_lat_delay <= 0.60) else 0.28
+      sensor_delay = max(0.15, raw_lat_delay - 0.15) if (math.isfinite(raw_lat_delay) and 0.18 <= raw_lat_delay <= 0.60) else 0.28
     tuner.observe(
       dt=obs_dt,
       lat_active=True,
@@ -659,9 +676,9 @@ class FordBluePilotController(BluePilotLateral):
           write_ford_slippery_mode(slippery, now_ns)
         self._slippery_mode_sent = slippery
         self._slippery_mode_sent_ns = now_ns
-    # Active Nexteer 0x07E pinion checksum guard (MM531A): fall back cleanly to yaw curvature
-    # after >=3 consecutive bad checksum frames while pinion curvature mode is active.
-    if self.inputs.bp_pinion_curvature_enabled and not bool(getattr(CS, "pinion_checksum_valid", True)):
+    # Active Nexteer 0x07E pinion checksum guard (CD6 MM531A only, matching Panda ford_bp_100hz):
+    # fall back cleanly to yaw curvature after >=3 consecutive bad checksum frames while pinion mode is active.
+    if self._is_cd6 and self.inputs.bp_pinion_curvature_enabled and not bool(getattr(CS, "pinion_checksum_valid", True)):
       self._bad_pinion_cs_count = min(self._bad_pinion_cs_count + 1, 10)
     else:
       self._bad_pinion_cs_count = 0
@@ -673,7 +690,7 @@ class FordBluePilotController(BluePilotLateral):
     self.last_measured_curvature = measured if math.isfinite(measured) else 0.0
     self.lateral_active = bool(CC.latActive)
     if self.starpilot_selected:
-      angle = cast("StarPilotFordController", self.angle)
+      angle = cast("StratosphereController | StarPilotFordController", self.angle)
       angle._pinion_cs_fault = self._pinion_cs_fault
       if not self.starpilot_frame_valid or not angle.inputs_valid(CS, actuators):
         CC = structs.CarControl.new_message(latActive=False)

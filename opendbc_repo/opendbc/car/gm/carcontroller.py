@@ -705,8 +705,12 @@ class CarController(CarControllerBase):
         apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.params)
         if is_t1xx_eps:
           eps_step_lim = gm_eps_slew_limit(CS.out.vEgo, self.params.STEER_STEP)
-          apply_torque = int(np.clip(apply_torque, self.apply_torque_last - eps_step_lim,
-                                     self.apply_torque_last + eps_step_lim))
+          # Only cap torque magnitude growth away from zero; never restrict downward release
+          # below Panda's STEER_DELTA_DOWN (15) above 90.5 mph.
+          if apply_torque > self.apply_torque_last and apply_torque > 0:
+            apply_torque = min(apply_torque, max(0, self.apply_torque_last) + eps_step_lim)
+          elif apply_torque < self.apply_torque_last and apply_torque < 0:
+            apply_torque = max(apply_torque, min(0, self.apply_torque_last) - eps_step_lim)
       else:
         apply_torque = 0
 

@@ -366,7 +366,8 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
       brake_pressed=False, gas_pressed=False, fcw_active=False, lead_one=None,
     )
     self.assertGreaterEqual(g, 1.45)
-    self.assertEqual(g, a)
+    # Keep accel bounded at the planner request (never poison self.accel with breakaway gas)
+    self.assertAlmostEqual(a, 0.48, places=4)
     # Immediately hands back to native accel once VehStop clears (standstill=False)
     g2, a2 = apply_ford_standstill_breakaway_gas(
       0.48, 0.48, 0.48, CAR.LINCOLN_AVIATOR_MK2,

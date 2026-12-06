@@ -81,6 +81,16 @@ def steering_learning(started: bool, params: Params, CP: car.CarParams) -> bool:
   if CP.steerControlType == car.CarParams.SteerControlType.angle:
     return False  # FLM only learns torque-steering vehicles; angle cars use their native controller learner.
   if not started:
+    if not CP.carFingerprint:
+      try:
+        from openpilot.starpilot.car_params_cache import get_cache
+        cached = get_cache(params, "CarParamsPersistent")
+        if cached is not None:
+          with car.CarParams.from_bytes(cached) as persisted:
+            if persisted.steerControlType == car.CarParams.SteerControlType.angle:
+              return False
+      except Exception:
+        pass
     return True  # Parked route analysis; current preference is checked before any tune write.
   from openpilot.starpilot.lateral.learning_preferences import read_preference
 

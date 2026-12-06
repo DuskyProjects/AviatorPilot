@@ -45,6 +45,11 @@ def distance_target(speed, acceleration, distance, delay, *, existing_brake=Fals
     realized_accel = max(acceleration, -speed / delay)
   remaining = distance - speed * delay - .5 * realized_accel * delay**2 - STOP_RESERVE_M
   future_speed = speed + realized_accel * delay
+  if existing_brake and speed > 0.05 and future_speed <= 0.:
+    # Existing brake deceleration will already bring speed to zero within the actuator delay;
+    # hold gentle kinematic braking instead of returning 0.0 m/s^2 (release -> re-slam oscillation).
+    kinematic = -speed**2 / (2 * max(distance - STOP_RESERVE_M, .01))
+    return max(MIN_ACCEL, min(-0.4, kinematic))
   return max(MIN_ACCEL, -future_speed**2 / (2 * max(remaining, .01)))
 
 

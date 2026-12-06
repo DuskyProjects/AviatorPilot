@@ -64,9 +64,12 @@ class LaneCenteringHost:
   REQUIRED = ('carState', 'selfdriveState', 'modelV2', 'vehicleParameters')
   FREQUENCY_CHECKED = ('carState', 'modelV2', 'vehicleParameters')
 
-  def __init__(self, params, *, settings_reader=None, mount_reader: CachedMountOffsetReader | None = None, cp=None):
+  def __init__(self, params, *, settings_reader=None, strength_pref_reader=None,
+               mount_reader: CachedMountOffsetReader | None = None, cp=None):
     self.params = params
     self.settings_reader = settings_reader
+    self._strength_pref_reader = strength_pref_reader
+    self._fingerprint = str(getattr(cp, 'carFingerprint', '')) if cp is not None else ''
     self._mount_reader = mount_reader if mount_reader is not None else CachedMountOffsetReader()
     self.settings = LaneCenteringSettings()
     self.last_refresh_ns: int | None = None
@@ -102,18 +105,21 @@ class LaneCenteringHost:
         self.settings = settings
         self.last_refresh_ns = now_ns
     elif self.last_refresh_ns is None or now_ns < self.last_refresh_ns or now_ns - self.last_refresh_ns >= self.REFRESH_NS:
-      mount_offset = self._mount_reader.read().effective_camera_y_offset_m
+      mount_offset = self._mount_reader.read(fingerprint=self._fingerprint or None).effective_camera_y_offset_m
       self.settings = read_settings(self.params, mount_offset_m=mount_offset)
       self.last_refresh_ns = now_ns
     if (self._strength_tuner is not None and
         (self._strength_sync_ns is None or now_ns < self._strength_sync_ns or now_ns - self._strength_sync_ns >= self.REFRESH_NS)):
       self._strength_sync_ns = now_ns
-      raw_str, raw_ok = read_saved(self.params, KEY_LANE_STRENGTH, 16)
-      safe_raw, safe_ok = read_saved(self.params, 'SafeMode', 8)
-      off_raw, off_ok = read_saved(self.params, 'ForceAutoTuneOff', 8)
-      auto_ok = bool(safe_ok and safe_raw in (None, b'0') and off_ok and off_raw in (None, b'0'))
+      if self._strength_pref_reader is not None:
+        raw_str, raw_ok, auto_ok = self._strength_pref_reader()
+      else:
+        raw_str, raw_ok = read_saved(self.params, KEY_LANE_STRENGTH, 16)
+        safe_raw, safe_ok = read_saved(self.params, 'SafeMode', 8)
+        off_raw, off_ok = read_saved(self.params, 'ForceAutoTuneOff', 8)
+        auto_ok = bool(safe_ok and safe_raw in (None, b'0') and off_ok and off_raw in (None, b'0'))
       self._strength_tuner.set_enabled(auto_ok)
-      self._strength_tuner.sync_saved(self.settings.strength, raw_str if raw_ok else None)
+      self._strength_tuner.sync_saved(self.settings.strength, raw_str if raw_ok else None, raw_readable=raw_ok)
       if auto_ok:
         self._strength_tuner.maybe_persist_async(self.params)
     if not self.settings.enabled:
@@ -156,7 +162,9 @@ class LaneCenteringHost:
           md = sm['modelV2']
           lc_state = int(getattr(md.meta.laneChangeState, 'raw', md.meta.laneChangeState))
           lane_err = None
-          if len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and md.laneLineProbs[1] >= 0.5 and md.laneLineProbs[2] >= 0.5:
+          if (len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and
+              len(md.laneLines[1].y) > 0 and len(md.laneLines[2].y) > 0 and
+              md.laneLineProbs[1] >= 0.5 and md.laneLineProbs[2] >= 0.5):
             ly = float(md.laneLines[1].y[0])
             ry = float(md.laneLines[2].y[0])
             if 2.6 <= (ry - ly) <= 4.8:
@@ -164,20 +172,23 @@ class LaneCenteringHost:
           desired_k = 0.0
           if len(md.orientationRate.z) > 0 and float(cs.vEgo) > 1.0:
             desired_k = float(md.orientationRate.z[0]) / float(cs.vEgo)
-          live_s = self._strength_tuner.observe(
+          self._strength_tuner.observe(
             dt=obs_dt,
             lat_active=True,
             lane_centering_enabled=settings.enabled,
             v_ego=float(cs.vEgo),
             desired_curvature=desired_k,
             steering_pressed=bool(cs.steeringPressed),
-            lane_change=(lc_state != 0),
+            lane_change=(lc_state != 0 or bool(cs.leftBlinker or cs.rightBlinker)),
             lane_error_m=lane_err,
           )
-          if abs(live_s - settings.strength) > 1e-6:
-            settings = LaneCenteringSettings(
-              settings.enabled, settings.offset_m, settings.e2e_authority, settings.pause_on_signal, live_s,
-            )
+        # Apply live auto-tuned strength on EVERY 100 Hz tick (not just 20 Hz observe ticks)
+        # to eliminate 20 Hz square-wave strength pulsing between live_s and saved strength.
+        live_s = self._strength_tuner.live
+        if abs(live_s - settings.strength) > 1e-6:
+          settings = LaneCenteringSettings(
+            settings.enabled, settings.offset_m, settings.e2e_authority, settings.pause_on_signal, live_s,
+          )
     return LaneCenteringRequest(mode, settings, dt, discontinuity)
 
   def _unhealthy_reason(self, sm) -> str:

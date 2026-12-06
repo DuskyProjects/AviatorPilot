@@ -101,6 +101,7 @@ class UniversalLaneStrengthAutoTuner:
     self._last_raw: bytes | None = None
     self._last_update_t: float = -1e9
     self._last_persist_t: float = -1e9
+    self._persist_retry_after_t: float = -1e9
     self._manual_grace_until: float = -1e9
     self._pending_write: float | None = None
     self._last_reason: str = ""
@@ -148,13 +149,13 @@ class UniversalLaneStrengthAutoTuner:
       self._engaged_s = 0.0
       self._clear_detectors()
 
-  def sync_saved(self, saved_strength: float, raw_bytes: bytes | None = None) -> None:
+  def sync_saved(self, saved_strength: float, raw_bytes: bytes | None = None, *, raw_readable: bool = False) -> None:
     """Sync from disk snapshot; detect external Galaxy edits immediately and grant 60 s grace."""
     if not math.isfinite(saved_strength) or not (STRENGTH_UI_MIN <= saved_strength <= STRENGTH_UI_MAX):
       return
     val = round(float(saved_strength), 4)
     with self._lock:
-      if raw_bytes is not None:
+      if raw_readable or raw_bytes is not None:
         self._last_raw = raw_bytes
       if abs(val - self._known_disk) > 1e-6 and (self._pending_write is None or abs(val - self._pending_write) > 1e-6):
         self._target = val
@@ -277,6 +278,8 @@ class UniversalLaneStrengthAutoTuner:
     with self._lock:
       if not self._enabled or self._pending_write is None or self._persist_inflight:
         return None
+      if self._t < self._persist_retry_after_t:
+        return None
       if self._last_persist_t >= 0 and (self._t - self._last_persist_t) < PERSIST_INTERVAL_S:
         return None
       if abs(self._pending_write - self._known_disk) <= 1e-6:
@@ -326,8 +329,12 @@ class UniversalLaneStrengthAutoTuner:
         )
         if result.committed and result.verified:
           self.mark_persisted(new_val, raw_new)
+        else:
+          with self._lock:
+            self._persist_retry_after_t = self._t + 30.0
       except Exception:
-        pass
+        with self._lock:
+          self._persist_retry_after_t = self._t + 30.0
       finally:
         with self._lock:
           self._persist_inflight = False

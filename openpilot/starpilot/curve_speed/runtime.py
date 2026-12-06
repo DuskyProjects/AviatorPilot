@@ -43,6 +43,7 @@ class Frame:
   following_lead: bool | None = None
   map_profile: CurveProfile | None = None
   map_speed_cap_mps: float | None = None
+  map_speed_cap_scaled: bool = False
   weather_reduction: float = 0.0
 
 
@@ -287,6 +288,8 @@ class Runtime:
       self.was_controlling = False
       self.glow = False
       self.was_long_active = frame.long_active
+      self.was_gas = frame.gas_pressed
+      self.was_brake = frame.brake_pressed
       return self._result(None, None, 0.0, 'invalid_numeric_input', False, now)
     try:
       weather = self.weather_reduction if finite_number(self.weather_reduction) and 0 <= self.weather_reduction <= 0.5 else 0.0
@@ -305,7 +308,8 @@ class Runtime:
           except (ValueError, OverflowError):
             pass
         if frame.map_speed_cap_mps is not None and finite_number(frame.map_speed_cap_mps) and frame.map_speed_cap_mps > 0:
-          scaled_cap = float(frame.map_speed_cap_mps) * math.sqrt(comfort_scale * (1.0 - weather))
+          scaled_cap = (float(frame.map_speed_cap_mps) if frame.map_speed_cap_scaled
+                        else float(frame.map_speed_cap_mps) * math.sqrt(comfort_scale * (1.0 - weather)))
           cap_mps = min(float(frame.cruise_mps), max(MIN_SPEED, scaled_cap))
           if cap_mps < envelope.speed_mps:
             envelope = Envelope(cap_mps, 0.0)
@@ -317,13 +321,15 @@ class Runtime:
       self.was_controlling = False
       self.glow = False
       self.was_long_active = frame.long_active
+      self.was_gas = frame.gas_pressed
+      self.was_brake = frame.brake_pressed
       return self._result(None, None, 0.0, 'invalid_profile', False, now)
     candidate = envelope.speed_mps
     measured_accel = abs(frame.measured_curvature) * frame.ego_mps**2
     in_curve = measured_accel >= IN_CURVE_ACCEL
     accel_press = self._event(event, frame)
     gas_edge = frame.gas_pressed and not self.was_gas
-    gas_override = gas_edge and previous_target is not None and previous_target < frame.ego_mps - 0.5
+    gas_override = gas_edge and (self.was_controlling or (previous_target is not None and previous_target < frame.ego_mps - 0.5))
     brake_edge = frame.brake_pressed and not self.was_brake
     long_drop = self.was_long_active and not frame.long_active
     feedback_allowed = self.enabled and self.document_valid and frame.system_longitudinal

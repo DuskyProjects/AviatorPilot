@@ -269,8 +269,20 @@ class MountGeometryLearner:
     self._rls_y = 0.0
     self._rls_dy = 0.0
 
+    self._last_saved_mtime_ns = -1
     self._geometry = load_geometry(self.path, fingerprint=fingerprint or None, vin=vin or None)
     self._restore_rls()
+    try:
+      st = self.path.stat()
+      self._last_saved_mtime_ns = st.st_mtime_ns
+      raw = json.loads(self.path.read_text(encoding='utf-8'))
+      if type(raw) is dict:
+        fp_mismatch = bool(self.fingerprint and raw.get('fingerprint') not in ('', self.fingerprint))
+        vin_mismatch = bool(self.vin and raw.get('vin') not in ('', self.vin))
+        if fp_mismatch or vin_mismatch:
+          self._dirty = True
+    except (OSError, ValueError, TypeError):
+      self._last_saved_mtime_ns = -1
 
   def _restore_rls(self) -> None:
     try:
@@ -546,28 +558,59 @@ class MountGeometryLearner:
     }
 
   def maybe_save(self, *, now_s: float | None = None, force: bool = False) -> bool:
+    # Detect external deletion or reset (e.g., Galaxy reset_saved_geometry) before writing
+    # so a running radard process never resurrects cleared calibration on disk.
+    if self._last_saved_mtime_ns != -1:
+      try:
+        ext_changed = (self.path.stat().st_mtime_ns != self._last_saved_mtime_ns)
+      except OSError:
+        ext_changed = True
+      if ext_changed:
+        with self._save_lock:
+          saving = self._saving
+        if not saving:
+          self.reset()
+          self._dirty = False
+          self._last_saved_mtime_ns = -1
+          return False
     if not self._dirty:
       return False
     t = time.monotonic() if now_s is None else now_s
     if not force and (t - self._last_save_s) < SAVE_MIN_INTERVAL_S:
       return False
     payload = self._serialize()
-    self._dirty = False
-    self._last_save_s = t
     if not self._async_save:
-      return _atomic_write_json(self.path, payload)
+      self._dirty = False
+      if _atomic_write_json(self.path, payload):
+        self._last_save_s = t
+        try:
+          self._last_saved_mtime_ns = self.path.stat().st_mtime_ns
+        except OSError:
+          pass
+        return True
+      self._dirty = True
+      return False
     with self._save_lock:
       if self._saving:
-        self._dirty = True
         return False
       self._saving = True
+    self._dirty = False
+    self._last_save_s = t
 
     def _worker() -> None:
+      ok = False
       try:
-        _atomic_write_json(self.path, payload)
+        ok = _atomic_write_json(self.path, payload)
+        if ok:
+          try:
+            self._last_saved_mtime_ns = self.path.stat().st_mtime_ns
+          except OSError:
+            pass
       finally:
         with self._save_lock:
           self._saving = False
+          if not ok:
+            self._dirty = True
 
     threading.Thread(target=_worker, name='mount-geometry-save', daemon=True).start()
     return True

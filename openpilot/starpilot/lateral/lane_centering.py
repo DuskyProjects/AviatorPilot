@@ -478,12 +478,6 @@ class LaneCenteringController:
   def _result(self, base: float, reason: str) -> LaneCenteringResult:
     if self._correction != 0.:
       source = self._clearance_observation
-      if source is not None:
-        curb_guarded = _limit_curb_push(source.model, base, self._correction, source.speed_mps, self._tracker.side)
-        if curb_guarded != self._correction:
-          self._position_trim *= abs(curb_guarded / self._correction)
-          self._correction = curb_guarded
-          reason = 'clearance_limited'
       if self._body is not None and self._correction != 0.:
         measured = _finite_number(source.measured_curvature) if source is not None else None
         delay = _finite_number(source.lateral_delay_s) if source is not None else None
@@ -501,6 +495,10 @@ class LaneCenteringController:
     self._position_trim = 0.0
     self._position_age = 0.0
     self._command_history.clear()
+    self._pingpong_side = 0
+    self._pingpong_reversals.clear()
+    self._pingpong_curve_s = 0.0
+    self._pingpong_intensity = 0.0
     self._correction *= math.exp(-dt / RELEASE_TAU)
     if abs(self._correction) < 1e-12:
       self._correction = 0.0
@@ -632,8 +630,16 @@ class LaneCenteringController:
                           if stamp <= self._position_clock - delay), None)
           tracking_error = ((clip_scalar(measured, min(delayed), max(delayed)) - measured) * speed * speed
                             if delayed is not None else None)
-          hunt = (self._update_pingpong_intensity(position_error, speed, base, dt)
-                  if (self._highway_center_damping <= 0.0 and self._tracker.side is None) else 0.0)
+          if self._highway_center_damping <= 0.0 and self._tracker.side is None:
+            hunt = self._update_pingpong_intensity(position_error, speed, base, dt)
+          else:
+            if self._pingpong_intensity > 0.0:
+              self._pingpong_intensity *= math.exp(-dt / max(PINGPONG_DECAY_TAU_S, 1e-3))
+              if self._pingpong_intensity < 1e-4:
+                self._pingpong_intensity = 0.0
+            self._pingpong_side = 0
+            self._pingpong_reversals.clear()
+            hunt = 0.0
           if (hunt <= 0.2 and self._position_age >= POSITION_ACQUIRE_SECONDS and tracking_error is not None and
               (error * tracking_error <= 0. or abs(tracking_error) <= POSITION_TRACKING_ERROR)):
             limit = MAX_CORRECTION * speed * speed
@@ -662,11 +668,13 @@ class LaneCenteringController:
       self._position_trim = 0.
       self._position_age = 0.
     curb_allowed = _limit_curb_push(observation.model, base, target, speed, self._tracker.side)
+    curb_limited = False
     if curb_allowed != target and target != 0.:
       self._position_trim *= abs(curb_allowed / target)
       target = curb_allowed
+      curb_limited = True
     step = (target - self._correction) * (1.0 - math.exp(-dt / ACQUIRE_TAU))
     max_step = MAX_CORRECTION_JERK * dt / speed / speed
     self._correction += clip_scalar(step, -max_step, max_step)
     self._correction = clip_scalar(self._correction, -MAX_CORRECTION, MAX_CORRECTION)
-    return self._result(base, "qualified")
+    return self._result(base, "clearance_limited" if curb_limited else "qualified")

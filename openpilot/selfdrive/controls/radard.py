@@ -404,7 +404,14 @@ class RadarD:
       # Prefer bias-free pinion/IMU-calibrated yaw rate over raw CAN cs.yawRate (some vehicles
       # have a ~0.01 rad/s CAN yaw zero-offset that would reject straight roads and skew learning).
       yaw_rate = float(cs.yawRate)
-      if 'controlsState' in sm.seen and sm.seen['controlsState']:
+      sm_alive = getattr(sm, 'alive', None)
+      sm_valid = getattr(sm, 'valid', None)
+      cs_state_ok = (
+        'controlsState' in sm.seen and sm.seen['controlsState']
+        and (sm_alive is None or sm_alive.get('controlsState', True))
+        and (sm_valid is None or sm_valid.get('controlsState', True))
+      )
+      if cs_state_ok:
         curv = float(sm['controlsState'].curvature)
         if math.isfinite(curv) and math.isfinite(cs.vEgo):
           yaw_rate = -curv * float(cs.vEgo)
@@ -415,7 +422,7 @@ class RadarD:
         ml = md.leadsV3[0]
         if l1.present and l1.radar and len(ml.x) > 0 and len(ml.y) > 0:
           track = self.tracks.get(int(l1.radarTrackId))
-          raw_y = track.raw_yRel if track is not None else float(l1.yRel)
+          raw_y = getattr(track, 'raw_yRel', track.yRel) if track is not None else float(l1.yRel)
           learner.observe_radar_vision_lead(
             v_ego=float(cs.vEgo),
             steering_angle_deg=float(cs.steeringAngleDeg),
@@ -430,7 +437,12 @@ class RadarD:
             brake_pressed=bool(cs.brakePressed),
             now_s=time.monotonic(),
           )
-      if 'carControl' in sm.seen and sm.seen['carControl'] and len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and len(md.laneLineStds) >= 3:
+      cc_ok = (
+        'carControl' in sm.seen and sm.seen['carControl']
+        and (sm_alive is None or sm_alive.get('carControl', True))
+        and (sm_valid is None or sm_valid.get('carControl', True))
+      )
+      if cc_ok and len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and len(md.laneLineStds) >= 3:
         ll = md.laneLines[1]
         rl = md.laneLines[2]
         if len(ll.y) > 0 and len(rl.y) > 0:

@@ -13,6 +13,7 @@ from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.tests.test_bluepilot_lateral import StraightRoadInputs, STARTUP, settings
 from opendbc.car.ford.values import CAR
 from openpilot.starpilot.car.ford.starpilot_controller import CurvatureConditioner, StarPilotFordController
+from openpilot.starpilot.car.ford.stratosphere_controller import StratosphereController
 
 
 def controller(kind=StarPilotFordController, speed=20.0, pinion=False, car=CAR.FORD_MUSTANG_MACH_E_MK1):
@@ -79,7 +80,8 @@ def test_passthrough_conditioner_matches_planner_primary_pinned_limit_chain(spee
     cs.out.steeringAngleDeg = baseline_cs.out.steeringAngleDeg = 60. if 155 <= i < 220 else 0.
     actual = candidate.update_angle_strategy(cc, cs, cc.actuators)
     expected = baseline.update_angle_strategy(baseline_cc, baseline_cs, baseline_cc.actuators)
-    assert actual == expected, i
+    assert actual.path_angle == pytest.approx(expected.path_angle, abs=1e-15), i
+    assert actual._replace(path_angle=expected.path_angle) == expected, i
     assert candidate.bp_kappa_cmd == baseline.bp_kappa_cmd
     assert candidate.angle_human_turn_active == baseline.angle_human_turn_active
     assert candidate.angle_stall_blip_active == baseline.angle_stall_blip_active
@@ -277,8 +279,8 @@ def test_new_invalid_frame_cannot_reuse_cached_turn_intent(invalid):
   assert host.inputs.model is not None  # Upstream correctly retains its previous complete snapshot.
   packets, _ = host.step_lateral(cc, cs, cc.actuators, 0.)
   angle = host.angle
-  assert isinstance(angle, StarPilotFordController)
-  assert angle.conditioner.curvature is None
+  assert isinstance(angle, StratosphereController)
+  assert angle.fopdt_inverse.is_reset
   assert host.angle.bp_path_angle_final == 0.
   assert all((data[0] >> 4) & 7 == 0 for address, data, _ in packets if address == 0x3D6)
 

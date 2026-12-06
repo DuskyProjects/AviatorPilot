@@ -1,0 +1,173 @@
+"""Unit tests for the clean-sheet Ford/Lincoln StratosphereController (exact FOPDT + Pure-Pursuit inverse)."""
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+import unittest
+
+from opendbc.bluepilot_lateral.core.carcontroller_ext import SharedLateralState
+from opendbc.bluepilot_lateral.host_types import MODEL_T_IDXS
+from opendbc.car import gen_empty_fingerprint, structs
+from opendbc.car.ford.interface import CarInterface
+from opendbc.car.ford.values import CAR, FORD_ANGLE_CARS, FORD_CD6_CARS
+from openpilot.starpilot.car.ford.stratosphere_controller import (
+  ExactFopdtInverseFF,
+  MODEL_CD6_100HZ,
+  StratosphereController,
+  platform_model_for,
+)
+
+
+def _make_model(yaw_rates, *, lc_state: int = 0, lc_dir: int = 0):
+  return SimpleNamespace(
+    meta=SimpleNamespace(laneChangeState=lc_state, laneChangeDirection=lc_dir),
+    orientationRate=SimpleNamespace(z=list(yaw_rates)),
+    position=SimpleNamespace(x=[float(i) for i in range(len(yaw_rates))]),
+    laneLines=[],
+    laneLineProbs=[],
+  )
+
+
+def _make_ctrl(car_fp: str, *, yaw_rates=None, delay: float = 0.43, pinion: bool = True,
+               measured_fn=None, lc_state: int = 0, lc_dir: int = 0):
+  cp = CarInterface.get_params(car_fp, gen_empty_fingerprint(), [], True, False, False)
+  yr = yaw_rates if yaw_rates is not None else [0.0] * len(MODEL_T_IDXS)
+  inputs = SimpleNamespace(
+    model=_make_model(yr, lc_state=lc_state, lc_dir=lc_dir),
+    lp=SimpleNamespace(steerRatio=cp.steerRatio, steeringAngleOffsetDeg=0.0),
+    lateral_delay=delay,
+    bp_pinion_curvature_enabled=pinion,
+    get_current_curvature=(measured_fn if measured_fn is not None else (lambda _cs: 0.0)),
+  )
+  return StratosphereController(cp, inputs, SharedLateralState())
+
+
+class TestStratosphereController(unittest.TestCase):
+  def test_all_15_angle_fords_platform_models_and_cadence(self):
+    for fp in FORD_ANGLE_CARS:
+      ctrl = _make_ctrl(fp)
+      if fp in FORD_CD6_CARS:
+        self.assertTrue(ctrl._is_cd6, str(fp))
+        self.assertEqual(ctrl._steer_step, 1, str(fp))
+        self.assertAlmostEqual(ctrl._steer_dt, 0.01, places=4)
+      else:
+        self.assertFalse(ctrl._is_cd6, str(fp))
+        self.assertEqual(ctrl._steer_step, 5, str(fp))
+        self.assertAlmostEqual(ctrl._steer_dt, 0.05, places=4)
+      self.assertIsNotNone(ctrl.autotuner, str(fp))
+      self.assertEqual(ctrl.autotuner._is_cd6, fp in FORD_CD6_CARS)
+
+  def test_exact_fopdt_inverse_leads_curve_entry_shapes_exit_and_calms_20hz_steps(self):
+    ff = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    v = 29.0
+    # 1. Calm on 20 Hz straightaway step (no overshoot spike)
+    zeros = [0.0] * len(MODEL_T_IDXS)
+    for _ in range(20):
+      ff.update(0.0, v, zeros, 0.43, lane_centering_enabled=True)
+    peak = max(ff.update(0.0002, v, zeros, 0.43, lane_centering_enabled=True) for _ in range(5))
+    self.assertGreater(peak, 0.00020)
+    self.assertLess(peak, 0.00048)
+
+    # 2. Curve entry ramp: positive dead-time + tau*dk/dt lead (ahead of current desired curvature!)
+    ff_ent = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    out_entry = 0.0
+    for step in range(30):
+      t = step * 0.01
+      k_now = 0.0020 * min(1.0, (t + 0.15) / 0.8)
+      yr = [0.0020 * min(1.0, (t + 0.15 + tt) / 0.8) * v for tt in MODEL_T_IDXS]
+      out_entry = ff_ent.update(k_now, v, yr, 0.43, lane_centering_enabled=True)
+    self.assertGreater(out_entry, k_now + 0.00010)
+    self.assertGreater(ff_ent.last_pole_ff, 0.00010)
+
+    # 3. Curve exit ramp: asymmetric exit magnitude < entry magnitude (prevents opposite-lane overshoot!)
+    ff_ext = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    for step in range(30):
+      t = step * 0.01
+      k_now = 0.0020 * max(0.0, 1.0 - t / 0.8)
+      yr = [0.0020 * max(0.0, 1.0 - (t + tt) / 0.8) * v for tt in MODEL_T_IDXS]
+      ff_ext.update(k_now, v, yr, 0.43, lane_centering_enabled=True)
+    self.assertLess(abs(ff_ext.last_pole_ff), abs(ff_ent.last_pole_ff) * 0.70)
+
+  def test_cd6_lookahead_and_uniform_dampening_isolation(self):
+    pm_cd6 = platform_model_for(CAR.LINCOLN_AVIATOR_MK2)
+    # Highway straight & curve decoded lookahead values
+    lk_str, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00025)
+    lk_crv, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00150)
+    self.assertAlmostEqual(lk_str, 26.42, delta=0.15)
+    self.assertAlmostEqual(lk_crv, 32.29, delta=0.15)
+    # Autobahn continuity (> 32 m/s)
+    lk_fast_str, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00020)
+    lk_fast_crv, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00150)
+    self.assertAlmostEqual(lk_fast_str / 38.0, 0.860, places=3)
+    self.assertAlmostEqual(lk_fast_crv / 38.0, 1.085, places=3)
+    # Highway dampening strictly isolated above 18.5 m/s on BOTH CD6 and non-CD6!
+    for fp in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_MK14, CAR.FORD_ESCAPE_MK4):
+      pm = platform_model_for(fp)
+      lk_city_1, _, _, _ = pm.lookahead_m(16.0, 0.0002, dampening_factor=1.00)
+      lk_city_d, _, _, _ = pm.lookahead_m(16.0, 0.0002, dampening_factor=0.70)
+      self.assertAlmostEqual(lk_city_1, lk_city_d, places=6, msg=f"Dampening bled into city on {fp}!")
+      lk_hwy_1, _, _, _ = pm.lookahead_m(29.5, 0.0002, dampening_factor=1.00)
+      lk_hwy_d, _, _, _ = pm.lookahead_m(29.5, 0.0002, dampening_factor=0.70)
+      self.assertAlmostEqual(lk_hwy_d, lk_hwy_1 * 0.70, places=3, msg=f"Highway dampening missing on {fp}!")
+
+  def test_opposing_torque_sign_lane_change_preservation_and_invalid_reset(self):
+    # 1. Opposing torque throttles ROC, helping torque does not
+    def run_tq(direction: float, tq: float) -> float:
+      ctrl = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2)
+      ctrl.autotuner = None
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc.actuators.curvature = direction * 0.0015
+      cs = SimpleNamespace(
+        out=structs.CarState.new_message(canValid=True, vEgo=28.0, vEgoRaw=28.0, steeringTorque=tq).as_reader(),
+        eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+        lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+      )
+      return abs(ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators).path_angle)
+
+    self.assertLess(run_tq(+1.0, +3.5), run_tq(+1.0, -3.5) * 0.85)
+    self.assertLess(run_tq(-1.0, -3.5), run_tq(-1.0, +3.5) * 0.85)
+
+    # 2. Curve lane change preserves 100% of road curve + precision=1
+    v = 27.0
+    ctrl_lc = _make_ctrl(
+      CAR.LINCOLN_AVIATOR_MK2,
+      yaw_rates=[0.0012 * v] * len(MODEL_T_IDXS),
+      measured_fn=lambda _cs: 0.0012,
+      lc_state=2, lc_dir=2,
+    )
+    ctrl_lc.lane_change_factor_high_ang = 0.85
+    cc_lc = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_lc.actuators.curvature = 0.0017
+    cs_lc = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+    )
+    res_lc = ctrl_lc.update_angle_strategy(cc_lc.as_reader(), cs_lc, cc_lc.as_reader().actuators)
+    self.assertEqual(res_lc.precision_type, 1)
+    self.assertGreater(ctrl_lc.bp_kappa_cmd, 0.00160)
+
+    # 3. Inactive frame cleanly resets FOPDT inverse & path_angle
+    cc_off = structs.CarControl.new_message(enabled=False, latActive=False)
+    res_off = ctrl_lc.update_angle_strategy(cc_off.as_reader(), cs_lc, cc_off.as_reader().actuators)
+    self.assertEqual(res_off.path_angle, 0.0)
+    self.assertTrue(ctrl_lc.fopdt_inverse.is_reset)
+
+  def test_autotune_accepts_fast_rack_delay_0p20s(self):
+    seen = []
+    ctrl = _make_ctrl(CAR.FORD_MUSTANG_MACH_E_MK1, delay=0.21, pinion=False)
+    ctrl.autotuner = SimpleNamespace(observe=lambda **kw: seen.append(kw["lateral_delay_s"]), enabled=False)
+    cc = structs.CarControl.new_message(enabled=True, latActive=True)
+    cs = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=25.0, vEgoRaw=25.0).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+      lat_ctl_telemetry_seen=False, lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+    self.assertTrue(seen)
+    # 0.21 s raw_lat_delay -> max(0.15, 0.21 - 0.15) = 0.15 (accepted, not rejected to 0.28 fallback!)
+    self.assertAlmostEqual(seen[-1], 0.15, places=3)
+
+
+if __name__ == "__main__":
+  unittest.main()

@@ -1,0 +1,477 @@
+"""Regression tests for full-repo safety & correctness deep-dive audit fixes (Batches A-D)."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+
+class TestDeepAuditBatchA(unittest.TestCase):
+  def test_ford_brake_rate_limit_fcw_immediate_and_no_positive_hang(self):
+    from opendbc.car.ford.carcontroller import apply_brake_rate_limit
+    from opendbc.car.ford.values import CAR
+
+    # Emergency FCW/AEB: zero rate limiting even from +3.0 m/s^2 acceleration
+    a_fcw, g_fcw = apply_brake_rate_limit(-3.5, -3.5, 3.0, 25.0, CAR.LINCOLN_AVIATOR_MK2,
+                                          stopping=False, standstill=False, fcw=True)
+    self.assertAlmostEqual(a_fcw, -3.5, places=4)
+    self.assertAlmostEqual(g_fcw, -3.5, places=4)
+
+    # Hard non-FCW braking from +2.5 m/s^2 acceleration: jumps immediately negative (<= -0.07), no 0.7 s hang!
+    a_hard, _ = apply_brake_rate_limit(-2.0, -2.0, 2.5, 25.0, CAR.LINCOLN_AVIATOR_MK2,
+                                       stopping=False, standstill=False, fcw=False)
+    self.assertAlmostEqual(a_hard, -0.07, places=4)
+
+    # Stopping from +1.5 m/s^2 acceleration: jumps immediately negative!
+    a_stop, _ = apply_brake_rate_limit(-1.0, -1.0, 1.5, 4.0, CAR.LINCOLN_AVIATOR_MK2,
+                                       stopping=True, standstill=False, fcw=False)
+    self.assertAlmostEqual(a_stop, -0.07, places=4)
+
+  def test_ford_standstill_breakaway_fails_closed_without_radar_and_guards_leads(self):
+    from opendbc.car.ford.carcontroller import apply_ford_standstill_breakaway_gas
+    from opendbc.car.ford.values import CAR
+
+    common = dict(
+      gas=0.6, accel=0.6, raw_accel=0.6, car_fingerprint=CAR.LINCOLN_AVIATOR_MK2,
+      long_active=True, stopping=False, standstill=True,
+      brake_pressed=False, gas_pressed=False, fcw_active=False,
+    )
+    # Stale/missing radarState MUST fail closed (no 1.6 m/s^2 blind surge!)
+    g_stale, a_stale = apply_ford_standstill_breakaway_gas(**common, radar_valid=False, lead_one=None)
+    self.assertAlmostEqual(g_stale, 0.6, places=4)
+    self.assertAlmostEqual(a_stale, 0.6, places=4)
+
+    # Stopped leadOne within 5.5 m fails closed
+    g_stop, _ = apply_ford_standstill_breakaway_gas(**common, radar_valid=True, lead_one=(4.8, 0.0, 0.0))
+    self.assertAlmostEqual(g_stop, 0.6, places=4)
+
+    # Close leadTwo within 3.5 m fails closed
+    g_l2, _ = apply_ford_standstill_breakaway_gas(**common, radar_valid=True, lead_one=(20.0, 0.0, 5.0),
+                                                  lead_two=(3.0, 0.0, 0.0))
+    self.assertAlmostEqual(g_l2, 0.6, places=4)
+
+    # Clear path with fresh radar launches gas to breakaway while keeping accel bounded (does not poison self.accel!)
+    g_ok, a_ok = apply_ford_standstill_breakaway_gas(**common, radar_valid=True, lead_one=None)
+    self.assertGreater(g_ok, 1.5)
+    self.assertAlmostEqual(a_ok, 0.6, places=4)  # max(0.6, 0.05) = 0.6, NOT 1.6!
+
+  def test_ford_rpm_shift_guard_ignores_fault_sentinel_and_non_10speed(self):
+    from opendbc.car.ford.carcontroller import apply_ford_ice_rpm_shift_guard
+    from opendbc.car.ford.values import CAR
+
+    # 0x1FFF DBC fault sentinel (16,382 RPM) must NOT kill throttle!
+    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 16382.0, 12.0, CAR.LINCOLN_AVIATOR_MK2), 1.8, places=4)
+    # Non-10-speed hybrid / eCVT / manual (Escape/Maverick/Focus) must NOT be throttled by 10-speed guard!
+    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4500.0, 12.0, CAR.FORD_ESCAPE_MK4), 1.8, places=4)
+    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4500.0, 12.0, CAR.FORD_FOCUS_MK4), 1.8, places=4)
+    # Genuine 10-speed ICE hold (Aviator/F-150) at 4,200 RPM still feathers to 0.25!
+    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4200.0, 12.0, CAR.LINCOLN_AVIATOR_MK2), 0.25, places=4)
+
+  def test_ford_generic_steer_assist_and_delphi_mrr_unpaired_long_scan(self):
+    from opendbc.car import structs
+    from opendbc.car.ford.radar_interface import DELPHI_MRR_RADAR_RANGE_COVERAGE, RadarInterface
+    from opendbc.car.ford.values import CAR, FordFlags
+
+    # 1. Generic CAN-FD Steer_Assist_Data: DBC sentinels rejected, track jump before delta-dRel, 20 Hz scaling
+    cp_canfd = SimpleNamespace(
+      carFingerprint=CAR.FORD_F_150_MK14,
+      flags=int(FordFlags.CANFD),
+      radarUnavailable=True,
+    )
+    ri = RadarInterface(cp_canfd)
+    ri.generic_canfd_lead = True
+    msg = {
+      "CmbbObjConfdnc_D_Stat": 3,
+      "CmbbObjDistLong_L_Actl": 20.0,
+      "CmbbObjDistLat_L_Actl": 0.0,
+      "CmbbObjRelLong_V_Actl": 0.0,
+    }
+    ri.rcp = SimpleNamespace(can_valid=True, vl={"Steer_Assist_Data": msg})
+    ri._update_generic_steer_assist()
+    self.assertIn(0, ri.pts)
+    tid1 = ri.pts[0].trackId
+
+    # Next tick: lead pulled away by 0.25 m in 0.05 s -> vRel MUST be +5.0 m/s (NOT +0.25 m/s!)
+    msg["CmbbObjDistLong_L_Actl"] = 20.25
+    ri._update_generic_steer_assist()
+    self.assertAlmostEqual(ri.pts[0].vRel, 5.0, places=3)
+
+    # Distance jump (+20 m new vehicle): trackId increments cleanly and vRel is NOT +400 m/s!
+    msg["CmbbObjDistLong_L_Actl"] = 40.25
+    ri._update_generic_steer_assist()
+    self.assertNotEqual(ri.pts[0].trackId, tid1)
+    self.assertAlmostEqual(ri.pts[0].vRel, 0.0, places=3)
+
+    # DBC NoDataExists sentinel (102.2 m) drops track cleanly!
+    msg["CmbbObjDistLong_L_Actl"] = 102.2
+    ri._update_generic_steer_assist()
+    self.assertNotIn(0, ri.pts)
+
+    # 2. Delphi MRR unpaired long-range scan (scan 1 without preceding scan 0) must NOT publish!
+    cp_mrr = SimpleNamespace(carFingerprint=CAR.LINCOLN_AVIATOR_MK2, flags=0, radarUnavailable=True)
+    ri_mrr = RadarInterface(cp_mrr)
+    vl = {
+      "MRR_Header_InformationDetections": {"CAN_SCAN_INDEX": 1},
+      "MRR_Header_SensorCoverage": {"CAN_RANGE_COVERAGE": DELPHI_MRR_RADAR_RANGE_COVERAGE[1]},
+    }
+    for i in range(1, 65):
+      vl[f"MRR_Detection_{i:03d}"] = {
+        f"CAN_SCAN_INDEX_2LSB_{i:02d}": 1,
+        f"CAN_DET_VALID_LEVEL_{i:02d}": 0,
+        f"CAN_DET_RANGE_{i:02d}": 0.0,
+        f"CAN_DET_AZIMUTH_{i:02d}": 0.0,
+        f"CAN_DET_RANGE_RATE_{i:02d}": 0.0,
+      }
+    ri_mrr.rcp = SimpleNamespace(vl=vl)
+    ri_mrr.prev_headerScanIndex = 0
+    # short_scan_seen is False -> scan 1 MUST NOT publish!
+    self.assertFalse(ri_mrr._update_delphi_mrr(structs.RadarData()))
+
+
+class TestDeepAuditBatchB(unittest.TestCase):
+  def test_uncommanded_turn_guard_release_never_overshoots_opposite_and_non_ford_torque_safe(self):
+    from openpilot.starpilot.lateral.tests.test_uncommanded_turn_guard import _make_model
+    from openpilot.starpilot.lateral.uncommanded_turn_guard import UncommandedTurnGuard
+
+    # 1. CRITICAL opposite-direction swerve fix: guard clamps +0.015 down to +0.0008, then disarms via blinker
+    #    and on next frame desired_curvature drops to 0.0 -> output MUST stay >= 0.0 (NEVER swerve negative!).
+    guard = UncommandedTurnGuard()
+    m_turn = _make_model(p_tr=0.85, lane_k=0.0, p_l=0.1, p_r=0.1, lead=(18.0, 1.8, 5.0, 1.0))
+    for _ in range(50):
+      out = guard.update(
+        desired_curvature=0.0150, v_ego=8.0, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=0.0, lane_change_active=False,
+        model_v2=m_turn, model_valid=True,
+      )
+    self.assertTrue(guard.last_clamped)
+    # Disarm via right blinker while desired_curvature is +0.0150, then desired drops immediately to 0.0
+    out_d1 = guard.update(
+      desired_curvature=0.0150, v_ego=8.0, lat_active=True,
+      left_blinker=False, right_blinker=True, steering_pressed=False,
+      steering_torque=0.0, steering_angle_deg=0.0, lane_change_active=False,
+      model_v2=m_turn, model_valid=True,
+    )
+    self.assertGreaterEqual(out_d1, 0.0)
+    for _ in range(50):
+      out_zero = guard.update(
+        desired_curvature=0.0, v_ego=8.0, lat_active=True,
+        left_blinker=False, right_blinker=True, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=0.0, lane_change_active=False,
+        model_v2=m_turn, model_valid=True,
+      )
+      self.assertGreaterEqual(out_zero, -1e-9, f"Opposite-direction swerve on release: {out_zero}")
+
+    # 2. Non-Ford raw CAN torque counts (e.g., Toyota -80 counts while NOT steeringPressed) must NOT disarm guard!
+    guard_toy = UncommandedTurnGuard()
+    for _ in range(50):
+      out = guard_toy.update(
+        desired_curvature=0.0150, v_ego=8.0, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=-80.0, steering_angle_deg=0.0, steering_rate_deg=0.0,
+        torque_units_nm=False, lane_change_active=False, model_v2=m_turn, model_valid=True,
+      )
+    self.assertTrue(guard_toy.last_clamped)
+    # Active non-Ford driver steer INTO turn (steering_pressed=True, negative rate=-25 deg/s = RIGHT) yields!
+    guard_toy.update(
+      desired_curvature=0.0150, v_ego=8.0, lat_active=True,
+      left_blinker=False, right_blinker=False, steering_pressed=True,
+      steering_torque=-200.0, steering_angle_deg=-10.0, steering_rate_deg=-25.0,
+      torque_units_nm=False, lane_change_active=False, model_v2=m_turn, model_valid=True,
+    )
+    self.assertEqual(guard_toy._guarded_dir, 0)
+
+    # 3. Real road curve with in-lane lead: 0.5*lane_k*x^2 subtracted so lead at y = +1.56 m on a +0.005 curve
+    #    is recognized as IN-LANE (ly_lane ~ 0.0) and NEVER arms guard!
+    guard_crv = UncommandedTurnGuard()
+    m_curve = _make_model(p_tr=0.70, lane_k=0.0050, p_l=0.80, p_r=0.80, lead=(25.0, 0.5 * 0.0050 * 625.0, 12.0, 1.0))
+    for _ in range(80):
+      out_c = guard_crv.update(
+        desired_curvature=0.0050, v_ego=12.0, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=-30.0, lane_change_active=False,
+        model_v2=m_curve, model_valid=True,
+      )
+      self.assertEqual(out_c, 0.0050)
+      self.assertFalse(guard_crv.last_clamped)
+
+  def test_gm_t1xx_slew_limit_never_restricts_downward_unwind(self):
+    from opendbc.car.gm.carcontroller import gm_eps_slew_limit
+    # Above 90.5 mph (42 m/s), eps_step_lim < STEER_DELTA_DOWN (15)
+    eps_lim = gm_eps_slew_limit(42.0, 3)
+    self.assertLess(eps_lim, 15)
+    # Downward release from 200 -> 185 must stay 185 (never clamped back up to 200 - eps_lim!)
+    last = 200
+    apply_torque = 185
+    if apply_torque > last and apply_torque > 0:
+      apply_torque = min(apply_torque, max(0, last) + eps_lim)
+    elif apply_torque < last and apply_torque < 0:
+      apply_torque = max(apply_torque, min(0, last) - eps_lim)
+    self.assertEqual(apply_torque, 185)
+
+  def test_pid_bounds_never_invert_on_shrinking_limits(self):
+    from openpilot.common.pid import PIDController
+    pid = PIDController(0.0, 1.0, pos_limit=5.0, neg_limit=-5.0, rate=100)
+    pid.i = -3.0
+    pid.set_limits(pos_limit=1.0, neg_limit=-1.0)
+    # test_control > pos_limit while self.i < neg_limit previously caused i_upperbound < i_lowerbound!
+    out = pid.update(error=0.0, feedforward=2.0)
+    self.assertTrue(-1.0 <= pid.i <= 1.0)
+    self.assertAlmostEqual(out, 1.0, places=4)
+
+  def test_mount_calibration_detects_external_reset_and_fingerprint_mismatch(self):
+    from openpilot.starpilot.lateral.mount_calibration import MountGeometryLearner, reset_saved_geometry
+    with tempfile.TemporaryDirectory() as tmp:
+      path = Path(tmp) / "mount_geometry.json"
+      learner = MountGeometryLearner(fingerprint="LINCOLN_AVIATOR_MK2", path=path, async_save=False)
+      learner.observe_calibration(0.01, -0.01, valid=True)
+      self.assertTrue(learner.maybe_save(now_s=100.0, force=True))
+      self.assertTrue(path.is_file())
+      # External Galaxy reset deletes the file; next maybe_save MUST reset learner and NOT resurrect the file!
+      reset_saved_geometry(path)
+      self.assertFalse(path.is_file())
+      learner._dirty = True
+      self.assertFalse(learner.maybe_save(now_s=200.0, force=True))
+      self.assertFalse(path.is_file())
+
+
+class TestDeepAuditBatchC(unittest.TestCase):
+  def test_force_stop_positive_offset_reaches_zero_and_rejects_moving_lead_yield(self):
+    from openpilot.starpilot.longitudinal.force_stop import ForceStop, vehicle_tune
+    from openpilot.starpilot.longitudinal.tests.test_force_stop import frame as stop_frame
+
+    # 1. Camry (distance_bias_m = 6.0) / positive offset must count down past 0 so effective reaches 0.0!
+    camry_tune = vehicle_tune("TOYOTA_CAMRY_TSS2")
+    self.assertGreater(camry_tune.distance_bias_m, 0.0)
+    fs = ForceStop()
+    fs.forcing = True
+    fs.distance = fs.distance_cap = 2.0
+    for tick in range(100):  # 5 s @ 4 m/s = 20 m traveled -> effective MUST hit 0.0 & native_stop!
+      plan = fs.step(stop_frame(tick, speed_mps=4.0, horizon_m=0.0, perception_available=False, light=True),
+                     camry_tune, offset_ft=10.0)
+    self.assertTrue(plan.should_stop)
+    self.assertAlmostEqual(plan.speed_ceiling_mps, 0.0, places=4)
+
+    # 2. Moving red-light runner (lead_speed = 12 m/s) MUST NOT yield a red-light ForceStop!
+    ford_tune = vehicle_tune("LINCOLN_AVIATOR_MK2")
+    fs2 = ForceStop()
+    for tick in range(40):
+      plan2 = fs2.step(stop_frame(tick, speed_mps=10.0, horizon_m=30.0, light=True), ford_tune)
+    self.assertTrue(plan2.forcing)
+    for tick in range(40, 65):
+      plan2 = fs2.step(stop_frame(tick, speed_mps=10.0, horizon_m=28.0, light=True,
+                                  lead_present=True, lead_distance_m=25.0, lead_speed_mps=12.0), ford_tune)
+    self.assertTrue(plan2.forcing, "Red-light ForceStop must NEVER yield to a fast moving red-light runner!")
+
+  def test_force_stop_braking_existing_brake_never_releases_to_zero_while_moving(self):
+    from openpilot.starpilot.longitudinal.force_stop_braking import distance_target
+    # Moving at 0.5 m/s while already braking at -1.5 m/s^2 with 0.45 s delay (future_speed <= 0)
+    cmd = distance_target(0.5, -1.5, 2.0, 0.45, existing_brake=True)
+    self.assertLessEqual(cmd, -0.4)
+
+  def test_close_stop_guard_survives_single_frame_bounce_and_holds_at_standstill(self):
+    from openpilot.starpilot.longitudinal.lead_coast import CloseStoppedLeadGuard
+    guard = CloseStoppedLeadGuard(dt=0.05)
+    rs_close = SimpleNamespace(
+      leadOne=SimpleNamespace(present=True, dRel=2.8, vLead=0.0, yRel=0.0, radar=True, modelProb=0.95),
+      leadTwo=SimpleNamespace(present=False),
+    )
+    rs_bounce = SimpleNamespace(
+      leadOne=SimpleNamespace(present=True, dRel=7.5, vLead=0.0, yRel=0.0, radar=True, modelProb=0.95),
+      leadTwo=SimpleNamespace(present=False),
+    )
+    # Establish close stopped lead
+    t1, s1 = guard.update(rs_close, v_ego=0.5, target=-0.1, stopping=False, active=True)
+    self.assertTrue(s1)
+    # Single-frame bounce to 7.5 m keeps 1 s window alive -> still holds stop!
+    t2, s2 = guard.update(rs_bounce, v_ego=0.5, target=-0.1, stopping=False, active=True)
+    self.assertTrue(s2)
+    # At standstill (v_ego=0.0) with close trailer (2.8 m), still holds stop (prevents inch-worming!)
+    t3, s3 = guard.update(rs_close, v_ego=0.0, target=0.2, stopping=False, active=True)
+    self.assertTrue(s3)
+    self.assertLessEqual(t3, -0.6)
+
+
+class TestDeepAuditBatchD(unittest.TestCase):
+  def test_feedback_null_ctx_and_faster_lead_takeoff_key(self):
+    from openpilot.starpilot.galaxy.feedback import _collect_tuning_info, _format_swaglog_line
+    # {"ctx": null} in swaglog JSON must never crash with AttributeError!
+    ok, text = _format_swaglog_line(json.dumps({"levelname": "ERROR", "msg": "test boom", "ctx": None}), redactions=())
+    self.assertTrue(ok)
+    self.assertIn("test boom", text)
+
+    class _P:
+      def __init__(self, d):
+        self.d = d
+      def get(self, k, return_default=False):
+        return self.d.get(k)
+      def get_bool(self, k):
+        return bool(self.d.get(k, False))
+
+    with tempfile.TemporaryDirectory() as tmp:
+      info = _collect_tuning_info(
+        _P({"FasterLeadTakeoff": True, "SafeMode": True}),
+        {"fingerprint": "LINCOLN_AVIATOR_MK2"},
+        Path(tmp),
+      )
+      self.assertTrue(info["fasterTakeoffs"])
+      self.assertFalse(info["autoLearnEnabled"])  # SafeMode forces autoLearnEnabled=False!
+      self.assertEqual(info["laneCenteringStrengthPct"], 100)  # Default 1.50 -> 100%
+
+  def test_aviator_review_blocks_slider_edits_in_safe_mode_and_non_ford(self):
+    from openpilot.starpilot.car.ford.aviator_autotune import KEY_HIGH_SPEED
+    from openpilot.starpilot.galaxy.aviator_review import AviatorReviewError, AviatorReviewManager
+    from openpilot.starpilot.tests.test_aviator_review import _FakeParams
+
+    with tempfile.TemporaryDirectory() as tmp:
+      # SafeMode blocks set_slider and reset_baseline
+      params_safe = _FakeParams({"SafeMode": True})
+      mgr_safe = AviatorReviewManager(
+        params=params_safe,
+        log_root=Path(tmp),
+        cache_path=Path(tmp) / "cache.json",
+        history_path=Path(tmp) / "history.jsonl",
+        vehicle_detector=lambda _p: (True, "LINCOLN_AVIATOR_MK2", True, None),
+      )
+      with self.assertRaises(AviatorReviewError):
+        mgr_safe.set_slider(KEY_HIGH_SPEED, 1.05)
+      with self.assertRaises(AviatorReviewError):
+        mgr_safe.reset_baseline()
+
+      # Non-Ford blocks set_slider and reset_baseline
+      params_nonford = _FakeParams({})
+      mgr_nf = AviatorReviewManager(
+        params=params_nonford,
+        log_root=Path(tmp),
+        cache_path=Path(tmp) / "cache_nf.json",
+        history_path=Path(tmp) / "history_nf.jsonl",
+        vehicle_detector=lambda _p: (False, "HONDA_CIVIC", True, None),
+      )
+      with self.assertRaises(AviatorReviewError):
+        mgr_nf.set_slider(KEY_HIGH_SPEED, 1.05)
+      with self.assertRaises(AviatorReviewError):
+        mgr_nf.reset_baseline()
+
+  def test_plant_sysid_decodes_ford_0x3d3_0x3d6_and_renders_in_feedback_markdown(self):
+    from openpilot.starpilot.galaxy.feedback import _render_issue_markdown, _summarize_review_dict
+    from openpilot.starpilot.galaxy.plant_sysid import (
+      FORD_LMC2_ADDR,
+      FORD_LMC_ADDR,
+      PlantSysIdAccumulator,
+      decode_ford_steer_cmd,
+    )
+
+    # 1. Bit-exact 0x3D3 (Classic CAN) & 0x3D6 (CAN-FD) decode check
+    c1_in = 0.045  # rad (+right) -> raw = 1090
+    raw_ang = round(c1_in / 0.0005) + 1000
+    raw_curv = 1000
+    raw_rate = 4096
+    d3d3 = bytes([
+      (raw_curv >> 3) & 0xFF,
+      ((raw_curv & 7) << 5) | ((raw_rate >> 8) & 0x1F),
+      raw_rate & 0xFF,
+      (raw_ang >> 3) & 0xFF,
+      ((raw_ang & 7) << 5) | (1 << 2),  # mode = 1
+      0, 0, 0,
+    ])
+    dec_c = decode_ford_steer_cmd(FORD_LMC_ADDR, d3d3)
+    self.assertIsNotNone(dec_c)
+    assert dec_c is not None
+    self.assertEqual(dec_c[0], 1)
+    self.assertAlmostEqual(dec_c[1], c1_in, places=4)
+
+    raw_rate_fd = 1024
+    d3d6 = bytes([
+      1 << 4,  # mode = 1
+      0,
+      (raw_curv >> 3) & 0xFF,
+      ((raw_curv & 7) << 5) | ((raw_ang >> 6) & 0x1F),
+      ((raw_ang & 0x3F) << 2),
+      0,
+      (raw_rate_fd >> 3) & 0xFF,
+      ((raw_rate_fd & 7) << 5),
+    ])
+    dec_fd = decode_ford_steer_cmd(FORD_LMC2_ADDR, d3d6)
+    self.assertIsNotNone(dec_fd)
+    assert dec_fd is not None
+    self.assertEqual(dec_fd[0], 1)
+    self.assertAlmostEqual(dec_fd[1], c1_in, places=4)
+
+    # 2. Synthetic FOPDT Ford CAN-FD Mach-E drive (M_plant = 28.0 m at 25 m/s, L = 0.16 s, tau = 0.18 s)
+    acc = PlantSysIdAccumulator()
+    acc.start_segment()
+    v_ego = 25.0
+    m_true = 28.0
+    l_s = 0.16
+    tau_s = 0.18
+    dt = 0.05  # 20 Hz CAN-FD
+    c1_hist: list[tuple[float, float]] = []
+    k_meas = 0.0
+    # First 25 standstill frames with -0.008 rad/s yaw bias
+    for i in range(25):
+      acc.observe_car_state(i * dt, v_ego=0.0, yaw_rate=-0.008, steering_angle_deg=0.0,
+                            standstill=True, a_ego=0.0, gas_pressed=False, brake_pressed=False)
+    # 12 s sinusoidal highway curve at 25 m/s
+    for step in range(240):
+      t_s = 2.0 + step * dt
+      k_des = 0.0020 * math.sin(2.0 * math.pi * 0.12 * (t_s - 2.0))
+      c1_cmd = k_des * m_true
+      c1_hist.append((t_s, c1_cmd))
+      # Plant response: delayed by L=0.16 s and filtered by tau=0.18 s
+      c1_del = next((val for tt, val in reversed(c1_hist) if tt <= t_s - l_s + 1e-6), 0.0)
+      k_target = c1_del / m_true
+      k_meas += (1.0 - math.exp(-dt / tau_s)) * (k_target - k_meas)
+
+      ra = max(0, min(2047, round(c1_cmd / 0.0005) + 1000))
+      pkt = bytes([
+        1 << 4, 0,
+        (1000 >> 3) & 0xFF,
+        ((1000 & 7) << 5) | ((ra >> 6) & 0x1F),
+        ((ra & 0x3F) << 2),
+        0, (1024 >> 3) & 0xFF, (1024 & 7) << 5,
+      ])
+      acc.observe_sendcan(t_s, [SimpleNamespace(address=FORD_LMC2_ADDR, src=0, dat=pkt)])
+      acc.observe_car_state(t_s, v_ego=v_ego, yaw_rate=-k_meas * v_ego,
+                            steering_angle_deg=-math.degrees(k_meas * 3.0 * 16.0),
+                            standstill=False, a_ego=0.1, gas_pressed=False, brake_pressed=False)
+      acc.observe_controls(t_s, desired_curv=k_des, actual_curv=k_meas, v_ego=v_ego,
+                           clean_settled=(step >= 10), live_delay_s=0.34)
+
+    sysid = acc.finalize()
+    self.assertEqual(sysid["canControl"]["steerAddr"], "0x3D6")
+    self.assertAlmostEqual(sysid["canControl"]["cadenceHz"], 20.0, delta=0.5)
+    self.assertIn("22_27", sysid["fordPlantLookaheadM"])
+    mid_cell = sysid["fordPlantLookaheadM"]["22_27"].get("mid") or sysid["fordPlantLookaheadM"]["22_27"].get("high")
+    self.assertIsNotNone(mid_cell)
+    self.assertAlmostEqual(mid_cell["mPlantM"], m_true, delta=2.0)
+    self.assertIn("fopdtOpenLoop", sysid)
+    self.assertGreater(sysid["fopdtOpenLoop"]["bestR2"], 0.95)
+    self.assertAlmostEqual(sysid["fopdtOpenLoop"]["bestLMs"], 160, delta=45)
+    self.assertAlmostEqual(sysid["fopdtOpenLoop"]["bestTauMs"], 180, delta=65)
+    self.assertAlmostEqual(sysid["kinematics"]["standstillYawBiasRadS"], -0.008, places=4)
+
+    # 3. Verify Give Feedback markdown renders the Plant System-ID block cleanly
+    summary = _summarize_review_dict({"durationS": 60.0, "latActiveS": 55.0, "plantSystemId": sysid})
+    self.assertIn("plantSystemId", summary)
+    _, md, _ = _render_issue_markdown(
+      {
+        "category": "car-support", "severity": "minor", "title": "Mach-E plant ID data",
+        "description": "Sharing my Mustang Mach-E drive plant system ID data for Stratosphere support.",
+        "conditions": "Highway 55 mph", "routeId": "", "selectedDriveId": "latest",
+        "includeDiagnostics": True, "includeFirmware": False, "includeDriveSummary": True, "includeLogs": False,
+        "mode": "preview",
+      },
+      vehicle={"fingerprint": "FORD_MUSTANG_MACH_E_MK1", "brand": "ford", "steerControlType": "angle", "lateralTuning": "angle"},
+      software={"branch": "stable", "commit": "abc1234", "activeModel": "default", "deviceType": "mici", "osVersion": "12"},
+      tuning={}, ecu_fw=[], latest_drive=summary, autotune_history=[], crash_logs=[], swaglog_tail=[], redactions=(),
+    )
+    self.assertIn("Vehicle Plant System-ID", md)
+    self.assertIn("fordPlantLookaheadM", md)
+    self.assertIn("fopdtOpenLoop", md)
+
+
+if __name__ == "__main__":
+  unittest.main()

@@ -706,7 +706,8 @@ class StarPilotFordController:
       # Decoded Ford CD6 Pure-Pursuit Lookahead inverse M_eff(v, |kappa|):
       # Flat ~20.0-20.5 m lookahead half-distance below 40 mph (eliminating city entry understeer
       # and sharp-corner oversteer), smoothly transitioning to ~0.98*v -> 1.085*v on highway curves.
-      low_scale = _interp_1d(v_ego, _GAIN_SPEED_BP, (1.0, self.user_dampening_factor))
+      # Keep highway dampening isolated above 18.5 m/s (41 mph) so it never bleeds into city/suburban driving.
+      low_scale = _interp_1d(v_ego, _NEXTGEN_DAMP_SPEED_BP, (1.0, self.user_dampening_factor))
       if chassis_drive_mode in (3, 4):
         low_scale *= 0.95
       hi_scale = _interp_1d(v_ego, _GAIN_SPEED_BP, (self.low_speed_curv_factor, self.high_speed_curv_factor))
@@ -982,7 +983,9 @@ class StarPilotFordController:
         lane_error_m = None
         if self._lane_centering_enabled and self.inputs.model is not None:
           md = self.inputs.model
-          if len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and md.laneLineProbs[1] >= 0.5 and md.laneLineProbs[2] >= 0.5:
+          if (len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and
+              len(md.laneLines[1].y) > 0 and len(md.laneLines[2].y) > 0 and
+              md.laneLineProbs[1] >= 0.5 and md.laneLineProbs[2] >= 0.5):
             left_y = float(md.laneLines[1].y[0])
             right_y = float(md.laneLines[2].y[0])
             width = right_y - left_y
@@ -993,12 +996,12 @@ class StarPilotFordController:
         # so pass the physical transport dead-time L (pinion: lagd - 0.12 tire - 0.15 rack;
         # yaw: lagd - 0.15 rack) so total phase L + tau matches measured 0x3D3 -> sensor lag.
         if bool(getattr(self.inputs, 'bp_pinion_curvature_enabled', False)):
-          if math.isfinite(raw_lat_delay) and 0.25 <= raw_lat_delay <= 0.60:
+          if math.isfinite(raw_lat_delay) and 0.18 <= raw_lat_delay <= 0.60:
             sensor_delay = max(0.12, raw_lat_delay - 0.27)
           else:
             sensor_delay = 0.16
         else:
-          if math.isfinite(raw_lat_delay) and 0.25 <= raw_lat_delay <= 0.60:
+          if math.isfinite(raw_lat_delay) and 0.18 <= raw_lat_delay <= 0.60:
             sensor_delay = max(0.15, raw_lat_delay - 0.15)
           else:
             sensor_delay = 0.28

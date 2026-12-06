@@ -222,21 +222,13 @@ class CloseStoppedLeadGuard:
     while self._samples and (self._clock_s - self._samples[0][0]) > CLOSE_STOP_WINDOW_S:
       self._samples.popleft()
 
-    if not self._samples or closest_stopped_d is None:
-      if closest_stopped_d is None and not self._samples:
-        return target, stopping
-      # If no stopped lead is currently present, do not hold stale samples.
-      if closest_stopped_d is None:
-        self._samples.clear()
-        return target, stopping
-
-    eff_d = min(d for _, d in self._samples)
-    if v_ego <= CLOSE_STOP_MIN_EGO_V:
+    if not self._samples:
       return target, stopping
 
+    eff_d = min(d for _, d in self._samples)
     out_target = target
     out_stop = stopping
-    if eff_d < CLOSE_STOP_BRAKE_DIST_M:
+    if v_ego > CLOSE_STOP_MIN_EGO_V and eff_d < CLOSE_STOP_BRAKE_DIST_M:
       stop_margin = max(eff_d - CLOSE_STOP_TARGET_GAP_M, 0.30)
       a_kin = -(v_ego * v_ego) / (2.0 * stop_margin)
       a_floor = max(CLOSE_STOP_MAX_BRAKE, min(CLOSE_STOP_MIN_BRAKE, a_kin - 0.35))

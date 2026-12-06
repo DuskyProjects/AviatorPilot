@@ -347,12 +347,12 @@ class ForceStop:
         self.light_clear_ns = 0
     else:
       self.light_clear_ns = 0
-    # Yield a light-only ForceStop to MPC lead0 if a confirmed in-lane lead near our stop line
-    # persists >= 0.5 s (avoids stopping 11 m short behind stopped queues while ignoring brief
-    # cross-traffic flickers and distant vehicles across an intersection).
+    # Yield a light-only ForceStop to MPC lead0 ONLY if a stopped/crawling in-lane queue
+    # near our stop bar persists >= 0.5 s (never yields to moving red-light runners or far-side queues).
     lead_yield_ok = (not held and self.forcing and self.from_light and not self.sign_confirmed and
                      not frame.standstill and not frame.sign and lead and
-                     frame.lead_distance_m <= self.distance + 14.0)
+                     frame.lead_speed_mps <= 2.5 and
+                     frame.lead_distance_m <= self.distance + 8.0)
     if lead_yield_ok:
       self.lead_yield_s += dt
       if self.lead_yield_s >= 0.5:
@@ -389,7 +389,9 @@ class ForceStop:
       else:
         self.distance -= speed * dt
         if not tune.distance_control:
-          self.distance = max(0.0,self.distance)
+          # Allow distance to count down far enough that effective = distance + offset + distance_bias_m
+          # always reaches 0.0 (fixes positive ForceStopDistanceOffset / Camry distance_bias_m blow-through).
+          self.distance = max(-max(0.0, offset + tune.distance_bias_m), self.distance)
         if (not tune.distance_control and available and not frame.sign and self.distance > max(tune.handoff_m, 40) and not frame.model_should_stop and
             horizon > self.distance + 3 and (tune.reanchor_speed_tolerance is None or self.entry_speed is None or
                                             speed >= self.entry_speed - tune.reanchor_speed_tolerance)):

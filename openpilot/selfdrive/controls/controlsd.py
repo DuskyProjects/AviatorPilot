@@ -190,8 +190,11 @@ class Controls:
     )
     self.highway_correction_gain = HighwayCorrectionGain()
     self.highway_smoothing_supported = lateral_supported(self.CP)
+    self._startup_safe_mode = bool(self.params.get_bool("SafeMode"))
     self.live_steering_preferences = (
-      LiveSteeringPreferences(self.params) if self.highway_smoothing_supported and os.getenv("REPLAY") != "1" else None)
+      LiveSteeringPreferences(self.params, fingerprint=str(self.CP.carFingerprint))
+      if self.highway_smoothing_supported and os.getenv("REPLAY") != "1" else None
+    )
     preferences = self.live_steering_preferences
     self.highway_gain = (preferences.current.highway_gain if preferences is not None else read_gain(self.params)) if self.highway_smoothing_supported else 1.0
     self.lateral_pause = LateralPause(read_lateral_pause(self.params), self.params)
@@ -201,7 +204,12 @@ class Controls:
     self.lane_change_policy = self.lane_change_preferences.applied
     self.lane_change_smoother = LaneChangeSmoother()
     self.lane_centering_host = LaneCenteringHost(
-      self.params, settings_reader=(lambda: preferences.current.lane_centering) if preferences is not None else None,
+      self.params,
+      settings_reader=(lambda: preferences.current.lane_centering) if preferences is not None else None,
+      strength_pref_reader=(
+        (lambda: (preferences.current.lane_strength_raw, preferences.current.lane_strength_raw_readable, preferences.current.auto_tune_allowed))
+        if preferences is not None else None
+      ),
       cp=self.CP,
     ) if lane_runtime_supported(self.CP) else None
     self.torque_host = (
@@ -645,7 +653,9 @@ class Controls:
       self.model_turn_assist.reset()
       self.model_turn_assist.twitch_guard_armed = update_twitch_guard(False, CS.vEgo, CS.standstill)
     if getattr(self, 'uncommanded_turn_guard', None) is not None:
-      if not self.sm.valid['lateralManeuverPlan']:
+      _prefs = getattr(self, "live_steering_preferences", None)
+      _safe_mode = bool(_prefs.current.safe_mode) if _prefs is not None else bool(getattr(self, "_startup_safe_mode", False))
+      if not self.sm.valid['lateralManeuverPlan'] and not _safe_mode:
         new_desired_curvature = self.uncommanded_turn_guard.update(
           desired_curvature=new_desired_curvature,
           v_ego=CS.vEgo,
@@ -655,6 +665,8 @@ class Controls:
           steering_pressed=bool(CS.steeringPressed),
           steering_torque=float(CS.steeringTorque),
           steering_angle_deg=float(CS.steeringAngleDeg),
+          steering_rate_deg=float(CS.steeringRateDeg),
+          torque_units_nm=(self.CP.brand == 'ford'),
           lane_change_active=model_v2.meta.laneChangeState != LaneChangeState.off,
           model_v2=model_v2,
           model_valid=bool(self.sm.all_checks(['modelV2'])),

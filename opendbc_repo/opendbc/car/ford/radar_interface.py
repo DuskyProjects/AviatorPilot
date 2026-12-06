@@ -113,6 +113,7 @@ class RadarInterface(RadarInterfaceBase):
     self.radar_working = False
     self._radar_absent_logged = False
     self.prev_headerScanIndex = 0
+    self.short_scan_seen = False
     self.radar_unavailable_hold_frames = 0  # BluePilot: CD6 Reverse -> Drive radar hold
     if CP.radarUnavailable:
       self.rcp = None
@@ -176,42 +177,56 @@ class RadarInterface(RadarInterfaceBase):
       self._update_generic_steer_assist()
       return
     msg = self.rcp.vl["Steer_Assist_Data"]
-    if not self.rcp.can_valid or msg["CmbbObjConfdnc_D_Stat"] <= 0 or msg["CmbbObjDistLong_L_Actl"] <= 0:
+    dist = msg["CmbbObjDistLong_L_Actl"]
+    vel = msg["CmbbObjRelLong_V_Actl"]
+    if not self.rcp.can_valid or msg["CmbbObjConfdnc_D_Stat"] <= 0 or dist <= 0 or dist >= 102.15 or vel >= 0.05:
       self.pts.pop(0, None)
       return
     if 0 not in self.pts:
       self.pts[0] = structs.RadarData.RadarPoint()
       self.pts[0].trackId = self.track_id
       self.track_id += 1
-    self.pts[0].dRel = msg["CmbbObjDistLong_L_Actl"]
+    self.pts[0].dRel = dist
     self.pts[0].yRel = 0.
-    self.pts[0].vRel = msg["CmbbObjRelLong_V_Actl"]
+    self.pts[0].vRel = vel
 
   def _update_generic_steer_assist(self):
-    # Preserve source-owned camera leads with current health and distance gates.
+    # Preserve source-owned camera leads with current health, sentinel, and distance gates.
     msg = self.rcp.vl["Steer_Assist_Data"]
-    if not self.rcp.can_valid or msg["CmbbObjConfdnc_D_Stat"] <= 0 or msg["CmbbObjDistLong_L_Actl"] <= 0:
+    distance = msg["CmbbObjDistLong_L_Actl"]
+    lat_dist = msg["CmbbObjDistLat_L_Actl"]
+    raw_velocity = msg["CmbbObjRelLong_V_Actl"]
+    if (not self.rcp.can_valid or msg["CmbbObjConfdnc_D_Stat"] <= 0 or
+        distance <= 0 or distance >= 102.15 or lat_dist >= 25.45):
       self.pts.pop(0, None)
       self.v_rel_history.clear()
       return
-    distance = msg["CmbbObjDistLong_L_Actl"]
-    velocity = msg["CmbbObjRelLong_V_Actl"]
+    velocity = 0.0 if raw_velocity >= 0.05 else raw_velocity
     new_track = 0 not in self.pts
     if new_track:
       self.pts[0] = structs.RadarData.RadarPoint()
       self.pts[0].trackId = self.track_id
       self.track_id += 1
-    elif abs(velocity) < 1e-2:
-      self.v_rel_history.append(distance - self.pts[0].dRel)
-      velocity = sum(self.v_rel_history)
-    else:
       self.v_rel_history.clear()
-    if not new_track and (abs(self.pts[0].vRel - velocity) > 2.0 or abs(self.pts[0].dRel - distance) > 5.0):
+    elif abs(self.pts[0].dRel - distance) > 5.0:
+      # Distance jump indicates a new object; cut track cleanly before differentiating dRel.
       self.pts[0].trackId = self.track_id
       self.track_id += 1
       self.v_rel_history.clear()
+    elif abs(velocity) < 1e-2:
+      self.v_rel_history.append(distance - self.pts[0].dRel)
+      velocity = sum(self.v_rel_history) / (len(self.v_rel_history) * 0.05)
+      if abs(self.pts[0].vRel - velocity) > 2.0:
+        self.pts[0].trackId = self.track_id
+        self.track_id += 1
+        self.v_rel_history.clear()
+    else:
+      self.v_rel_history.clear()
+      if abs(self.pts[0].vRel - velocity) > 2.0:
+        self.pts[0].trackId = self.track_id
+        self.track_id += 1
     self.pts[0].dRel = distance
-    self.pts[0].yRel = msg["CmbbObjDistLat_L_Actl"]
+    self.pts[0].yRel = lat_dist
     self.pts[0].vRel = velocity
 
   def _update_delphi_esr(self):
@@ -254,6 +269,7 @@ class RadarInterface(RadarInterfaceBase):
       self.pts.clear()
       self.points.clear()
       self.clusters.clear()
+      self.short_scan_seen = False
       ret.errors.radarUnavailableTemporary = True
       self.radar_unavailable_hold_frames = DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES
       return True
@@ -265,6 +281,7 @@ class RadarInterface(RadarInterfaceBase):
       self.pts.clear()
       self.points.clear()
       self.clusters.clear()
+      self.short_scan_seen = False
       ret.errors.radarUnavailableTemporary = True
       return True
 
@@ -273,6 +290,7 @@ class RadarInterface(RadarInterfaceBase):
     # Clear any partial-pair points at the start of each short-range scan (0 or 2).
     if headerScanIndex in (0, 2):
       self.points.clear()
+      self.short_scan_seen = True
 
     if DELPHI_MRR_RADAR_RANGE_COVERAGE[headerScanIndex] != int(self.rcp.vl["MRR_Header_SensorCoverage"]["CAN_RANGE_COVERAGE"]):
       self.scan_index_invalid_cnt += 1
@@ -310,9 +328,14 @@ class RadarInterface(RadarInterfaceBase):
 
         self.points.append([dRel, yRel * 2, distRate * 2])
 
-    # Cluster and publish after each short+long scan pair (0->1 and 2->3) for 16.67 Hz cadence
+    # Cluster and publish after each complete short+long scan pair (0->1 and 2->3) for 16.67 Hz cadence.
+    # Never publish an unpaired long-range scan (1 or 3 without a preceding 0 or 2) that would wipe <30 m tracks.
     if headerScanIndex not in (1, 3):
       return False
+    if not self.short_scan_seen:
+      self.points.clear()
+      return False
+    self.short_scan_seen = False
 
     # Cluster points from this cycle against the centroids from the previous cycle
     prev_keys = [[p.dRel, p.yRel * 2, p.vRel * 2] for p in self.clusters]

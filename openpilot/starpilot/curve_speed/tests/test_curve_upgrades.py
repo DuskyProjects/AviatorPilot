@@ -216,9 +216,10 @@ class TestCurveUpgrades(unittest.TestCase):
     sm.messages['mapdOut'].roadStatus = 'noMatch'
     self.assertIsNone(mapd_speed_cap(sm, boot_now_ns=NOW + 1_000_000_000))
 
-    # 4. End-to-end map-ahead fusion slows early on a straight camera view when route curves ahead,
-    #    and NEVER raises speed when vision already sees a tighter curve.
-    sm_nav = _Bus({
+    # 4. End-to-end map-ahead fusion anchors ego onto the route (GPS or remainingDistance),
+    #    fails closed when unanchored/off-route, ignores passed trip-origin curves, slows early
+    #    on a straight camera view when route curves ahead, and NEVER raises speed above vision.
+    sm_unanchored = _Bus({
       **_straight_messages(NOW),
       'starpilotNavigation': NS(navigation=NS(
         version=2, enabled=True, controlValid=True, status='guiding', sessionId='s1', revision='r1',
@@ -226,8 +227,73 @@ class TestCurveUpgrades(unittest.TestCase):
         route=[NS(latitude=lat, longitude=lon) for lat, lon in arc],
       )),
     }, NOW)
+    # Without GPS or remainingDistanceMeters, map_ahead_preview MUST fail closed (never assume route[0]!).
+    self.assertIsNone(map_ahead_preview(sm_unanchored, NOW, model_ns=NOW)[0])
+
+    # With fresh phoneGps anchored near arc[0], map_ahead_preview extracts the upcoming curve cleanly.
+    sm_nav = _Bus({
+      **_straight_messages(NOW),
+      'starpilotNavigation': NS(
+        navigation=NS(
+          version=2, enabled=True, controlValid=True, status='guiding', sessionId='s1', revision='r1',
+          frameMonoTime=NOW - 100_000_000, startedMonoTime=1_000_000_000, locationMonoTime=NOW - 100_000_000,
+          route=[NS(latitude=lat, longitude=lon) for lat, lon in arc],
+        ),
+        phoneGps=NS(valid=True, latitude=arc[0][0], longitude=arc[0][1], sourceMonoTime=NOW - 100_000_000),
+      ),
+    }, NOW)
     nav_prof, _ = map_ahead_preview(sm_nav, NOW, model_ns=NOW)
     self.assertIsNotNone(nav_prof)
+
+    # Off-route GPS (> 60 m laterally) fails closed.
+    sm_off_route = _Bus({
+      **_straight_messages(NOW),
+      'starpilotNavigation': NS(
+        navigation=NS(
+          version=2, enabled=True, controlValid=True, status='guiding', sessionId='s1', revision='r1',
+          frameMonoTime=NOW - 100_000_000, startedMonoTime=1_000_000_000, locationMonoTime=NOW - 100_000_000,
+          route=[NS(latitude=lat, longitude=lon) for lat, lon in arc],
+        ),
+        phoneGps=NS(valid=True, latitude=arc[0][0], longitude=arc[0][1] + 0.01, sourceMonoTime=NOW - 100_000_000),
+      ),
+    }, NOW)
+    self.assertIsNone(map_ahead_preview(sm_off_route, NOW, model_ns=NOW)[0])
+
+    # Mid-route anchoring: curve at trip origin (first 230 m) followed by 600 m straight;
+    # ego at 300 m along route must NOT brake for the trip-origin curve behind it!
+    tail_lat, tail_lon = arc[-1]
+    long_route = list(arc) + [(tail_lat + (i + 1) * 10.0 / METERS_PER_DEG_LAT, tail_lon) for i in range(60)]
+    sm_mid = _Bus({
+      **_straight_messages(NOW),
+      'starpilotNavigation': NS(
+        navigation=NS(
+          version=2, enabled=True, controlValid=True, status='guiding', sessionId='s1', revision='r1',
+          frameMonoTime=NOW - 100_000_000, startedMonoTime=1_000_000_000, locationMonoTime=NOW - 100_000_000,
+          route=[NS(latitude=lat, longitude=lon) for lat, lon in long_route],
+        ),
+        phoneGps=NS(valid=True, latitude=long_route[len(arc) + 5][0], longitude=long_route[len(arc) + 5][1],
+                    sourceMonoTime=NOW - 100_000_000),
+      ),
+    }, NOW)
+    self.assertIsNone(map_ahead_preview(sm_mid, NOW, model_ns=NOW)[0])
+
+    # mapdOut advisorySpeed (shadow mode), sharp < MIN_SPEED clamp, and apex-only weather/comfort scaling.
+    sm_adv = _Bus({
+      **_straight_messages(NOW),
+      'mapdOut': NS(tileLoaded=True, roadStatus='matchedLimit', mapCurveSpeed=0.0,
+                    advisorySpeed=4.0, nextAdvisorySpeed=10.0, nextAdvisorySpeedDistance=100.0),
+    }, NOW)
+    from openpilot.starpilot.curve_speed.target import MIN_SPEED
+    cap_sharp = mapd_speed_cap(sm_adv, boot_now_ns=NOW + 1_000_000_000)
+    self.assertAlmostEqual(cap_sharp, MIN_SPEED, places=4)  # Clamped to MIN_SPEED instead of dropped to None!
+    sm_next_only = _Bus({
+      **_straight_messages(NOW),
+      'mapdOut': NS(tileLoaded=True, roadStatus='matchedLimit', mapCurveSpeed=0.0,
+                    advisorySpeed=0.0, nextAdvisorySpeed=14.0, nextAdvisorySpeedDistance=100.0),
+    }, NOW)
+    cap_wet = mapd_speed_cap(sm_next_only, boot_now_ns=NOW + 1_000_000_000, comfort_scale=0.85, weather_reduction=0.25)
+    expected_apex_wet = 14.0 * math.sqrt(0.85 * 0.75)
+    self.assertAlmostEqual(cap_wet, math.sqrt(expected_apex_wet ** 2 + 2.0 * 0.3 * 100.0), places=4)
 
     cp = NS(openpilotLongitudinalControl=True, pcmCruise=False)
     host = CurveHost(enabled=True, replay=True)

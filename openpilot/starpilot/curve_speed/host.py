@@ -174,6 +174,8 @@ class CurveHost:
             self.esp_latch_until_ns = now_ns + ESP_LATCH_NS
         except (KeyError, AttributeError, TypeError):
           pass
+      if self.esp_latch_until_ns > now_ns + ESP_LATCH_NS:
+        self.esp_latch_until_ns = 0
       if now_ns < self.esp_latch_until_ns:
         weather_reduction = SLIPPERY_WEATHER_REDUCTION
       if not self.replay and str(getattr(CP, 'carFingerprint', '')) in FORD_CD6_FINGERPRINTS:
@@ -190,8 +192,13 @@ class CurveHost:
     map_speed_cap = None
     if self.runtime.map_ahead_enabled and frame.inputs_fresh and frame.profile is not None:
       boot_now_ns = pair[1] if (not self.replay and pair is not None) else None
-      map_profile, map_speed_cap = map_ahead_preview(sm, now_ns, boot_now_ns=boot_now_ns, model_ns=frame.model_ns)
+      eff_weather = max(self.runtime.weather_reduction, weather_reduction)
+      map_profile, map_speed_cap = map_ahead_preview(
+        sm, now_ns, boot_now_ns=boot_now_ns, model_ns=frame.model_ns,
+        comfort_scale=self.runtime.comfort_scale, weather_reduction=eff_weather,
+      )
     if weather_reduction > 0.0 or map_profile is not None or map_speed_cap is not None:
       frame = replace(frame, map_profile=map_profile, map_speed_cap_mps=map_speed_cap,
+                      map_speed_cap_scaled=(map_speed_cap is not None),
                       weather_reduction=weather_reduction)
     return self.runtime.step(frame, event=event)

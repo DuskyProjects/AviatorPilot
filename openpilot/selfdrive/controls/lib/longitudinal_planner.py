@@ -356,9 +356,10 @@ class LongitudinalPlanner:
     stopped_gap_trim_m = personality_stopped_gap_trim_m(
       sm['selfdriveState'].personality, radar_unavailable=radar_unavailable,
       extra_stopped_gap_m=extra_stopped_gap_m, follow_seconds=selected_follow)
+    mpc_accel_max = accel_ceiling if acceleration_cap is None else min(accel_ceiling, acceleration_cap)
     self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality,
                     follow_seconds=selected_follow,
-                    acceleration_max=acceleration_cap, faster_takeoffs=faster_takeoffs,
+                    acceleration_max=mpc_accel_max, faster_takeoffs=faster_takeoffs,
                     extra_stopped_gap_m=extra_stopped_gap_m, stopped_gap_trim_m=stopped_gap_trim_m,
                     stop_line_m=self.force_stop_plan.obstacle_m, modelV2=qualified_model_leads(sm, sample_now_ns, self.model_lead_history))
 
@@ -638,7 +639,7 @@ class LongitudinalPlanner:
     if (self.force_stop_distance_braking and self.force_stop_plan.forcing and self.force_stop_plan.obstacle_m is not None and
         (not self.distance_handoff_only or self.force_stop_plan.should_stop)):
       use_existing_brake = not self.ioniq6_throttle_gate_enabled and str(self.CP.carFingerprint) != 'HYUNDAI_IONIQ_5_PE'
-      stop_target = distance_target(v_ego, sm['carState'].aEgo, self.force_stop_plan.obstacle_m, action_t,
+      stop_target = distance_target(max(0.0, v_ego), sm['carState'].aEgo, self.force_stop_plan.obstacle_m, action_t,
                                     existing_brake=use_existing_brake)
       if self.distance_handoff_only and not self.fcw:
         # At creeping speeds (< 2.5 m/s), distance_target divides by remaining -> 0.01 m and slams -3.5 m/s^2
@@ -649,21 +650,34 @@ class LongitudinalPlanner:
           stop_target = max(stop_target, min(a_prev, 0.0) - 2.0 * self.dt)
       candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
-      # Universal radar queue pull-up: when slowly closing right behind a radar-confirmed
+      # Universal radar queue pull-up: when slowly closing right behind a vision+radar confirmed
       # in-lane stopped car (4.8-12 m), vision-only E2E frequently hits shouldStop at 6-10 m back while
       # radar MPC brings the car cleanly to ~3.8-4.4 m. Let radar lead0 own the gentle pull-up while
-      # preserving hard E2E emergency braking (<= -1.8 m/s^2) and full E2E authority once <= 4.8 m.
+      # preserving hard E2E emergency braking (<= -1.8 m/s^2), ForceStop authority, closer leadTwo,
+      # and full E2E authority once <= 4.8 m.
       lead_one = sm['radarState'].leadOne
+      lead_two = sm['radarState'].leadTwo
+      radar_errors = getattr(sm['radarState'], 'radarErrors', None)
+      radar_temp_unavail = bool(getattr(radar_errors, 'radarUnavailableTemporary', False)) if radar_errors is not None else False
+      closer_lead_two = bool(
+        lead_two.present and math.isfinite(float(lead_two.dRel)) and
+        math.isfinite(float(lead_one.dRel)) and float(lead_two.dRel) < float(lead_one.dRel)
+      )
       radar_queue_pullup = (
         self.CP.openpilotLongitudinalControl and
         not getattr(self.CP, 'radarUnavailable', False) and
+        not radar_temp_unavail and
         self.mpc.solution_status == 0 and
         self.mpc.source == LongitudinalPlanSource.lead0 and
         not self.fcw and
         not self.force_stop_plan.manual_hold and
+        not self.force_stop_plan.forcing and
+        not self.force_stop_plan.should_stop and
         0.0 <= v_ego < 5.0 and
         lead_one.present and lead_one.radar and
+        math.isfinite(float(lead_one.modelProb)) and float(lead_one.modelProb) >= 0.5 and
         math.isfinite(float(lead_one.dRel)) and math.isfinite(float(lead_one.vLead)) and math.isfinite(float(lead_one.yRel)) and
+        not closer_lead_two and
         4.8 < float(lead_one.dRel) < 12.0 and
         float(lead_one.vLead) < 1.0 and
         abs(float(lead_one.yRel)) < 1.3 and

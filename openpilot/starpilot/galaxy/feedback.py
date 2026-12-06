@@ -242,7 +242,12 @@ def _collect_vehicle_info(params: Any) -> tuple[dict[str, Any], list[dict[str, s
       redactions.append(val)
 
   if cp is None:
-    selected = _read_text_param(params, "SelectedVehicle") or _read_text_param(params, "CarModel") or "Unknown"
+    selected = (
+      _read_text_param(params, "VehicleSelection")
+      or _read_text_param(params, "SelectedVehicle")
+      or _read_text_param(params, "CarModel")
+      or "Unknown"
+    )
     return {
       "fingerprint": scrub_pii(selected, extra_redactions=tuple(redactions)),
       "brand": "unknown",
@@ -359,9 +364,21 @@ def _collect_software_info(params: Any, repo_root: Path) -> dict[str, Any]:
 def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Path) -> dict[str, Any]:
   fp = str(vehicle.get("fingerprint") or "")
   is_ford_angle = fp in FORD_ANGLE_FINGERPRINTS
-  lc_strength = _read_float_param(params, KEY_LANE_STRENGTH, 1.20)
+  lc_strength = _read_float_param(params, KEY_LANE_STRENGTH, 1.50)
   lc_e2e = _read_float_param(params, "LaneCenteringE2EAuthority", 0.35)
   lc_offset_cm = round(_read_float_param(params, "LaneCenterOffset", 0.0) * 100.0, 1)
+  safe_mode = _read_bool_param(params, "SafeMode", False)
+  auto_learn_enabled = (not safe_mode) and (not _read_bool_param(params, "ForceAutoTuneOff", False))
+  if not safe_mode:
+    try:
+      cp_obj, _ = _read_car_params(params)
+      if cp_obj is not None:
+        from openpilot.starpilot.lateral.learning_preferences import read_preference as read_learning_pref
+        pref = read_learning_pref(params, cp_obj)
+        if pref.valid:
+          auto_learn_enabled = bool(pref.enabled)
+    except Exception:
+      pass
 
   info: dict[str, Any] = {
     "laneCentering": _read_bool_param(params, "LaneCentering", False),
@@ -371,10 +388,10 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
     "alwaysOnLateral": _read_bool_param(params, "AlwaysOnLateral", False),
     "forceStops": _read_bool_param(params, "ForceStops", False),
     "gentleCurveSlowdown": _read_bool_param(params, "GentleCurveSlowdown", False),
-    "fasterTakeoffs": _read_bool_param(params, "FasterTakeoffs", False),
+    "fasterTakeoffs": _read_bool_param(params, "FasterLeadTakeoff", False),
     "coastDownhills": _read_bool_param(params, "CoastDownhills", False),
     "alphaLongitudinal": _read_bool_param(params, "AlphaLongitudinalEnabled", False),
-    "autoLearnEnabled": not _read_bool_param(params, "ForceAutoTuneOff", False),
+    "autoLearnEnabled": auto_learn_enabled,
   }
 
   if is_ford_angle:
@@ -477,6 +494,8 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
     summary["bookmarks"] = bookmarks
   if "longitudinalEvents" in raw:
     summary["longitudinalEvents"] = long_events
+  if isinstance(raw.get("plantSystemId"), dict):
+    summary["plantSystemId"] = raw["plantSystemId"]
   return summary
 
 
@@ -690,7 +709,9 @@ def _format_swaglog_line(raw_line: str, *, redactions: tuple[str, ...]) -> tuple
       exc = str(obj.get("exc_info") or obj.get("exc_info$s") or obj.get("error") or obj.get("error$s") or "")
       if exc:
         msg = f"{msg} | {exc.splitlines()[-1]}" if msg else exc.splitlines()[-1]
-      mod = str(obj.get("filename") or obj.get("name") or obj.get("ctx", {}).get("daemon", "") or "")
+      ctx = obj.get("ctx")
+      ctx_daemon = ctx.get("daemon", "") if isinstance(ctx, dict) else ""
+      mod = str(obj.get("filename") or obj.get("name") or ctx_daemon or "")
       created = obj.get("created")
       ts_str = ""
       if isinstance(created, (int, float)) and created > 1_000_000_000:
@@ -915,7 +936,8 @@ def _render_issue_markdown(
   if form["includeDriveSummary"] and latest_drive:
     bookmarks = latest_drive.get("bookmarks") or []
     long_events = latest_drive.get("longitudinalEvents") or []
-    drive_meta = {k: v for k, v in latest_drive.items() if k not in ("bookmarks", "longitudinalEvents")}
+    plant_sysid = latest_drive.get("plantSystemId") if isinstance(latest_drive.get("plantSystemId"), dict) else None
+    drive_meta = {k: v for k, v in latest_drive.items() if k not in ("bookmarks", "longitudinalEvents", "plantSystemId")}
     lines.extend([
       "<details>",
       "<summary><strong>Latest Drive Telemetry Summary (no GPS)</strong></summary>",
@@ -926,6 +948,17 @@ def _render_issue_markdown(
       "</details>",
       "",
     ])
+    if plant_sysid:
+      lines.extend([
+        "<details>",
+        "<summary><strong>Vehicle Plant System-ID &amp; Calibration Telemetry (no GPS)</strong></summary>",
+        "",
+        "```json",
+        json.dumps(plant_sysid, indent=2, sort_keys=True),
+        "```",
+        "</details>",
+        "",
+      ])
     if bookmarks or long_events:
       timeline = {"bookmarks": bookmarks, "longitudinalEvents": long_events}
       lines.extend([
@@ -1459,7 +1492,9 @@ class FeedbackManager:
     if selected_drive_id == "none":
       return None, []
     target_drive_id = selected_drive_id
-    cache_has_timeline = isinstance(cached_drive, dict) and "bookmarks" in cached_drive
+    cache_has_timeline = (
+      isinstance(cached_drive, dict) and "bookmarks" in cached_drive and "plantSystemId" in cached_drive
+    )
     if not target_drive_id or target_drive_id == "latest":
       if not allow_analyze_latest:
         return cached_drive, []

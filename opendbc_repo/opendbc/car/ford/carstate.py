@@ -84,20 +84,23 @@ class CarState(CarStateBase):
     ret.vEgoRaw = cp.vl["BrakeSysFeatures"]["Veh_V_ActlBrk"] * CV.KPH_TO_MS
     ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
     ret.standstill = cp.vl["DesiredTorqBrk"]["VehStop_D_Stat"] == 1
-    raw_yaw = float(cp.vl["Yaw_Data_FD1"]["VehYaw_W_Actl"])
+    yaw_msg = cp.vl["Yaw_Data_FD1"]
+    raw_yaw = float(yaw_msg["VehYaw_W_Actl"])
+    yaw_qf_ok = int(yaw_msg.get("VehYawWActl_D_Qf", 3)) == 3
     # Auto-zero permanent standstill RCM 0x091 yaw bias (e.g. -0.010 rad/s on CD6 Aviator)
-    # after >=1.5 s continuous standstill so non-pinion Fords get unbiased yaw curvature.
-    if ret.standstill and abs(ret.vEgoRaw) < 0.05 and math.isfinite(raw_yaw) and abs(raw_yaw) <= 0.03:
+    # after >=1.5 s continuous standstill with valid QF=3 so non-pinion Fords get unbiased yaw curvature.
+    # Bounded to +-0.015 rad/s so yaw bias correction stays within Panda's 0.002 m^-1 curvature margin at 10 m/s.
+    if ret.standstill and yaw_qf_ok and abs(ret.vEgoRaw) < 0.05 and math.isfinite(raw_yaw) and abs(raw_yaw) <= 0.02:
       self._yaw_standstill_frames += 1
       if self._yaw_standstill_frames <= 150:
         self._yaw_standstill_accum += raw_yaw
         if self._yaw_standstill_frames == 150:
           mean_bias = self._yaw_standstill_accum / 150.0
-          if 0.002 <= abs(mean_bias) <= 0.025:
+          if 0.002 <= abs(mean_bias) <= 0.015:
             self._yaw_rate_bias = mean_bias
       else:
         cand = 0.99 * self._yaw_rate_bias + 0.01 * raw_yaw
-        self._yaw_rate_bias = max(-0.025, min(0.025, cand)) if abs(cand) >= 0.0015 else 0.0
+        self._yaw_rate_bias = max(-0.015, min(0.015, cand)) if abs(cand) >= 0.0015 else 0.0
     else:
       self._yaw_standstill_frames = 0
       self._yaw_standstill_accum = 0.0
@@ -122,12 +125,15 @@ class CarState(CarStateBase):
     else:
       pinion = cp.vl["SteeringPinion_Data"]
       ret.steeringAngleDeg = pinion["StePinComp_An_Est"]
-      # Passive Nexteer T3T6 0x07E checksum check (MM531A: ~(byte0 + byte1 + cnt) & 0xFF)
-      if cp.ts_nanos["SteeringPinion_Data"]["StePinAn_No_Cs"] > 0:
+      # Passive Nexteer T3T6/CD6 0x07E checksum check (MM531A: ~(byte0 + byte1 + cnt) & 0xFF).
+      # Gated strictly to CD6 (matching Panda ford_bp_100hz) because non-CD6 gas variants may omit StePinAn_No_Cs.
+      if self.CP.carFingerprint in FORD_CD6_CARS and cp.ts_nanos["SteeringPinion_Data"]["StePinAn_No_Cs"] > 0:
         rel_raw = int(round((pinion["StePinRelInit_An_Sns"] + 3200.0) * 10.0)) & 0xFFFF
         cnt_raw = int(pinion["StePinAn_No_Cnt"]) & 0xF
         expected_cs = (~(((rel_raw >> 8) + (rel_raw & 0xFF) + cnt_raw) & 0xFF)) & 0xFF
         self.pinion_checksum_valid = int(pinion["StePinAn_No_Cs"]) == expected_cs
+      else:
+        self.pinion_checksum_valid = True
     epas = cp.vl["EPAS_INFO"]
     ret.steeringTorque = epas["SteeringColumnTorque"]
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > CarControllerParams.STEER_DRIVER_ALLOWANCE, 5)

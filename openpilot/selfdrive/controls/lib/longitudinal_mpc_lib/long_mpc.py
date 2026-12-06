@@ -468,6 +468,7 @@ class LongitudinalMpc:
 
     self.params = np.zeros((N+1, PARAM_DIM))
     self._stop_line_t_follow: float | None = None
+    self._prev_stop_line_t_follow: float | None = None
     for i in range(N+1):
       self.solver.set(i, 'x', np.zeros(X_DIM))
 
@@ -601,15 +602,26 @@ class LongitudinalMpc:
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]
-    self._stop_line_t_follow = None
+    prev_t_follow = getattr(self, '_prev_stop_line_t_follow', None)
+    target_t_follow = None
     if stop_line_m is not None and math.isfinite(stop_line_m) and 0.0 <= stop_line_m <= 500.0:
       stop_obstacle = stop_line_m + STOP_DISTANCE
       if stop_obstacle < np.min(x_obstacles[0]):
         self.source = LongitudinalPlanSource.cruise
       if bool(np.all(stop_obstacle < np.min(x_obstacles, axis=1))):
         # Stationary stop lines do not need a 1.25-1.75 s moving-car reaction headway.
-        self._stop_line_t_follow = min(t_follow, STOP_LINE_T_FOLLOW)
+        target_t_follow = min(t_follow, STOP_LINE_T_FOLLOW)
       x_obstacles = np.column_stack((x_obstacles, np.full(N + 1, stop_obstacle)))
+    if target_t_follow is not None:
+      self._stop_line_t_follow = target_t_follow
+    elif prev_t_follow is not None and prev_t_follow < t_follow - 1e-4:
+      # Slew-limit upward headway transition (<= 1.0 s/s) when exiting stop-line override
+      # so a lead entering the 10 s horizon never causes a 1-frame 5x headway step slam.
+      ramped = min(t_follow, prev_t_follow + 1.0 * self.dt)
+      self._stop_line_t_follow = ramped if ramped < t_follow - 1e-4 else None
+    else:
+      self._stop_line_t_follow = None
+    self._prev_stop_line_t_follow = self._stop_line_t_follow
 
     self.yref[:,:] = 0.0
     for i in range(N):
@@ -661,11 +673,13 @@ class LongitudinalMpc:
 
     status = self.solution_status
     t = time.monotonic()
-    if self.solution_status != 0:
+    if status != 0:
       if t > self.last_cloudlog_t + 5.0:
         self.last_cloudlog_t = t
-        cloudlog.warning(f"Long mpc reset, solution_status: {self.solution_status}")
+        cloudlog.warning(f"Long mpc reset, solution_status: {status}")
       self.reset()
+      # Preserve solver failure status after reset() so downstream safety vetoes see non-zero status.
+      self.solution_status = status
     return status
 
 
