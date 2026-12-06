@@ -174,7 +174,7 @@ def _baseline_summary(vehicle_fp: str | None) -> str:
   return (
     f"Low-Speed {format_slider_value(KEY_LOW_SPEED, b[KEY_LOW_SPEED])}, "
     f"High-Speed {format_slider_value(KEY_HIGH_SPEED, b[KEY_HIGH_SPEED])}, "
-    f"Dampening {format_slider_value(KEY_HIGH_DAMPENING, b[KEY_HIGH_DAMPENING])}, "
+    f"High-Speed Straight {format_slider_value(KEY_HIGH_DAMPENING, b[KEY_HIGH_DAMPENING])}, "
     f"Lane Change {format_slider_value(KEY_LANE_CHANGE, b[KEY_LANE_CHANGE])}, "
     f"and Lane Centering Strength to {format_slider_value(KEY_LANE_STRENGTH, b[KEY_LANE_STRENGTH])}"
   )
@@ -197,9 +197,9 @@ SLIDER_META: dict[str, dict[str, Any]] = {
     "group": "Angle Steering Feel",
   },
   KEY_HIGH_DAMPENING: {
-    "label": "High-Speed Dampening",
-    "shortLabel": "High-Speed Dampening",
-    "description": "Straightaway damping on the highway. Lower softens twitchiness; higher tightens hold.",
+    "label": "High-Speed Straight Factor",
+    "shortLabel": "High-Speed Straight",
+    "description": "Straight-road response at highway speed in Stratosphere Controller. Lower softens weave; higher tightens hold.",
     "unit": "×",
     "isPercent": False,
     "group": "Angle Steering Feel",
@@ -215,7 +215,7 @@ SLIDER_META: dict[str, dict[str, Any]] = {
   KEY_LANE_STRENGTH: {
     "label": "Lane Centering Strength",
     "shortLabel": "Lane Centering",
-    "description": "How firmly StarPilot holds lane center. Auto-tuner dials this down automatically if 0.20 Hz ping-pong appears.",
+    "description": "How firmly Lane Centering holds lane center. Stratosphere Auto-Tune dials this down automatically if straightaway ping-pong appears.",
     "unit": "%",
     "isPercent": True,
     "group": "Lane Centering",
@@ -1653,24 +1653,25 @@ class AviatorReviewManager:
     is_nextgen = vehicle_fp in FORD_NEXTGEN_CARS
     if is_cd6:
       nextgen_features = [
+        "100 Hz FOPDT Plant Inverse",
         "Filtered Smith Predictor",
-        "Model Preview FF",
-        "0.20 Hz Anti-Hunt",
-        "c3 Clothoid FF",
+        "Straightaway Anti-Hunt",
+        "Verified Nexteer EPS Guards",
+        "Online Angle Auto-Tune",
       ]
     elif is_nextgen and is_nexteer:
       nextgen_features = [
+        "20 Hz FOPDT Plant Inverse",
         "Filtered Smith Predictor",
-        "Model Preview FF",
-        "0.20 Hz Anti-Hunt",
+        "Straightaway Anti-Hunt",
         "Verified Nexteer EPS Guards",
         "Online Angle Auto-Tune",
       ]
     elif is_nextgen:
       nextgen_features = [
+        "20 Hz FOPDT Plant Inverse",
         "Filtered Smith Predictor",
-        "Model Preview FF",
-        "0.20 Hz Anti-Hunt",
+        "Straightaway Anti-Hunt",
         "Online Angle Auto-Tune",
       ]
     elif is_nexteer:

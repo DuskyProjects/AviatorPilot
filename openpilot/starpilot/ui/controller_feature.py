@@ -228,16 +228,19 @@ class ControllerFeature:
     preference = read_preference(self.params, CP, legacy_snapshot=(legacy, legacy_readable))
     valid = preference.valid and legacy_readable and controller_readable and selection.source != 'invalid'
     value = ('On' if preference.enabled else 'Off') if valid else 'Invalid saved preference'
-    if steering_controller(CP) == 'angle' and _is_ford_angle_car(CP):
+    is_ford_angle = steering_controller(CP) == 'angle' and _is_ford_angle_car(CP)
+    if is_ford_angle:
       fp = str(CP.carFingerprint)
       if fp in ('LINCOLN_AVIATOR_MK2', 'FORD_EXPLORER_MK6'):
         model_name = 'Lincoln Aviator' if fp == 'LINCOLN_AVIATOR_MK2' else 'Ford Explorer'
         reason = f'Continuously adapts {model_name} (CD6) Stratosphere Controller feel factors as you drive. Turn off to lock your manual sliders.'
       else:
         reason = 'Continuously adapts Ford Stratosphere Controller steering feel factors as you drive. Turn off to lock your manual sliders.'
+      label = 'Stratosphere Auto-Tune'
     else:
       reason = 'StarPilot’s FLM tuning will attempt to automatically correct torque profiles as you drive.'
-    return FeatureRow(LEARNING_OFF_KEY, 'Use StarPilot Auto Learn', value, preference.raw, ('Off', 'On') if valid else (),
+      label = 'Use StarPilot Auto Learn'
+    return FeatureRow(LEARNING_OFF_KEY, label, value, preference.raw, ('Off', 'On') if valid else (),
                       available=valid and self.authority('preferences'),
                       reason=reason if valid else 'Saved controller or learning preference is unreadable or invalid.',
                       capability=capability, dependencies=((DOCUMENT_KEY, controller), (LEARNING_OFF_KEY, legacy)),

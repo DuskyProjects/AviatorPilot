@@ -161,11 +161,23 @@ class FordBluePilotFeature:
     return float(int(default)) if isinstance(default, bool) else float(default)
 
   def rows(self, parked, *, options=False):
-    if self.capability() is None:
+    capability = self.capability()
+    if capability is None:
       return ()
     if not options:
+      from openpilot.starpilot.ui.ford_cluster_feature import FordClusterFeature
+      has_pinion = capability[0] in FORD_PINION_GEOMETRY_INDEX
+      has_cluster = FordClusterFeature(self.owner).capability() is not None
+      if has_pinion and has_cluster:
+        subtitle = "Tune FOPDT angle steering feel, pinion yaw sensor, and cluster display"
+      elif has_pinion:
+        subtitle = "Tune FOPDT angle steering feel and pinion yaw sensor"
+      elif has_cluster:
+        subtitle = "Tune FOPDT angle steering feel and cluster display"
+      else:
+        subtitle = "Tune FOPDT angle steering feel"
       return (self.row(MODE, parked), FeatureRow("", "Stratosphere Controller Options",
-              "Tune angle steering feel, pinion yaw sensor, and cluster display",
+              subtitle,
               page=FeaturePage.BLUEPILOT, available=True))
     rows = (self.row(PINION, parked), *(self.row(tuning.key, parked) for tuning in TUNING))
     return tuple(row for row in rows if row is not None)

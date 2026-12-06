@@ -309,6 +309,63 @@ class TestUncommandedTurnGuard(unittest.TestCase):
     )
     self.assertEqual(out3, 0.00015)
 
+  def test_blocks_stoplight_low_speed_turning_lead_without_blinker_or_lane_lines(self):
+    # Reproduces Drive 21 seg 10 (t=18.5..23.3s): rolling off a stoplight at 2.5-3.0 m/s
+    # inside an unmarked intersection (pL=0, pR=0, pTR=0) behind a close lead that sweeps right
+    # without signaling while driver has no blinker on.
+    guard = UncommandedTurnGuard()
+    for i in range(250):  # 2.5 s launch from 0.6 -> 2.7 m/s directly behind centered lead
+      v = 0.6 + 2.1 * (i / 250.0)
+      m_launch = _make_model(p_tr=0.0, lane_k=0.0, p_l=0.01, p_r=0.01, lead=(8.0, 0.0, v + 0.3, 1.0))
+      out = guard.update(
+        desired_curvature=-0.0004, v_ego=v, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.45, steering_angle_deg=1.0, lane_change_active=False,
+        model_v2=m_launch, model_valid=True,
+      )
+      self.assertEqual(out, -0.0004)
+
+    # Lead sweeps right (y: +0.2 -> +1.2 m at x=8 m); modelV2 bends +0.0049 right with pTR=0!
+    out = 0.0
+    for i in range(110):  # 0.8 s sweep + 0.3 s sustained pull
+      frac = min(1.0, i / 79.0)
+      ly = 0.2 + 1.0 * frac
+      des = 0.0008 + 0.0041 * frac
+      m_sweep = _make_model(p_tr=0.0, lane_k=0.0, p_l=0.01, p_r=0.01, lead=(8.0, ly, 3.8, 1.0))
+      out = guard.update(
+        desired_curvature=des, v_ego=2.9, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.50, steering_angle_deg=-1.0, lane_change_active=False,
+        model_v2=m_sweep, model_valid=True,
+      )
+    self.assertTrue(guard.last_clamped)
+    self.assertLessEqual(out, max(guard._frozen_ref_k, 0.0) + GUARD_MARGIN_K + 0.00015)
+    self.assertLess(out, 0.0016)  # +49 /10km right yank clamped cleanly down near straight-through baseline
+
+    # If the driver intentionally turns right (-0.95 Nm RIGHT torque) at low speed, guard yields immediately!
+    m_sweep_end = _make_model(p_tr=0.0, lane_k=0.0, p_l=0.01, p_r=0.01, lead=(8.5, 1.2, 4.0, 1.0))
+    guard.update(
+      desired_curvature=0.0049, v_ego=2.9, lat_active=True,
+      left_blinker=False, right_blinker=False, steering_pressed=False,
+      steering_torque=-0.95, steering_angle_deg=-5.0, lane_change_active=False,
+      model_v2=m_sweep_end, model_valid=True,
+    )
+    self.assertFalse(guard.last_clamped)
+    self.assertEqual(guard._guarded_dir, 0)
+
+    # Empty unmarked intersection at 2.9 m/s (no departing lead): NEVER resisted!
+    guard.reset()
+    m_empty = _make_model(p_tr=0.0, lane_k=0.0, p_l=0.01, p_r=0.01, lead=None)
+    for _ in range(50):
+      out_e = guard.update(
+        desired_curvature=0.0060, v_ego=2.9, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=0.0, lane_change_active=False,
+        model_v2=m_empty, model_valid=True,
+      )
+      self.assertEqual(out_e, 0.0060)
+      self.assertFalse(guard.last_clamped)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -70,6 +70,46 @@ class TestDeepAuditBatchA(unittest.TestCase):
     # Genuine 10-speed ICE hold (Aviator/F-150) at 4,200 RPM still feathers to 0.25!
     self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4200.0, 12.0, CAR.LINCOLN_AVIATOR_MK2), 0.25, places=4)
 
+  def test_ford_ice_rpm_shift_guard_breaks_10speed_rev_hang_cleanly(self):
+    from opendbc.car.ford.carcontroller import FordIceRpmShiftGuard
+    from opendbc.car.ford.values import CAR, CarControllerParams
+
+    guard = FordIceRpmShiftGuard()
+    kw = dict(long_active=True, stopping=False, gas_pressed=False, brake_pressed=False, dt=0.02)
+
+    # Normal launch below 3,400 RPM passes full propulsion untouched
+    for _ in range(25):
+      self.assertAlmostEqual(guard.update(1.8, 3240.0, 8.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.8, places=4)
+      self.assertFalse(guard.lifting)
+
+    # Sustained hang >= 3,400 RPM (Drive 21 seg 13) triggers zero-torque lift-off pulse (INACTIVE_GAS) after 0.35 s
+    lifted = False
+    for _ in range(22):  # 0.44 s @ 50 Hz
+      out = guard.update(1.8, 3650.0, 9.0, CAR.LINCOLN_AVIATOR_MK2, **kw)
+      if out == CarControllerParams.INACTIVE_GAS:
+        lifted = True
+        break
+    self.assertTrue(lifted)
+    self.assertTrue(guard.lifting)
+
+    # Once TCM shifts and RPM drops below trigger - 450 (<= 2,950 RPM), lift exits immediately and ramps smoothly back
+    out_post = guard.update(1.5, 2500.0, 9.5, CAR.LINCOLN_AVIATOR_MK2, **kw)
+    self.assertFalse(guard.lifting)
+    self.assertGreaterEqual(out_post, 0.0)
+    self.assertLess(out_post, 0.5)
+    for _ in range(15):
+      out_post = guard.update(1.5, 2500.0, 10.0, CAR.LINCOLN_AVIATOR_MK2, **kw)
+    self.assertAlmostEqual(out_post, 1.5, places=4)
+
+    # Cooldown prevents rapid re-triggering; EVs, non-10-speed Fords, and 0x1FFF sentinels are untouched
+    self.assertGreater(guard.update(1.5, 3700.0, 10.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 0.0)
+    g_other = FordIceRpmShiftGuard()
+    for car_fp, rpm in ((CAR.FORD_MUSTANG_MACH_E_MK1, 4500.0), (CAR.FORD_ESCAPE_MK4, 4500.0), (CAR.LINCOLN_AVIATOR_MK2, 16382.0)):
+      g_other.reset()
+      for _ in range(30):
+        self.assertAlmostEqual(g_other.update(1.8, rpm, 10.0, car_fp, **kw), 1.8, places=4)
+        self.assertFalse(g_other.lifting)
+
   def test_ford_generic_steer_assist_and_delphi_mrr_unpaired_long_scan(self):
     from opendbc.car import structs
     from opendbc.car.ford.radar_interface import DELPHI_MRR_RADAR_RANGE_COVERAGE, RadarInterface

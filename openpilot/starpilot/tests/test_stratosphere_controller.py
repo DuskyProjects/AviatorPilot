@@ -93,12 +93,12 @@ class TestStratosphereController(unittest.TestCase):
     # Highway straight & curve decoded lookahead values
     lk_str, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00025)
     lk_crv, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00150)
-    self.assertAlmostEqual(lk_str, 26.42, delta=0.15)
+    self.assertAlmostEqual(lk_str, 25.37, delta=0.15)
     self.assertAlmostEqual(lk_crv, 32.29, delta=0.15)
     # Autobahn continuity (> 32 m/s)
     lk_fast_str, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00020)
     lk_fast_crv, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00150)
-    self.assertAlmostEqual(lk_fast_str / 38.0, 0.860, places=3)
+    self.assertAlmostEqual(lk_fast_str / 38.0, 0.850, places=3)
     self.assertAlmostEqual(lk_fast_crv / 38.0, 1.085, places=3)
     # Highway dampening strictly isolated above 18.5 m/s on BOTH CD6 and non-CD6!
     for fp in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_MK14, CAR.FORD_ESCAPE_MK4):
@@ -167,6 +167,49 @@ class TestStratosphereController(unittest.TestCase):
     self.assertTrue(seen)
     # 0.21 s raw_lat_delay -> max(0.15, 0.21 - 0.15) = 0.15 (accepted, not rejected to 0.28 fallback!)
     self.assertAlmostEqual(seen[-1], 0.15, places=3)
+
+  def test_straightaway_pingpong_calming_preserves_curve_authority(self):
+    # 1. CD6 straightaway lookahead stays calmly matched to measured straightaway plant (zero 25-55 mph bump)
+    #    while curve lookahead keeps full sharp curve authority.
+    m_cd6 = platform_model_for(CAR.LINCOLN_AVIATOR_MK2)
+    lo_35, _, _, _ = m_cd6.lookahead_m(15.5, 0.0001)
+    lo_55, _, _, _ = m_cd6.lookahead_m(24.5, 0.0001)
+    hi_35, _, _, _ = m_cd6.lookahead_m(15.5, 0.0030)
+    hi_65, _, _, _ = m_cd6.lookahead_m(29.0, 0.0030)
+    self.assertLessEqual(lo_35, 15.2)
+    self.assertLessEqual(lo_55, 22.0)
+    self.assertGreaterEqual(hi_35, 20.8)
+    self.assertGreaterEqual(hi_65, 31.5)
+
+    # 2. Dead-straight highway road: FOPDT inverse FF and Smith trim stay strictly 0.0 (no jitter injection)
+    v = 28.0
+    ctrl = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2, yaw_rates=[0.00008 * v] * len(MODEL_T_IDXS), measured_fn=lambda _cs: 0.00005)
+    cc = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc.actuators.curvature = 0.00015
+    cs = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+    )
+    for _ in range(40):
+      ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+    self.assertEqual(ctrl.last_fopdt_ff, 0.0)
+    self.assertEqual(ctrl.last_smith_trim, 0.0)
+
+    # 3. Low-speed (10 m/s / 22 mph) straightaway oscillation engages damper
+    ctrl.reset_control_state()
+    v_lo = 10.0
+    ctrl.inputs.model.orientationRate.z = [0.0] * len(MODEL_T_IDXS)
+    cs_lo = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v_lo, vEgoRaw=v_lo).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+    )
+    for step in range(1000):  # 10 s @ 100 Hz, 0.25 Hz +-0.0005 wave
+      cc_lo = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc_lo.actuators.curvature = 0.0005 * math.sin(2.0 * math.pi * 0.25 * (step * 0.01))
+      ctrl.update_angle_strategy(cc_lo.as_reader(), cs_lo, cc_lo.as_reader().actuators)
+    self.assertGreater(ctrl.last_hunt_intensity, 0.5)
 
 
 if __name__ == "__main__":

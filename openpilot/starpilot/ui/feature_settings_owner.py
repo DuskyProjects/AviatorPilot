@@ -1117,14 +1117,15 @@ class FeatureSettingsOwner:
       rows.extend(self.torque.manual_rows(capability, parked and self.authority("torque") and
                                          self.authority("parked_preferences") and capability is not None))
     elif page == FeaturePage.TORQUE:
-      title = "Steering & Torque"
+      cp = self.vehicle_params()
+      is_angle_vehicle = cp is not None and str(getattr(cp, "steerControlType", "")) in ("angle", "curvature")
+      title = "Steering" if is_angle_vehicle else "Steering & Torque"
       rows.extend(FordBluePilotFeature(self).rows(parked))
       controller_row = self.controller.row()
       if controller_row is not None:
         rows.append(controller_row)
       rows.append(self.lane_changes.guidance_row(parked))
       from openpilot.starpilot.lateral.controller_selection import turn_assist_supported
-      cp = self.vehicle_params()
       if cp is not None and turn_assist_supported(cp):
         rows.append(self._turn_assist_row(configurable))
       if self._highway_smoothing_capability() is not None:
@@ -1152,6 +1153,8 @@ class FeatureSettingsOwner:
       from openpilot.starpilot.ui.delay_feature import DelayFeature
       delay_row = DelayFeature(self).row()
       if delay_row is not None:
+        if capability is None:
+          numeric_rows = ()
         numeric_rows = tuple(row for row in numeric_rows if not row.key.startswith(('torque:full_delay:', 'torque:automatic_delay:')))
         end = max((i for i, row in enumerate(numeric_rows) if row.key.startswith(('torque:factor:', 'torque:friction:'))), default=-1) + 1
         numeric_rows = numeric_rows[:end] + (delay_row,) + numeric_rows[end:]

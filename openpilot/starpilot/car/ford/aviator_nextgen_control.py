@@ -156,14 +156,14 @@ class AviatorPlantConfig:
   # weave (active only 7.6% on ping-pong segments). Tuning to 0.00015 / 0.00035 with >=3/4 alternating
   # reversals keeps Drive 18/19 curve interference at <=0.3% and subtle 0.00014 ripples untouched (0.0)
   # while catching real straightaway hunting with 32% AC attenuation + 0.24 s phase-lead boost.
-  damper_min_speed_mps: float = 13.0
+  damper_min_speed_mps: float = 8.0
   damper_max_road_kappa: float = 0.00035
   damper_max_cmd_kappa: float = 0.00120
   damper_dc_tau_s: float = 10.0
-  damper_peak_thresh: float = 0.00018
+  damper_peak_thresh: float = 0.00016
   damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
-  damper_max_atten: float = 0.32      # attenuates genuine >=0.18 mrad/m 0.20 Hz hunting without starving straights
+  damper_max_atten: float = 0.38      # attenuates genuine >=0.16 mrad/m 0.20 Hz hunting without starving straights
   damper_extra_lead_s: float = 0.24   # phase-lead boost during active hunting (+18 deg net @ 0.20 Hz)
   damper_decay_tau_s: float = 3.5
   damper_curve_clear_s: float = 0.35  # ignore brief <350 ms horizon ripples before clearing reversal history

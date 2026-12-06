@@ -586,7 +586,7 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
         row = ControllerFeature(owner).learning_row(car_cp)
         if expect_toggle:
           self.assertIsNotNone(row, str(car_cp.carFingerprint))
-          self.assertEqual(row.label, "Use StarPilot Auto Learn")
+          self.assertEqual(row.label, "Stratosphere Auto-Tune")
         else:
           self.assertIsNone(row, str(car_cp.carFingerprint))
 

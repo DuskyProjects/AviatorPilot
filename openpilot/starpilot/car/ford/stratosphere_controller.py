@@ -92,15 +92,17 @@ _EPS_HW_VEL_2NM = (30.0, 20.0, 20.0, 15.0, 10.0, 10.0)
 _EPS_HW_VEL_4NM = (20.0, 20.0, 20.0, 10.0, 5.0, 5.0)
 
 # Decoded Ford CD6 Pure-Pursuit Lookahead half-distance M_eff(v, |kappa|) (meters)
-_CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 17.5, 20.0, 24.5, 29.0, 32.0)
-_CD6_LOOKAHEAD_LO_M = (0.0, 6.0, 12.5, 17.2, 17.8, 18.2, 18.2, 19.4, 24.8, 26.2, 27.52)
-_CD6_LOOKAHEAD_HI_M = (0.0, 6.0, 13.0, 18.5, 20.6, 21.1, 21.1, 22.8, 26.6, 31.8, 34.72)
+# Drive 21 + 1F steady-state straightaway calibration: straightaway M_plant is 13.7-15.5 m at 27-40 mph
+# and 21.0 m at 55 mph (linearly scaling to 27.2 m at 72 mph), while curve M_plant stays on HI_M (20.6-34.72 m).
+_CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 15.0, 17.5, 20.0, 24.5, 29.0, 32.0)
+_CD6_LOOKAHEAD_LO_M = (0.0, 5.0, 9.5, 12.2, 13.4, 14.0, 14.5, 15.5, 17.5, 21.6, 25.0, 27.2)
+_CD6_LOOKAHEAD_HI_M = (0.0, 6.0, 13.0, 18.5, 20.6, 21.1, 21.1, 21.1, 22.8, 26.6, 31.8, 34.72)
 _CD6_LOOKAHEAD_V_MAX = 32.0
-_CD6_LOOKAHEAD_LO_T_S = 0.86
+_CD6_LOOKAHEAD_LO_T_S = 0.85
 _CD6_LOOKAHEAD_HI_T_S = 1.085
 _CD6_CURV_SPEED_BP = (20.0, 25.0)
-_CD6_CURV_LO_VALS = (0.00055, 0.00038)
-_CD6_CURV_HI_VALS = (0.00125, 0.00110)
+_CD6_CURV_LO_VALS = (0.00065, 0.00048)
+_CD6_CURV_HI_VALS = (0.00135, 0.00115)
 
 # Non-CD6 20 Hz smooth 3-point city/highway curvature breakpoints
 _STD_LOW_CURV_BP = (0.0007, 0.0005)
@@ -186,14 +188,15 @@ class FordPlatformModel:
   inv_deadtime_scale: float = 0.85     # fraction of residual dead-time advance (L_yaw - L_mpc)
   inv_max_abs_kappa: float = 0.00085   # rad/m hard safety clamp on FOPDT inverse FF term
   inv_deadzone_city: float = 0.00012   # rad/m straightaway noise floor (<= 19 m/s)
-  inv_deadzone_hwy: float = 0.00010    # rad/m straightaway noise floor (>= 25 m/s)
+  inv_deadzone_hwy: float = 0.000075   # rad/m straightaway noise floor (>= 25 m/s)
   inv_lpf_city_s: float = 0.05
   inv_lpf_hwy_s: float = 0.06
-  # Straightaway non-model LaneCentering residual phase-lead (strictly tapered to 0 on curves)
-  straight_lead_tau_s: float = 0.08    # net phase lead (tau_lead - tau_pole) on quiet straights
-  straight_pole_city_s: float = 0.03
-  straight_pole_hwy_s: float = 0.06
-  straight_lead_max_abs: float = 0.00045
+  # Straightaway non-model LaneCentering residual phase-lead (strictly tapered to 0 on curves;
+  # band-limited by 0.07-0.09 s pole so 20 Hz step ripples never amplify into ping-pong).
+  straight_lead_tau_s: float = 0.03    # net phase lead (tau_lead - tau_pole) on quiet straights
+  straight_pole_city_s: float = 0.07
+  straight_pole_hwy_s: float = 0.09
+  straight_lead_max_abs: float = 0.00030
 
   def lookahead_m(
     self,
@@ -252,7 +255,7 @@ MODEL_CD6_100HZ = FordPlatformModel(
   is_cd6=True,
   steer_step=1,
   plant_config=DEFAULT_AVIATOR_PLANT_CONFIG,
-  gain_low_c_high_v=0.86,
+  gain_low_c_high_v=0.85,
   gain_high_c_high_v=1.085,
   use_decoded_lookahead_table=True,
   inv_entry_scale=0.95,
@@ -260,7 +263,7 @@ MODEL_CD6_100HZ = FordPlatformModel(
   inv_deadtime_scale=0.95,
   inv_max_abs_kappa=0.00085,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000055,
+  inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.05,
   inv_lpf_hwy_s=0.055,
 )
@@ -278,7 +281,7 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   inv_deadtime_scale=0.85,
   inv_max_abs_kappa=0.00060,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000055,
+  inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
 )
@@ -296,7 +299,7 @@ MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
   inv_deadtime_scale=0.85,
   inv_max_abs_kappa=0.00060,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000055,
+  inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
 )
@@ -314,7 +317,7 @@ MODEL_CANFD_SUV_20HZ = FordPlatformModel(
   inv_deadtime_scale=0.85,
   inv_max_abs_kappa=0.00060,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000055,
+  inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
 )
@@ -332,7 +335,7 @@ MODEL_CAN_C2_CD4_20HZ = FordPlatformModel(
   inv_deadtime_scale=0.82,
   inv_max_abs_kappa=0.00058,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000055,
+  inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
 )
@@ -475,6 +478,16 @@ class ExactFopdtInverseFF:
       if not entering:
         dead_raw *= (m.inv_exit_scale / max(m.inv_entry_scale, 1e-3))
 
+      # Smoothly gate FOPDT inverse FF by upcoming road curve magnitude (including 1.0 s horizon)
+      # so flat straightaways never amplify modelV2 derivative jitter while upcoming curves get 100% turn-in.
+      k_far = _interp_model_yaw_rate(1.0, yaw_rates) * inv_v
+      k_curve = max(abs(k_now), abs(k_adv), abs(k_hi), abs(k_far))
+      curve_lo = _interp_1d(v_ego, (19.0, 25.0), (0.00035, 0.00020))
+      curve_hi = _interp_1d(v_ego, (19.0, 25.0), (0.00070, 0.00042))
+      curve_gate = _clip((k_curve - curve_lo) / max(curve_hi - curve_lo, 1e-6), 0.0, 1.0)
+      dead_raw *= curve_gate
+      pole_raw *= curve_gate
+
       combined = dead_raw + pole_raw
       dz = _interp_1d(v_ego, (19.0, 25.0), (m.inv_deadzone_city, m.inv_deadzone_hwy))
       if abs(combined) <= dz:
@@ -512,11 +525,11 @@ class ExactFopdtInverseFF:
     df_dt = (filt - prev_f) / self.dt
     self._lead_filt = filt
 
-    # Net derivative lead = base straightaway lead + anti-hunt boost, tapered out when model FF drives a curve
+    # Net derivative lead = base straightaway lead + bounded anti-hunt phase boost, tapered out on curves
     h = _clip(float(hunt_intensity), 0.0, 1.0)
     ff_activity = _clip(abs(self._ff_lpf) / 0.00020, 0.0, 1.0)
-    base_lead = (m.straight_lead_tau_s if lane_centering_enabled else 0.04) * (1.0 - ff_activity)
-    net_lead_tau = base_lead + cfg.damper_extra_lead_s * h
+    base_lead = (m.straight_lead_tau_s if lane_centering_enabled else min(m.straight_lead_tau_s, 0.025)) * (1.0 - ff_activity)
+    net_lead_tau = base_lead + min(cfg.damper_extra_lead_s, 0.14) * h
     # Exact pole-cancelled lead: kappa_ref passes through with ZERO lag on large steps/evasive maneuvers,
     # while ONLY the extra straightaway derivative lead bonus is bounded within +-straight_lead_max_abs.
     lead_bonus = _clip(net_lead_tau * df_dt, -m.straight_lead_max_abs, m.straight_lead_max_abs)
@@ -857,7 +870,7 @@ class StratosphereController:
     pinion_fb = bool(getattr(self.inputs, "bp_pinion_curvature_enabled", False) and not pinion_cs_fault)
     smith_trim = self.smith.update(
       kappa_cmd, current_curvature, v_ego, lat_delay,
-      clean=trim_clean, pinion_feedback=pinion_fb,
+      clean=trim_clean, road_kappa_max=road_k_damper, pinion_feedback=pinion_fb,
     )
     self.last_smith_trim = smith_trim
 

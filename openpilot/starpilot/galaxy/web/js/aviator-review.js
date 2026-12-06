@@ -23,7 +23,7 @@ function formatTimestamp(ts) {
 }
 
 function formatReason(reason, source) {
-  if (source === "manual") return "Adjusted manually in Galaxy"
+  if (source === "manual") return "Adjusted manually in Stratosphere"
   if (source === "reset") return reason === "reset_ford_baseline" ? "Reset to Ford baseline" : "Reset to AviatorPilot verified baseline"
   if (!reason) return "Automatic online curve/lane adaptation"
   return reason
@@ -92,7 +92,7 @@ export const AviatorReviewPanel = {
     baselineLabel() { return this.data?.baselineLabel || (this.data?.isCd6 === false ? "Ford Baseline" : "CD6 Baseline") },
     baselineSummary() {
       return this.data?.baselineSummary ||
-        "Low-Speed 1.00×, High-Speed 1.00×, Dampening 1.00×, Lane Change 1.00×, and Lane Centering Strength to 80%"
+        "Low-Speed 1.00×, High-Speed 1.00×, High-Speed Straight 1.00×, Lane Change 1.00×, and Lane Centering Strength to 100%"
     },
     heroTitle() {
       if (!this.data) return "Loading Ford angle review…"

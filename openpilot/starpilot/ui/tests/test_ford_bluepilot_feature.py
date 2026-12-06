@@ -270,3 +270,31 @@ def test_invalid_controller_cannot_silently_enable_library(tmp_path, raw):
   assert rows(o)[MODE].value == 'Invalid saved value'
   assert rows(o)[MODE].repair_value == 'Stratosphere Controller'
   assert startup_params(o.params, enabled=True) == {'disable_BP_lat_UI': '1'}
+
+
+def test_galaxy_settings_are_vehicle_relevant_for_angle_fords(tmp_path):
+  from openpilot.starpilot.galaxy.setting_descriptions import description
+  from openpilot.starpilot.ui.feature_settings_owner import FeatureSettingsOwner
+
+  # Aviator (Classic CAN CD6): pinion yes, cluster display no; torque page titled "Steering" with Stratosphere Auto-Tune
+  o_av = owner(tmp_path / "av", CAR.LINCOLN_AVIATOR_MK2)
+  _, opts_av = FordBluePilotFeature(o_av).rows(True)
+  assert "pinion yaw sensor" in opts_av.value and "cluster display" not in opts_av.value
+
+  native_av = FeatureSettingsOwner(o_av.params, vehicle_params=o_av.vehicle_params,
+                                   vehicle_fingerprint=o_av.vehicle_fingerprint, authority=o_av.authority)
+  st_steer = native_av.snapshot("torque", parked=True, system_long=False, lateral_context=True, metric=False)
+  assert st_steer.title == "Steering"
+  auto_row = next(r for r in st_steer.rows if r.key == "ForceAutoTuneOff")
+  assert auto_row.label == "Stratosphere Auto-Tune"
+  auto_desc = description(auto_row)
+  assert "Stratosphere Controller" in auto_desc and "FLM" not in auto_desc
+
+  st_dev = native_av.snapshot("torque/developer", parked=True, system_long=False, lateral_context=True, metric=False)
+  assert any(r.key == "steering_delay" for r in st_dev.rows)
+  assert not any("torque tuning is unavailable" in r.value for r in st_dev.rows)
+
+  # Edge MK2 (no pinion, no cluster): subtitle reflects only FOPDT angle steering feel
+  o_edge = owner(tmp_path / "edge", CAR.FORD_EDGE_MK2)
+  _, opts_edge = FordBluePilotFeature(o_edge).rows(True)
+  assert opts_edge.value == "Tune FOPDT angle steering feel"

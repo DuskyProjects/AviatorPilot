@@ -116,6 +116,105 @@ def apply_ford_ice_rpm_shift_guard(gas: float, engine_rpm: float, v_ego: float, 
   return float(min(gas, rpm_cap))
 
 
+class FordIceRpmShiftGuard:
+  """Stateful zero-torque lift-off upshift guard for Ford 10R60/10R80 ICE transmissions under OP long.
+
+  Real Drive 21 seg 13 telemetry showed that merely capping AccPrpl_A_Rq at +0.25 m/s^2 can trap
+  the 10R60 TCM at ~4,200 RPM / 22 mph (positive ACC torque demand suppresses lift-foot upshift,
+  while +0.25 m/s^2 cannot accelerate fast enough to reach the high-load 1->2 shift line).
+  When sustained high RPM persists under positive ACC propulsion, this guard issues a brief
+  (<= 0.45 s) zero-propulsion torque lift (INACTIVE_GAS, zero braking) so the TCM executes an
+  immediate clean upshift, exits early once RPM drops, and smoothly ramps torque back in.
+  """
+
+  HANG_CONFIRM_S = 0.35
+  LIFT_MAX_S = 0.45
+  RAMP_BACK_S = 0.25
+  COOLDOWN_S = 1.50
+  RPM_SHIFT_DROP = 450.0
+  MAX_SPEED_MPS = 28.0
+
+  def __init__(self) -> None:
+    self.reset()
+
+  def reset(self) -> None:
+    self._hang_s = 0.0
+    self._lift_s = 0.0
+    self._lift_rpm_target = 0.0
+    self._ramp_s = 0.0
+    self._cooldown_s = 0.0
+
+  @property
+  def lifting(self) -> bool:
+    return self._lift_s > 0.0
+
+  def update(
+    self,
+    gas: float,
+    engine_rpm: float,
+    v_ego: float,
+    car_fingerprint: str,
+    *,
+    long_active: bool,
+    stopping: bool,
+    gas_pressed: bool,
+    brake_pressed: bool,
+    dt: float = CarControllerParams.ACC_CONTROL_STEP * DT_CTRL,
+  ) -> float:
+    if (car_fingerprint not in FORD_10SPEED_ICE_CARS or not long_active or stopping or
+        gas_pressed or brake_pressed or not math.isfinite(gas) or not math.isfinite(v_ego)):
+      self.reset()
+      return float(gas)
+
+    if not math.isfinite(engine_rpm) or engine_rpm <= 300.0 or engine_rpm > 8500.0:
+      self._hang_s = 0.0
+      self._lift_s = 0.0
+      return float(gas)
+
+    if self._cooldown_s > 0.0:
+      self._cooldown_s = max(0.0, self._cooldown_s - dt)
+
+    # Active zero-torque lift-off pulse: drop AccPrpl_A_Rq to INACTIVE_GAS (zero braking) until
+    # the TCM completes the upshift (RPM drops >= 450 below trigger) or LIFT_MAX_S elapses.
+    if self._lift_s > 0.0:
+      if gas <= 0.0:
+        self._lift_s = 0.0
+        self._hang_s = 0.0
+        return float(gas)
+      self._lift_s = max(0.0, self._lift_s - dt)
+      if engine_rpm <= self._lift_rpm_target or self._lift_s <= 0.0:
+        self._lift_s = 0.0
+        self._hang_s = 0.0
+        self._ramp_s = self.RAMP_BACK_S
+        self._cooldown_s = self.COOLDOWN_S
+      else:
+        return float(CarControllerParams.INACTIVE_GAS)
+
+    # Smooth post-shift torque re-application so there is no driveline clunk after upshift.
+    if self._ramp_s > 0.0:
+      self._ramp_s = max(0.0, self._ramp_s - dt)
+      if gas > 0.0:
+        frac = 1.0 - (self._ramp_s / self.RAMP_BACK_S)
+        gas = float(gas) * max(0.0, min(1.0, frac))
+
+    if gas <= 0.0 or v_ego >= self.MAX_SPEED_MPS:
+      self._hang_s = 0.0
+      return float(gas)
+
+    rpm_trigger = float(np.interp(v_ego, [18.0, self.MAX_SPEED_MPS], [3400.0, 4000.0]))
+    if engine_rpm >= rpm_trigger and self._cooldown_s <= 0.0:
+      self._hang_s += dt
+      if self._hang_s >= self.HANG_CONFIRM_S:
+        self._lift_s = self.LIFT_MAX_S
+        self._lift_rpm_target = rpm_trigger - self.RPM_SHIFT_DROP
+        self._hang_s = 0.0
+        return float(CarControllerParams.INACTIVE_GAS)
+    else:
+      self._hang_s = max(0.0, self._hang_s - 2.0 * dt)
+
+    return apply_ford_ice_rpm_shift_guard(gas, engine_rpm, v_ego, car_fingerprint)
+
+
 def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: float, car_fingerprint: str,
                           *, stopping: bool, standstill: bool, fcw: bool) -> tuple[float, float]:
   if fcw:
@@ -150,6 +249,7 @@ class CarController(CarControllerBase):
     self.anti_overshoot_curvature_last = 0
     self.accel = 0.0
     self.gas = 0.0
+    self.rpm_shift_guard = FordIceRpmShiftGuard()
     self.bp_speed_allow = False
     self.bp_accel_last = 0.0
     self.brake_request = False
@@ -299,7 +399,11 @@ class CarController(CarControllerBase):
       accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, accel_max))
       gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, accel_max))
       if CC.longActive:
-        gas = apply_ford_ice_rpm_shift_guard(gas, getattr(CS, "engine_rpm", 0.0), CS.out.vEgo, self.CP.carFingerprint)
+        gas = self.rpm_shift_guard.update(
+          gas, getattr(CS, "engine_rpm", 0.0), CS.out.vEgo, self.CP.carFingerprint,
+          long_active=bool(CC.longActive), stopping=stopping,
+          gas_pressed=bool(CS.out.gasPressed), brake_pressed=bool(CS.out.brakePressed),
+        )
         radar_valid = bool(getattr(self.bluepilot_inputs, "radar_valid", False)) if self.bluepilot_inputs is not None else False
         lead_one = getattr(self.bluepilot_inputs, "lead_one", None) if radar_valid else None
         lead_two = getattr(self.bluepilot_inputs, "lead_two", None) if radar_valid else None
@@ -310,6 +414,9 @@ class CarController(CarControllerBase):
           fcw_active=bool(fcw_alert or CS.out.stockFcw or CS.out.stockAeb),
           lead_one=lead_one, lead_two=lead_two, radar_valid=radar_valid, accel_max=accel_max,
         )
+
+      else:
+        self.rpm_shift_guard.reset()
 
       # Both gas and accel are in m/s^2, accel is used solely for braking
       if not CC.longActive or gas < CarControllerParams.MIN_GAS:
