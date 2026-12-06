@@ -644,20 +644,23 @@ class Controls:
     elif getattr(self, 'model_turn_assist', None) is not None:
       self.model_turn_assist.reset()
       self.model_turn_assist.twitch_guard_armed = update_twitch_guard(False, CS.vEgo, CS.standstill)
-    if getattr(self, 'uncommanded_turn_guard', None) is not None and not self.sm.valid['lateralManeuverPlan']:
-      new_desired_curvature = self.uncommanded_turn_guard.update(
-        desired_curvature=new_desired_curvature,
-        v_ego=CS.vEgo,
-        lat_active=CC.latActive,
-        left_blinker=bool(CS.leftBlinker),
-        right_blinker=bool(CS.rightBlinker),
-        steering_pressed=bool(CS.steeringPressed),
-        steering_torque=float(CS.steeringTorque),
-        steering_angle_deg=float(CS.steeringAngleDeg),
-        lane_change_active=model_v2.meta.laneChangeState != LaneChangeState.off,
-        model_v2=model_v2,
-        model_valid=bool(self.sm.all_checks(['modelV2'])),
-      )
+    if getattr(self, 'uncommanded_turn_guard', None) is not None:
+      if not self.sm.valid['lateralManeuverPlan']:
+        new_desired_curvature = self.uncommanded_turn_guard.update(
+          desired_curvature=new_desired_curvature,
+          v_ego=CS.vEgo,
+          lat_active=CC.latActive,
+          left_blinker=bool(CS.leftBlinker),
+          right_blinker=bool(CS.rightBlinker),
+          steering_pressed=bool(CS.steeringPressed),
+          steering_torque=float(CS.steeringTorque),
+          steering_angle_deg=float(CS.steeringAngleDeg),
+          lane_change_active=model_v2.meta.laneChangeState != LaneChangeState.off,
+          model_v2=model_v2,
+          model_valid=bool(self.sm.all_checks(['modelV2'])),
+        )
+      else:
+        self.uncommanded_turn_guard.reset()
     if not assist_ready and self.CP.carFingerprint in FROGGER_ANGLE_SIBLINGS | {SUBARU_CAR.SUBARU_LEGACY_2025}:
       subaru_gear_ok = CS.gearShifter in (car.CarState.GearShifter.drive, car.CarState.GearShifter.low, car.CarState.GearShifter.manumatic)
       if self.sm.all_checks(['modelV2']) and not CS.steerFaultTemporary and not CS.steerFaultPermanent and subaru_gear_ok:
