@@ -516,7 +516,7 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       eps_current_amps=55.0,  # Must NOT block learning on non-Nexteer GE1 Mach-E!
       chassis_drive_mode=0,
     )
-    for _ in range(100):  # 5.0 s @ 20 Hz
+    for _ in range(120):  # 6.0 s @ 20 Hz (> 1.5 s settle + 3.5 s curve window)
       ctrl_me.update_angle_strategy(cc_me.as_reader(), CS_me, cc_me.as_reader().actuators)
     self.assertGreater(ctrl_me.autotuner.get_targets()[KEY_LOW_SPEED], 1.0)
     ctrl_me.sync_autotuned_factors()
@@ -541,7 +541,7 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     CS_esc = SimpleNamespace(out=cs_esc_out.as_reader(), lat_ctl_lim_stat=0, eps_current_amps=55.0)
     cc_esc = structs.CarControl.new_message(enabled=True, latActive=True)
     cc_esc.actuators.curvature = 0.004
-    for frame in range(0, 500, 5):  # 5.0 s @ 20 Hz
+    for frame in range(0, 600, 5):  # 6.0 s @ 20 Hz (> 1.5 s settle + 3.5 s curve window)
       bp_esc.update(frame_in, frame)
       bp_esc.step_lateral(cc_esc.as_reader(), CS_esc, cc_esc.as_reader().actuators, 0.0)
     bp_esc.update(frame_in, 500)

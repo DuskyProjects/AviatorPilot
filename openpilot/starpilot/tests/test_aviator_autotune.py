@@ -60,7 +60,7 @@ class AviatorAutoTuneTest(unittest.TestCase):
   def test_low_speed_understeer_adapts_upward_and_persists(self):
     tuner = AviatorAngleAutoTuner()
     # Car achieves only 80% of requested curvature in a 14 m/s curve -> should nudge UP.
-    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032)
+    _feed(tuner, seconds=5.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032)
     self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
     self.assertEqual(tuner.get_targets()[KEY_HIGH_SPEED], 1.0)
     pending = tuner.consume_pending_writes()
@@ -72,7 +72,7 @@ class AviatorAutoTuneTest(unittest.TestCase):
   def test_high_speed_oversteer_adapts_downward(self):
     tuner = AviatorAngleAutoTuner()
     # Car overshoots requested highway curve by 20% -> should nudge DOWN.
-    _feed(tuner, seconds=4.5, v_ego=28.0, cmd_fn=lambda _: 0.002, meas_fn=lambda _: 0.0024)
+    _feed(tuner, seconds=5.5, v_ego=28.0, cmd_fn=lambda _: 0.002, meas_fn=lambda _: 0.0024)
     self.assertLess(tuner.get_targets()[KEY_HIGH_SPEED], 1.0)
     self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
 
@@ -159,7 +159,7 @@ class AviatorAutoTuneTest(unittest.TestCase):
 
   def test_manual_galaxy_override_wins_and_starts_grace_period(self):
     tuner = AviatorAngleAutoTuner()
-    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.003)
+    _feed(tuner, seconds=5.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.003)
     self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
     # User sets slider to 0.92 in Galaxy -> tuner adopts 0.92 immediately and clears pending writes.
     tuner.sync_saved({KEY_LOW_SPEED: 0.92})
@@ -173,15 +173,15 @@ class AviatorAutoTuneTest(unittest.TestCase):
   def test_auto_learn_off_locks_all_sliders(self):
     tuner = AviatorAngleAutoTuner()
     tuner.set_enabled(False)
-    _feed(tuner, seconds=5.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025)
+    _feed(tuner, seconds=5.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025)
     self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
     self.assertEqual(tuner.consume_pending_writes(), {})
 
   def test_100hz_cadence_and_real_aviator_delay_matches_20hz(self):
     tuner_20 = AviatorAngleAutoTuner()
     tuner_100 = AviatorAngleAutoTuner()
-    _feed(tuner_20, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, delay_s=0.45, dt=0.05)
-    _feed(tuner_100, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, delay_s=0.45, dt=0.01)
+    _feed(tuner_20, seconds=5.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, delay_s=0.45, dt=0.05)
+    _feed(tuner_100, seconds=5.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, delay_s=0.45, dt=0.01)
     self.assertGreater(tuner_100.get_targets()[KEY_LOW_SPEED], 1.0)
     self.assertEqual(tuner_100.get_targets()[KEY_LOW_SPEED], tuner_20.get_targets()[KEY_LOW_SPEED])
 
@@ -202,8 +202,8 @@ class AviatorAutoTuneTest(unittest.TestCase):
     _feed(tuner, seconds=3.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025,
           chassis_drive_mode=3, dt=0.01)
     self.assertEqual(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
-    # Staying in Excite (3) for another 2.0 s cleanly adapts
-    _feed(tuner, seconds=2.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025,
+    # Staying in Excite (3) for another 2.5 s cleanly adapts
+    _feed(tuner, seconds=2.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0025,
           chassis_drive_mode=3, dt=0.01)
     self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
 
@@ -214,13 +214,13 @@ class AviatorAutoTuneTest(unittest.TestCase):
     self.assertEqual(tuner.get_factor(KEY_LOW_SPEED), 1.08)
     self.assertEqual(tuner.consume_pending_writes(), {})
     # Immediate clean understeer adapts without waiting 60 s grace period
-    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, dt=0.01)
+    _feed(tuner, seconds=5.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, dt=0.01)
     self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.08)
     self.assertTrue(tuner.get_last_reason(KEY_LOW_SPEED).startswith("gain_ratio="))
 
   def test_mark_persisted_survives_when_params_thread_is_sole_sync_owner(self):
     tuner = AviatorAngleAutoTuner()
-    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, dt=0.01)
+    _feed(tuner, seconds=5.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032, dt=0.01)
     pending = tuner.consume_pending_writes()
     self.assertIn(KEY_LOW_SPEED, pending)
     _, new_val = pending[KEY_LOW_SPEED]
@@ -233,7 +233,7 @@ class AviatorAutoTuneTest(unittest.TestCase):
   def test_100hz_quantized_speed_steps_learn_cleanly_with_kalman_a_ego(self):
     tuner = AviatorAngleAutoTuner()
     # Simulate 50 Hz 0.03 m/s speed quantization on a 100 Hz tick (which used to look like 3.0 m/s^2!)
-    for i in range(450):
+    for i in range(550):
       v = 14.0 + 0.03 * ((i // 2) % 2)
       tuner.observe(
         dt=0.01, lat_active=True, v_ego=v, a_ego=0.15, kappa_cmd=0.004, measured_curvature=0.0032,
@@ -245,7 +245,7 @@ class AviatorAutoTuneTest(unittest.TestCase):
 
   def test_eps_current_0xfff_sentinel_does_not_block_learning(self):
     tuner = AviatorAngleAutoTuner()
-    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032,
+    _feed(tuner, seconds=5.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032,
           eps_current_amps=140.75, a_ego=0.1, dt=0.01)
     self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], 1.0)
 
@@ -336,16 +336,16 @@ class AviatorAutoTuneTest(unittest.TestCase):
 
   def test_persist_interval_throttles_repeat_writes_to_120s(self):
     tuner = AviatorAngleAutoTuner()
-    _feed(tuner, seconds=4.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032)
+    _feed(tuner, seconds=5.5, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032)
     pending = tuner.consume_pending_writes()
     self.assertIn(KEY_LOW_SPEED, pending)
     tuner.mark_persisted(KEY_LOW_SPEED, pending[KEY_LOW_SPEED][1])
-    # Second adaptation after 20 s cooldown updates target in memory, but holds disk write until 120 s
-    _feed(tuner, seconds=25.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032)
+    # Second adaptation after 40 s cooldown updates target in memory, but holds disk write until 120 s
+    _feed(tuner, seconds=45.0, v_ego=14.0, cmd_fn=lambda _: 0.004, meas_fn=lambda _: 0.0032)
     self.assertGreater(tuner.get_targets()[KEY_LOW_SPEED], pending[KEY_LOW_SPEED][1])
     self.assertEqual(tuner.consume_pending_writes(), {})
     # After >= 120 s elapsed since last persist, write becomes ready
-    _feed(tuner, seconds=100.0, v_ego=14.0, cmd_fn=lambda _: 0.0001, meas_fn=lambda _: 0.0001)
+    _feed(tuner, seconds=80.0, v_ego=14.0, cmd_fn=lambda _: 0.0001, meas_fn=lambda _: 0.0001)
     self.assertIn(KEY_LOW_SPEED, tuner.consume_pending_writes())
 
   def test_low_speed_bucket_ignores_sub_28mph_and_lane_pingpong_ignores_curves(self):
@@ -478,12 +478,12 @@ class AviatorAutoTuneTest(unittest.TestCase):
     )
     self.assertEqual(tuner_floor.get_targets()[KEY_HIGH_DAMPENING], 0.75)
 
-    # Device previously stranded at legacy 0.50x auto_min smoothly steps upward (+0.01) under understeer
+    # Device previously stranded at legacy 0.50x auto_min smoothly steps upward (+0.03) under understeer
     # without snapping abruptly to 0.75x, while manual <0.50x edits (e.g. 0.40x) stay strictly respected.
     tuner_stranded = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.50})
     _feed(tuner_stranded, seconds=8.0, v_ego=29.0, delay_s=0.22,
           cmd_fn=lambda _: 0.00035, meas_fn=lambda _: 0.00018)
-    self.assertEqual(tuner_stranded.get_targets()[KEY_HIGH_DAMPENING], 0.51)
+    self.assertEqual(tuner_stranded.get_targets()[KEY_HIGH_DAMPENING], 0.53)
 
     tuner_manual_low = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.40})
     _feed(tuner_manual_low, seconds=8.0, v_ego=29.0, delay_s=0.22,
@@ -529,17 +529,17 @@ class AviatorAutoTuneTest(unittest.TestCase):
           cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.0040, damper_active=True)
     self.assertEqual(tuner_dmp.get_targets()[KEY_LOW_SPEED], 1.0)
 
-    # 4. Mild 8% error (gain_ratio=1.08 < 1.12 fast threshold) requires 2 agreeing windows;
-    #    1 single mild corner holds steady, and 2 consecutive agreeing corners adapt smoothly.
+    # 4. Mild 14% single-corner error (gain_ratio=1.14 < 1.195 fast threshold) requires 2 agreeing windows;
+    #    1 single corner holds steady, and 2 consecutive agreeing 3.5s windows adapt smoothly by 0.01.
     tuner_mild = AviatorAngleAutoTuner()
-    _feed(tuner_mild, seconds=4.2, v_ego=15.0, delay_s=0.20,
-          cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.00324)  # 1.08x for 1st 2.5s window
+    _feed(tuner_mild, seconds=5.2, v_ego=15.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.00342)  # 1.14x for 1st 3.5s window
     self.assertEqual(tuner_mild.get_targets()[KEY_LOW_SPEED], 1.0)
     self.assertEqual(tuner_mild.get_diagnostics()[KEY_LOW_SPEED]["streakCount"], 1)
-    # 2nd consecutive agreeing 2.5s window confirms persistent +8% oversteer -> steps down
-    _feed(tuner_mild, seconds=2.6, v_ego=15.0, delay_s=0.20,
-          cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.00324)
-    self.assertLess(tuner_mild.get_targets()[KEY_LOW_SPEED], 1.0)
+    # 2nd consecutive agreeing 3.5s window confirms persistent +14% oversteer -> steps down by 0.01
+    _feed(tuner_mild, seconds=3.6, v_ego=15.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.00342)
+    self.assertEqual(tuner_mild.get_targets()[KEY_LOW_SPEED], 0.99)
     self.assertIn(",r=", tuner_mild.get_last_reason(KEY_LOW_SPEED))
 
   def test_highway_straight_ac_ols_rejects_rms_inflation_dc_crown_and_understeer_osc(self):
@@ -608,6 +608,39 @@ class AviatorAutoTuneTest(unittest.TestCase):
       meas_fn=lambda t: 0.00030 * math.sin(2.0 * math.pi * 0.20 * max(0.0, t - 0.50)),
     )
     self.assertEqual(tuner_calm.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+
+  def test_non_cd6_mache_curve_isolation_cap_and_low_dampening_lock(self):
+    # Reproduces Issues #5/#6 (Mach-E):
+    # 1. Non-CD6 (is_cd6=False) must NOT learn FordLowSpeedFactor_ang from gentle 1.5/km sweepers
+    #    (where low_gain_calc still owns >50% of gain) or FordHighSpeedFactor_ang from 1.2/km sweepers.
+    tuner_me = AviatorAngleAutoTuner(is_cd6=False)
+    _feed(tuner_me, seconds=8.0, v_ego=15.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0015, meas_fn=lambda _: 0.0010)
+    self.assertEqual(tuner_me.get_targets()[KEY_LOW_SPEED], 1.0)
+    _feed(tuner_me, seconds=8.0, v_ego=27.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0012, meas_fn=lambda _: 0.0008)
+    self.assertEqual(tuner_me.get_targets()[KEY_HIGH_SPEED], 1.0)
+
+    # 2. Genuine >=2.2/km city curve and >=1.5/km highway curve DO adapt cleanly, and non-CD6
+    #    FordLowSpeedFactor_ang caps at 1.15x (preventing 1.30 * 1.25 = 1.625x sharp-turn oversteer).
+    tuner_cap = AviatorAngleAutoTuner({KEY_LOW_SPEED: 1.15}, is_cd6=False)
+    _feed(tuner_cap, seconds=8.0, v_ego=15.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.0020)
+    self.assertEqual(tuner_cap.get_targets()[KEY_LOW_SPEED], 1.15)
+    # Previously over-tuned non-CD6 device at 1.25x smoothly walks back down on oversteer!
+    tuner_walk = AviatorAngleAutoTuner({KEY_LOW_SPEED: 1.25}, is_cd6=False)
+    _feed(tuner_walk, seconds=8.0, v_ego=15.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.0038)
+    self.assertEqual(tuner_walk.get_targets()[KEY_LOW_SPEED], 1.24)
+
+    # 3. Stranded FordHighSpeedDampening_ang (<0.75) blocks upward curve-factor cross-contamination.
+    tuner_lock = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.52}, is_cd6=False)
+    _feed(tuner_lock, seconds=8.0, v_ego=15.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0030, meas_fn=lambda _: 0.0020)
+    _feed(tuner_lock, seconds=8.0, v_ego=27.0, delay_s=0.20,
+          cmd_fn=lambda _: 0.0020, meas_fn=lambda _: 0.0014)
+    self.assertEqual(tuner_lock.get_targets()[KEY_LOW_SPEED], 1.0)
+    self.assertEqual(tuner_lock.get_targets()[KEY_HIGH_SPEED], 1.0)
 
 
 if __name__ == "__main__":

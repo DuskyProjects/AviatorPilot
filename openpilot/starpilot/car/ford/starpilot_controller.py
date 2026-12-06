@@ -84,6 +84,7 @@ _CD6_LOOKAHEAD_CURV_SPEED_BP = (20.0, 25.0)
 _CD6_LOOKAHEAD_CURV_LO_VALS = (0.00055, _CD6_LOOKAHEAD_CURV_LO)
 _CD6_LOOKAHEAD_CURV_HI_VALS = (0.00125, _CD6_LOOKAHEAD_CURV_HI)
 _GAIN_SPEED_BP = (13.5, 26.82)
+_NEXTGEN_DAMP_SPEED_BP = (18.5, 26.82)    # keep FordHighSpeedDampening_ang strictly above city/suburban speeds
 _NEXTGEN_LOW_CURV_BP = (0.0007, 0.0005)   # non-CD6 Next-Gen: calm straightaways at both city & highway
 _NEXTGEN_MID_CURV_BP = (0.0025, 0.0014)   # non-CD6 Next-Gen: reaches hwy_mid cleanly on 1.1-1.2 m/s^2 sweepers
 _NEXTGEN_HIGH_CURV_BP = (0.0060, 0.0026)  # non-CD6 Next-Gen: reaches calibrated hwy_high within PSCM 2.0 m/s^2 envelope
@@ -346,7 +347,7 @@ class StarPilotFordController:
     self._autotune_accum_dt = 0.0
     self._autotune_dirty = False
     self._autotune_damper_active = False
-    self.autotuner = AviatorAngleAutoTuner() if self._supports_autotune else None
+    self.autotuner = AviatorAngleAutoTuner(is_cd6=self._is_aviator) if self._supports_autotune else None
 
   @property
   def nextgen_telemetry(self) -> dict[str, float]:
@@ -682,9 +683,18 @@ class StarPilotFordController:
     chassis_drive_mode = int(getattr(CS, 'chassis_drive_mode', 0)) if is_aviator else 0
 
     # Speed-interpolated gain: at low speed both curves use 1.0; at high speed the params take effect.
-    self.low_gain_calc = _interp_1d(
-      v_ego, _GAIN_SPEED_BP, (1.0, (self.path_angle_gain_lowC_highV * self.user_dampening_factor))
-    )
+    # On non-CD6 Next-Gen Fords, keep FordHighSpeedDampening_ang above 18.5 m/s (41 mph) so highway
+    # dampening can never drag down city/suburban straightaways or cross-contaminate low-speed curve learning.
+    if self.use_nextgen_control and not is_aviator:
+      _ng_damp_scale = _interp_1d(v_ego, _NEXTGEN_DAMP_SPEED_BP, (1.0, self.user_dampening_factor))
+      self.low_gain_calc = _interp_1d(
+        v_ego, _GAIN_SPEED_BP, (1.0, (self.path_angle_gain_lowC_highV * _ng_damp_scale))
+      )
+    else:
+      _ng_damp_scale = self.user_dampening_factor
+      self.low_gain_calc = _interp_1d(
+        v_ego, _GAIN_SPEED_BP, (1.0, (self.path_angle_gain_lowC_highV * self.user_dampening_factor))
+      )
     if is_aviator and chassis_drive_mode in (3, 4):
       # Lincoln Excite/Sport mode firms EPS rack response; add 5% on-center highway damping
       self.low_gain_calc *= 0.95
@@ -721,7 +731,7 @@ class StarPilotFordController:
       # so calibrated highC highway gains (Mach-E 1.10, Escape MK4.5 1.05, C2/CD4 1.15) are physically
       # reachable within PSCM's 2.0 m/s^2 envelope (BOF 0.95/0.95 stays flat across highway curves).
       hwy_high = self.path_angle_gain_highC_highV * self.high_speed_curv_factor
-      hwy_mid = 0.5 * (self.path_angle_gain_lowC_highV * self.user_dampening_factor + hwy_high)
+      hwy_mid = 0.5 * (self.path_angle_gain_lowC_highV * _ng_damp_scale + hwy_high)
       self.mid_gain_calc = _interp_1d(
         v_ego, _GAIN_SPEED_BP,
         ((1.15 * self.low_speed_curv_factor), hwy_mid)

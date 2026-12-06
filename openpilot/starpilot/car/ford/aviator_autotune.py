@@ -73,12 +73,12 @@ SPECS: dict[str, ParamSpec] = {
     auto_min=0.75,
     auto_max=1.35,
     step=0.01,
-    max_update=0.02,
-    min_duration_s=2.5,   # 2.5 s of clean low/mid-speed cornering (cadence-independent)
-    cooldown_s=20.0,
+    max_update=0.01,
+    min_duration_s=3.5,   # 3.5 s of clean low/mid-speed cornering (multi-corner average, no single-turn whipsaw)
+    cooldown_s=40.0,
     deadband_low=0.95,
     deadband_high=1.05,
-    min_energy_s=2.5 * (0.0012 ** 2),
+    min_energy_s=3.5 * (0.0012 ** 2),
   ),
   KEY_HIGH_SPEED: ParamSpec(
     key=KEY_HIGH_SPEED,
@@ -88,12 +88,12 @@ SPECS: dict[str, ParamSpec] = {
     auto_min=0.75,
     auto_max=1.35,
     step=0.01,
-    max_update=0.02,
-    min_duration_s=2.5,   # 2.5 s of clean highway curves
-    cooldown_s=20.0,
+    max_update=0.01,
+    min_duration_s=3.5,   # 3.5 s of clean highway curves
+    cooldown_s=40.0,
     deadband_low=0.95,
     deadband_high=1.05,
-    min_energy_s=2.5 * (0.0010 ** 2),
+    min_energy_s=3.5 * (0.0010 ** 2),
   ),
   KEY_HIGH_DAMPENING: ParamSpec(
     key=KEY_HIGH_DAMPENING,
@@ -162,8 +162,17 @@ CURVE_MIN_CORRELATION = 0.80       # minimum cmd/meas cosine similarity on curve
 STRAIGHT_MIN_CORRELATION = 0.72    # minimum AC (crown-removed) correlation on highway straights
 STRAIGHT_DC_MIN_CORRELATION = 0.70 # minimum uncentered correlation for severe DC-only understeer recovery
 STRAIGHT_DC_SEVERE_UNDERSTEER = 0.65 # only recover severe DC understeer (<65%); ignore mild road-crown DC bias
-CONFIRM_FAST_DEV = 0.12            # >=12% curve gain error adapts on 1st window; mild 5-12% needs 2 consecutive windows
+CONFIRM_FAST_DEV = 0.195           # >=19.5% curve gain error adapts on 1st window; 5-19.5% needs 2 consecutive windows
 STRAIGHT_CONFIRM_FAST_DEV = 0.25   # highway straights require 2 agreeing windows below 25% error to avoid bump chatter
+# Non-CD6 3-point Next-Gen Fords (Mach-E, F-150, Escape, etc.) blend low_gain -> mid_gain -> high_gain
+# across 0.7/2.5/6.0 /km (city) and 0.5/1.4/2.6 /km (highway), with a built-in 1.30x low-speed curve gain.
+# Learn low/high curve factors only where they actually dominate the 3-point curve and cap low-speed auto_max
+# at 1.15x (1.30 * 1.15 = 1.495x) so gentle-sweeper dampening deficits can never wind up sharp city turns!
+CD6_LOW_SPEED_MIN_CURV = 0.0012
+CD6_HIGH_SPEED_MIN_CURV = 0.0010
+NON_CD6_LOW_SPEED_MIN_CURV = 0.0022
+NON_CD6_HIGH_SPEED_MIN_CURV = 0.0015
+NON_CD6_LOW_SPEED_AUTO_MAX = 1.15
 MAX_EPS_CURRENT_AMPS = 30.0        # pause learning under high EPS motor current / near-thermal load
 EPS_CURRENT_SENTINEL_AMPS = 135.0  # 0xFFF NoDataExists on 0x082 SteMdule_I_Est decodes to 140.75 A
 DEFAULT_DELAY_S = 0.28             # default transport dead-time L (paired with RACK_LPF_TAU_S=0.18 s)
@@ -282,8 +291,11 @@ class _BucketStats:
 class AviatorAngleAutoTuner:
   """Continuous closed-loop online auto-tuner for Lincoln Aviator angle control."""
 
-  def __init__(self, initial_values: dict[str, float] | None = None) -> None:
+  def __init__(self, initial_values: dict[str, float] | None = None, *, is_cd6: bool = True) -> None:
     self._lock = threading.Lock()
+    self._is_cd6: bool = bool(is_cd6)
+    self._low_speed_min_curv: float = CD6_LOW_SPEED_MIN_CURV if self._is_cd6 else NON_CD6_LOW_SPEED_MIN_CURV
+    self._high_speed_min_curv: float = CD6_HIGH_SPEED_MIN_CURV if self._is_cd6 else NON_CD6_HIGH_SPEED_MIN_CURV
     self._t: float = 0.0
     self._engaged_s: float = 0.0
     self._prev_v_ego: float | None = None
@@ -496,23 +508,43 @@ class AviatorAngleAutoTuner:
     _, kappa, v, lc = hist[best_idx]
     return (kappa, v, lc)
 
+  def _effective_auto_max(self, key: str) -> float:
+    spec = SPECS[key]
+    if key == KEY_LOW_SPEED and not self._is_cd6:
+      return min(spec.auto_max, NON_CD6_LOW_SPEED_AUTO_MAX)
+    return spec.auto_max
+
   def _step_factor(self, key: str, delta: float, reason: str = "") -> bool:
     spec = SPECS[key]
     current = self._targets[key]
+    eff_max = self._effective_auto_max(key)
     recovering_legacy_damp = (
       key == KEY_HIGH_DAMPENING
       and delta > 0.0
       and (_LEGACY_HIGH_DAMPENING_MIN - 1e-6) <= current < (spec.auto_min - 1e-6)
     )
-    if (current < spec.auto_min - 1e-6 and not recovering_legacy_damp) or current > spec.auto_max + 1e-6:
+    # Allow non-CD6 devices previously auto-pushed into (1.15, 1.35] to walk smoothly back down on oversteer.
+    recovering_legacy_low_hi = (
+      key == KEY_LOW_SPEED
+      and not self._is_cd6
+      and delta < 0.0
+      and (eff_max + 1e-6) < current <= (spec.auto_max + 1e-6)
+    )
+    if (
+      (current < spec.auto_min - 1e-6 and not recovering_legacy_damp)
+      or (current > eff_max + 1e-6 and not recovering_legacy_low_hi)
+    ):
       # User manually pushed slider outside the conservative auto-tune envelope; respect it.
       return False
-    bounded_delta = max(-spec.max_update, min(spec.max_update, delta))
+    max_step = 0.03 if recovering_legacy_damp else spec.max_update
+    bounded_delta = max(-max_step, min(max_step, delta))
     if recovering_legacy_damp:
-      # Walk smoothly upward (+0.01/step) back into [0.75, 1.15] instead of jumping straight to 0.75.
+      # Walk smoothly upward (+0.01..0.03/step) back into [0.75, 1.15] instead of staying stranded at 0.50x.
       candidate = snap_to_step(min(spec.auto_min, current + bounded_delta), spec, clamp_auto=False)
+    elif recovering_legacy_low_hi:
+      candidate = snap_to_step(max(eff_max, current + bounded_delta), spec, clamp_auto=False)
     else:
-      candidate = snap_to_step(current + bounded_delta, spec, clamp_auto=True)
+      candidate = snap_to_step(min(eff_max, current + bounded_delta), spec, clamp_auto=True)
     if abs(candidate - current) < spec.step * 0.5:
       return False
     self._targets[key] = candidate
@@ -702,13 +734,13 @@ class AviatorAngleAutoTuner:
       )
 
       # 2. Low/mid-speed curve regime (FordLowSpeedFactor_ang)
-      if (LOW_SPEED_MIN_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= 0.0012
+      if (LOW_SPEED_MIN_MPS <= v_d <= LOW_SPEED_MAX_MPS and abs_cmd >= self._low_speed_min_curv
           and within_lkas_authority and not damper_active):
         self._observe_gain_bucket(KEY_LOW_SPEED, cmd_f, measured_curvature, dt)
         return
 
       # 3. High-speed curve regime (FordHighSpeedFactor_ang)
-      if (v_d >= HIGH_SPEED_MIN_MPS and abs_cmd >= 0.0010
+      if (v_d >= HIGH_SPEED_MIN_MPS and abs_cmd >= self._high_speed_min_curv
           and within_lkas_authority and not damper_active):
         self._observe_gain_bucket(KEY_HIGH_SPEED, cmd_f, measured_curvature, dt)
         return
@@ -928,6 +960,10 @@ class AviatorAngleAutoTuner:
     desired = current / gain_ratio
     delta = LEARNING_RATE * (desired - current)
     if key == KEY_HIGH_DAMPENING and delta > 0.0 and self._t < self._osc_up_block_until:
+      return
+    # Never let a stranded low FordHighSpeedDampening_ang (<0.75) cross-contaminate curve factors upward.
+    if (key in (KEY_LOW_SPEED, KEY_HIGH_SPEED) and delta > 0.0
+        and self._targets[KEY_HIGH_DAMPENING] < SPECS[KEY_HIGH_DAMPENING].auto_min - 1e-6):
       return
     if abs(delta) < spec.step:
       delta = math.copysign(spec.step, delta)

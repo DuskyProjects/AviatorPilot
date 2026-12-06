@@ -15,7 +15,12 @@ from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.car.ford.angle_smoothing_prefs import read_angle_smoothing_prefs
 from openpilot.starpilot.car.ford.aviator_autotune import (
   AUTOTUNE_KEYS,
+  KEY_HIGH_DAMPENING,
+  KEY_HIGH_SPEED,
+  KEY_LANE_CHANGE,
   KEY_LANE_STRENGTH,
+  KEY_LOW_SPEED,
+  SPECS,
   AviatorAngleAutoTuner,
   format_param,
 )
@@ -101,11 +106,21 @@ AVIATOR_HISTORY_MAX_BYTES = 64 * 1024
 AVIATOR_HISTORY_KEEP_LINES = 200
 
 
-def _append_aviator_history(key: str, old_val: float, new_val: float, reason: str, *, source: str = "auto") -> None:
+def _append_aviator_history(
+  key: str,
+  old_val: float,
+  new_val: float,
+  reason: str,
+  *,
+  source: str = "auto",
+  storage_root=None,
+) -> None:
   """Best-effort append-only history for Galaxy's Aviator Activity tab (no fsync, never raises)."""
   try:
-    from openpilot.starpilot.storage import starpilot_storage_root
-    path = starpilot_storage_root() / AVIATOR_HISTORY_FILENAME
+    if storage_root is None:
+      from openpilot.starpilot.storage import starpilot_storage_root
+      storage_root = starpilot_storage_root()
+    path = storage_root / AVIATOR_HISTORY_FILENAME
     path.parent.mkdir(parents=True, exist_ok=True)
     record = json.dumps({
       "ts": round(time.time(), 1),
@@ -126,6 +141,87 @@ def _append_aviator_history(key: str, old_val: float, new_val: float, reason: st
         handle.write(record)
   except Exception:
     pass
+
+
+def _latest_auto_history_values(storage_root=None) -> dict[str, float]:
+  """Return {key: latest_new_val} for keys whose most recent aviator-autotune-history entry is source='auto'."""
+  latest: dict[str, tuple[str, float]] = {}
+  try:
+    if storage_root is None:
+      from openpilot.starpilot.storage import starpilot_storage_root
+      storage_root = starpilot_storage_root()
+    path = storage_root / AVIATOR_HISTORY_FILENAME
+    if not path.is_file():
+      return {}
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+      line = line.strip()
+      if not line:
+        continue
+      try:
+        rec = json.loads(line)
+      except ValueError:
+        continue
+      if not isinstance(rec, dict):
+        continue
+      key = rec.get("key")
+      src = str(rec.get("source") or "auto")
+      val = rec.get("new")
+      if isinstance(key, str) and isinstance(val, (int, float)) and math.isfinite(val):
+        latest[key] = (src, float(val))
+  except Exception:
+    return {}
+  return {k: v for k, (src, v) in latest.items() if src == "auto"}
+
+
+def heal_legacy_stranded_autotune(
+  params,
+  *,
+  parsed_factors: dict[str, float],
+  last_raw_factors: dict[str, bytes | None],
+  authorized,
+  storage_root=None,
+) -> dict[str, float]:
+  """Recover sliders stranded by the legacy Issue #4 (<0.75 dampening) AutoTune bug.
+
+  Only touches values whose exact disk value matches the latest source='auto' history entry,
+  so any manual Galaxy slider edit is always strictly preserved.
+  """
+  damp = parsed_factors.get(KEY_HIGH_DAMPENING)
+  damp_spec = SPECS[KEY_HIGH_DAMPENING]
+  if damp is None or not (0.50 - 1e-6 <= damp < damp_spec.auto_min - 1e-6):
+    return {}
+  latest_auto = _latest_auto_history_values(storage_root=storage_root)
+  auto_damp = latest_auto.get(KEY_HIGH_DAMPENING)
+  if auto_damp is None or abs(auto_damp - damp) > 0.015:
+    return {}
+
+  to_heal: dict[str, float] = {KEY_HIGH_DAMPENING: damp_spec.default}
+  for key in (KEY_LOW_SPEED, KEY_HIGH_SPEED, KEY_LANE_CHANGE):
+    val = parsed_factors.get(key)
+    auto_val = latest_auto.get(key)
+    if val is not None and auto_val is not None and val > 1.12 and abs(auto_val - val) <= 0.015:
+      to_heal[key] = SPECS[key].default
+
+  healed: dict[str, float] = {}
+  for key, new_val in to_heal.items():
+    old_val = parsed_factors[key]
+    expected = last_raw_factors.get(key)
+    result = commit_exact(
+      params,
+      key=key,
+      max_bytes=16,
+      raw=format_param(new_val),
+      expected=expected,
+      authorized=authorized,
+      temp_prefix=".aviator-autotune-",
+    )
+    if result.committed and result.verified:
+      last_raw_factors[key] = format_param(new_val)
+      parsed_factors[key] = new_val
+      healed[key] = new_val
+      cloudlog.info(f"AviatorAutoTune persisted {key}: {old_val:g} -> {new_val:g} (legacy_auto_recover)")
+      _append_aviator_history(key, old_val, new_val, "legacy_auto_recover", storage_root=storage_root)
+  return healed
 
 
 def is_ford_angle_car(cp) -> bool:
@@ -156,6 +252,7 @@ class BluePilotInputs:
     self.aviator_autotuner = None
     self._last_raw_factors: dict[str, bytes | None] = {}
     self._latest_saved_factors: dict[str, float] = {}
+    self._legacy_heal_checked = False
     self.lead_one: tuple[float, float, float] | None = None
     self.sm = messaging.SubMaster(["modelV2", "vehicleParameters", "lateralDelay", "radarState"])
     self.frames = 0
@@ -271,6 +368,19 @@ class BluePilotInputs:
             parsed_factors[KEY_LANE_STRENGTH] = float(str_raw)
         except (TypeError, ValueError):
           pass
+    if is_angle_ford and auto_learn and parsed_factors and not self._legacy_heal_checked:
+      self._legacy_heal_checked = True
+      healed = heal_legacy_stranded_autotune(
+        self.params,
+        parsed_factors=parsed_factors,
+        last_raw_factors=self._last_raw_factors,
+        authorized=self._read_auto_learn_enabled,
+      )
+      if healed:
+        entries = [
+          FrameInputs.Param(e.key, encode(healed[e.key])) if e.key in healed else e
+          for e in entries
+        ]
     if is_angle_ford and parsed_factors:
       self._latest_saved_factors = dict(parsed_factors)
     if is_angle_ford and self.aviator_autotuner is not None:
@@ -339,7 +449,7 @@ class FordBluePilotController(BluePilotLateral):
     fp = str(getattr(CP, "carFingerprint", ""))
     self._is_cd6 = fp in FORD_CD6_CARS
     self._is_nexteer_eps = fp in FORD_NEXTEER_T3T6_CD6_CARS
-    self._bp_angle_autotuner = AviatorAngleAutoTuner() if is_ford_angle_car(CP) else None
+    self._bp_angle_autotuner = AviatorAngleAutoTuner(is_cd6=self._is_cd6) if is_ford_angle_car(CP) else None
     self._bp_autotune_accum_dt = 0.0
     self._bp_autotune_dirty = False
     self._bad_pinion_cs_count = 0

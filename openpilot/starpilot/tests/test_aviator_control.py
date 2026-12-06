@@ -1123,6 +1123,99 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       self.assertTrue(seen_delays)
       self.assertAlmostEqual(seen_delays[-1], expected_delay, places=3)
 
+  def test_mache_legacy_stranded_auto_heal_and_city_dampening_isolation(self):
+    import json
+    from pathlib import Path
+    import tempfile
+    from types import SimpleNamespace
+    from opendbc.bluepilot_lateral.core.carcontroller_ext import SharedLateralState
+    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.common.params import Params
+    from openpilot.common.prefix import OpenpilotPrefix
+    from openpilot.starpilot.car.ford.aviator_autotune import (
+      KEY_HIGH_DAMPENING,
+      KEY_HIGH_SPEED,
+      KEY_LANE_CHANGE,
+      KEY_LOW_SPEED,
+      format_param,
+    )
+    from openpilot.starpilot.car.ford.bluepilot import AVIATOR_HISTORY_FILENAME, heal_legacy_stranded_autotune
+    from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
+
+    # 1. Exact Issue #5/#6 Mach-E state: dampening stranded at 0.52 by old auto bug + cross-contaminated
+    #    1.35/1.19/1.35 curve/lane-change factors -> auto-heals cleanly back to 1.0 defaults on boot.
+    with OpenpilotPrefix(), tempfile.TemporaryDirectory() as tmpdir:
+      root = Path(tmpdir)
+      params = Params()
+      disk = {
+        KEY_HIGH_DAMPENING: 0.52,
+        KEY_HIGH_SPEED: 1.35,
+        KEY_LOW_SPEED: 1.19,
+        KEY_LANE_CHANGE: 1.35,
+      }
+      last_raw = {}
+      hist_lines = []
+      for k, v in disk.items():
+        params.put(k, v, block=True)
+        last_raw[k] = format_param(v)
+        hist_lines.append(json.dumps({"ts": 100.0, "key": k, "old": 1.0, "new": v, "reason": "auto", "source": "auto"}))
+      (root / AVIATOR_HISTORY_FILENAME).write_text("\n".join(hist_lines) + "\n", encoding="utf-8")
+
+      parsed = dict(disk)
+      healed = heal_legacy_stranded_autotune(
+        params, parsed_factors=parsed, last_raw_factors=last_raw, authorized=lambda: True, storage_root=root,
+      )
+      self.assertEqual(set(healed.keys()), set(disk.keys()))
+      for k in disk:
+        self.assertEqual(parsed[k], 1.0)
+        self.assertAlmostEqual(float(params.get(k)), 1.0, places=4)
+
+      # Manual user edit (0.60, not matching auto history 0.52) MUST be strictly preserved!
+      params.put(KEY_HIGH_DAMPENING, 0.60, block=True)
+      parsed_man = {KEY_HIGH_DAMPENING: 0.60, KEY_LOW_SPEED: 1.19}
+      last_raw_man = {KEY_HIGH_DAMPENING: format_param(0.60), KEY_LOW_SPEED: format_param(1.19)}
+      healed_man = heal_legacy_stranded_autotune(
+        params, parsed_factors=parsed_man, last_raw_factors=last_raw_man, authorized=lambda: True, storage_root=root,
+      )
+      self.assertEqual(healed_man, {})
+      self.assertAlmostEqual(float(params.get(KEY_HIGH_DAMPENING)), 0.60, places=4)
+
+    # 2. Non-CD6 Next-Gen (Mach-E): low highway dampening (0.52) must NOT drag down city/suburban speeds (16 m/s)
+    #    while still applying cleanly at highway speed (29.5 m/s).
+    cp_me = CarInterface.get_params(CAR.FORD_MUSTANG_MACH_E_MK1, gen_empty_fingerprint(), [], True, False, False)
+
+    def eval_me(v_ego, k, damp):
+      model = SimpleNamespace(
+        meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
+        orientationRate=SimpleNamespace(z=[k * v_ego] * 33),
+        position=SimpleNamespace(x=[float(i) for i in range(33)]),
+      )
+      inputs = SimpleNamespace(
+        model=model, lp=SimpleNamespace(steeringAngleOffsetDeg=0.0), lateral_delay=0.31,
+        get_current_curvature=lambda _cs: k,
+      )
+      ctrl = StarPilotFordController(cp_me, inputs, SharedLateralState())
+      ctrl.autotuner = None
+      ctrl.update_angle_params(None)
+      ctrl.user_dampening_factor = damp
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc.actuators.curvature = k
+      cs = SimpleNamespace(
+        out=structs.CarState.new_message(canValid=True, vEgo=v_ego, vEgoRaw=v_ego).as_reader(),
+        eps_current_amps=0.0, lat_ctl_telemetry_seen=False, lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+      )
+      ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+      return ctrl.curvature_factor
+
+    self.assertAlmostEqual(eval_me(16.0, 0.0012, 0.52), eval_me(16.0, 0.0012, 1.00), places=4)
+    self.assertAlmostEqual(eval_me(29.5, 0.0004, 0.52), 0.92 * 0.52, places=3)
+    # And Mach-E StarPilotFordController instantiates a non-CD6 autotuner (is_cd6=False)
+    ctrl_me_at = StarPilotFordController(cp_me, SimpleNamespace(), SharedLateralState())
+    self.assertIsNotNone(ctrl_me_at.autotuner)
+    self.assertFalse(ctrl_me_at.autotuner._is_cd6)
+
 
 if __name__ == "__main__":
   unittest.main()
