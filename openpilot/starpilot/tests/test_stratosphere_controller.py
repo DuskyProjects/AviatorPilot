@@ -170,7 +170,7 @@ class TestStratosphereController(unittest.TestCase):
 
   def test_straightaway_pingpong_calming_preserves_curve_authority(self):
     # 1. CD6 lookahead closely matches physical ~19.5-20 m low-speed floor, Route 27 calibrated
-    #    18.5-19.6 m 30-45 mph straightaway plant (eliminating +16% 40 mph ping-pong overgain),
+    #    18.0 m 30-39 mph straightaway plant (eliminating residual +4-16% 40 mph ping-pong overgain),
     #    and smooth straight-to-curve progression into 28.0-30.8 m highway speed.
     m_cd6 = platform_model_for(CAR.LINCOLN_AVIATOR_MK2)
     lo_10, _, _, _ = m_cd6.lookahead_m(4.5, 0.0010)
@@ -179,12 +179,12 @@ class TestStratosphereController(unittest.TestCase):
     hi_35, _, _, _ = m_cd6.lookahead_m(15.5, 0.0030)
     hi_65, _, _, _ = m_cd6.lookahead_m(29.0, 0.0030)
     self.assertGreaterEqual(lo_10, 19.5)
-    self.assertAlmostEqual(lo_35, 18.56, delta=0.25)
+    self.assertAlmostEqual(lo_35, 18.00, delta=0.25)
     self.assertAlmostEqual(lo_55, 24.60, delta=0.25)
-    self.assertAlmostEqual(hi_35, 20.10, delta=0.25)
+    self.assertAlmostEqual(hi_35, 19.78, delta=0.25)
     self.assertAlmostEqual(hi_65, 30.80, delta=0.25)
     # Smooth straight->curve transition at suburban speed (matches measured M_plant curve/straight split)
-    self.assertLess(hi_35 - lo_35, 1.8)
+    self.assertLess(hi_35 - lo_35, 2.0)
 
     # 2. Dead-straight highway road: FOPDT inverse FF and Smith trim stay strictly 0.0 (no jitter injection)
     v = 28.0
@@ -378,11 +378,29 @@ class TestStratosphereController(unittest.TestCase):
     from openpilot.starpilot.car.ford.aviator_nextgen_control import CANFD_SUV_PLANT_CONFIG
     from openpilot.starpilot.car.ford.stratosphere_controller import MODEL_CANFD_MACHE_20HZ
 
-    # 1. Mach-E LJ9C-14D003-GA PlantSysId calibrated rack & inverse bounds
+    # 1. Mach-E LJ9C-14D003-GA PlantSysId calibrated rack, inverse bounds, and decoded lookahead table
+    #    (eliminates 77.4% gentle-sweeper understeer AND 120.1% sharp-turn oversteer!)
     self.assertLessEqual(CANFD_SUV_PLANT_CONFIG.dead_time_s[0], 0.14)
     self.assertLessEqual(CANFD_SUV_PLANT_CONFIG.tau_s[0], 0.11)
     self.assertLessEqual(MODEL_CANFD_MACHE_20HZ.inv_entry_scale, 0.50)
     self.assertLessEqual(MODEL_CANFD_MACHE_20HZ.inv_exit_scale, 0.25)
+    self.assertTrue(MODEL_CANFD_MACHE_20HZ.use_decoded_lookahead_table)
+    me_lo32, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(14.5, 0.0003)
+    me_hi32, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(14.5, 0.0040)
+    me_hwy_lo, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(29.0, 0.0002)
+    me_hwy_hi, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(29.0, 0.0020)
+    self.assertAlmostEqual(me_lo32, 16.5, delta=0.25)
+    self.assertAlmostEqual(me_hi32, 15.3, delta=0.25)
+    self.assertAlmostEqual(me_hwy_lo / 29.0, 0.92, delta=0.01)
+    self.assertAlmostEqual(me_hwy_hi / 29.0, 1.10, delta=0.01)
+
+    # F-150 / Lightning CAN-FD BOF decoded lookahead matches Issue #8 PlantSysId (17.2 m str / 17.8 m curve @ 34 mph)
+    pm_bof = platform_model_for(CAR.FORD_F_150_LIGHTNING_MK1)
+    self.assertTrue(pm_bof.use_decoded_lookahead_table)
+    bof_lo34, _, _, _ = pm_bof.lookahead_m(15.0, 0.0003)
+    bof_hi34, _, _, _ = pm_bof.lookahead_m(15.0, 0.0035)
+    self.assertAlmostEqual(bof_lo34, 17.2, delta=0.25)
+    self.assertAlmostEqual(bof_hi34, 17.8, delta=0.25)
 
     # 2. Curve exit (both left & right curves unwinding toward straight at 25 mph):
     #    kappa_ref + FF MUST NEVER cross zero into the opposite direction (no pull into curb)!

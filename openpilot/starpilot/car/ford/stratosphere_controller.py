@@ -95,21 +95,47 @@ _EPS_HW_VEL_0NM = (80.0, 80.0, 80.0, 60.0, 30.0, 20.0)
 _EPS_HW_VEL_2NM = (30.0, 20.0, 20.0, 15.0, 10.0, 10.0)
 _EPS_HW_VEL_4NM = (20.0, 20.0, 20.0, 10.0, 5.0, 5.0)
 
-# Decoded Ford CD6 Pure-Pursuit Lookahead half-distance M_eff(v, |kappa|) (meters)
+# Decoded Ford PSCM Pure-Pursuit Lookahead half-distance tables M_eff(v, |kappa|) (meters)
+#
+# 1. Ford CD6 Classic CAN 100 Hz (Lincoln Aviator MK2 / Ford Explorer MK6):
 # Multi-drive 100 Hz system-ID across Drive 18, Drive 19, Route 24, and Route 27 (n > 900k frames, R^2 = 0.97-0.99):
-# Ford CD6 PSCM holds a ~19.5-20 m floor at <= 9 m/s, dips to ~18.5-19.6 m on 30-45 mph straightaways
-# (Route 27 Bode/OLS M_emp = 17.8-18.7 m straight vs 19.8-22.8 m curves -> eliminating +16% straightaway
-# overgain that caused 0.20-0.25 Hz 40 mph ping-pong), and rises smoothly to ~28.0-29.8 m (on-center highway)
-# / ~30.8-32.4 m (highway curves) at 29-32 m/s.
+# Contiguous Route 27 fit (M_plant = M_pin * (1 + Ku*v^2)):
+#   16-24 mph: 19.5-20.3 m straight / 21.0 m curve
+#   27-40 mph: 18.0 m straight / 19.7-19.9 m curve (zero +4-16% straightaway ping-pong overgain)
+#   40-47 mph: 19.5 m straight / 21.3 m curve
+#   65-72 mph: 28.0-29.8 m straight / 30.8-32.4 m curve
 _CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 15.0, 17.5, 20.0, 24.5, 29.0, 32.0)
-_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 19.5, 19.2, 18.5, 18.8, 19.6, 24.6, 28.0, 29.8)
-_CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.0, 20.6, 20.0, 20.5, 22.0, 25.8, 30.8, 32.4)
+_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 19.6, 18.6, 18.0, 18.0, 20.0, 24.6, 28.0, 29.8)
+_CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.5, 20.6, 19.8, 19.7, 22.0, 25.8, 30.8, 32.4)
 _CD6_LOOKAHEAD_V_MAX = 32.0
 _CD6_LOOKAHEAD_LO_T_S = 0.93
 _CD6_LOOKAHEAD_HI_T_S = 1.01
 _CD6_CURV_SPEED_BP = (20.0, 25.0)
 _CD6_CURV_LO_VALS = (0.00045, 0.00032)
 _CD6_CURV_HI_VALS = (0.00115, 0.00090)
+
+# 2. Mustang Mach-E CAN-FD 20 Hz (GE1 LJ9C-14D003-GA):
+# Calibrated directly from Issue #10 PlantSysId (n=2,357, R^2=0.976-0.988) + Issue #2 62-min highway drive:
+#   23 mph (10.3 m/s): ~14.5 m gentle / 13.4 m sharp (eliminates gentle-sweeper 77.4% understeer)
+#   32 mph (14.5 m/s): 16.5 m gentle / 15.3 m sharp (eliminates 120.1% sharp-turn oversteer)
+#   39 mph (17.5 m/s): 18.0 m gentle / 17.5 m sharp
+#   65-72 mph (29-32 m/s): 0.92*v straight / 1.10*v highway curve (matches Issue #2 proven highway gain)
+_MACHE_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 10.0, 14.5, 17.5, 21.0, 24.5, 29.0, 32.0)
+_MACHE_LOOKAHEAD_LO_M = (0.0, 4.0, 8.0, 11.0, 14.5, 16.5, 18.0, 20.0, 22.5, 26.7, 29.44)
+_MACHE_LOOKAHEAD_HI_M = (0.0, 4.0, 7.5, 10.0, 13.4, 15.3, 17.5, 22.0, 26.5, 31.9, 35.20)
+_MACHE_LOOKAHEAD_LO_T_S = 0.92
+_MACHE_LOOKAHEAD_HI_T_S = 1.10
+
+# 3. CAN-FD Body-on-Frame Trucks & SUVs 20 Hz (F-150 / Lightning RL38-14D003-AA, Expedition, Navigator, Ranger):
+# Calibrated directly from Issue #8 PlantSysId (R^2=0.975-0.989) + ANGLE_GAIN_CANFD_BOF (0.95/0.95):
+#   34 mph (15.2 m/s): 17.2 m gentle / 17.8 m sharp (fixes -14% straight undergain & +15% sharp oversteer)
+#   39 mph (17.5 m/s): 18.2 m gentle / 18.5 m sharp
+#   65-72 mph (29-32 m/s): 0.95*v straight & curve
+_CANFD_BOF_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 10.0, 15.0, 18.0, 21.5, 24.5, 29.0, 32.0)
+_CANFD_BOF_LOOKAHEAD_LO_M = (0.0, 4.0, 8.0, 11.5, 14.5, 17.2, 18.2, 20.6, 23.3, 27.55, 30.40)
+_CANFD_BOF_LOOKAHEAD_HI_M = (0.0, 4.0, 8.0, 11.5, 14.5, 17.8, 18.5, 20.8, 23.3, 27.55, 30.40)
+_CANFD_BOF_LOOKAHEAD_LO_T_S = 0.95
+_CANFD_BOF_LOOKAHEAD_HI_T_S = 0.95
 
 # Non-CD6 20 Hz smooth 3-point city/highway curvature breakpoints
 _STD_LOW_CURV_BP = (0.0007, 0.0005)
@@ -185,10 +211,15 @@ class FordPlatformModel:
   is_cd6: bool
   steer_step: int
   plant_config: AviatorPlantConfig
-  # Baseline high-speed gain (lowC_highV, highC_highV) for non-CD6 platforms; CD6 uses exact lookahead table
+  # Baseline high-speed gain (lowC_highV, highC_highV) for platforms without PlantSysId lookahead tables
   gain_low_c_high_v: float
   gain_high_c_high_v: float
   use_decoded_lookahead_table: bool = False
+  lookahead_v_bp: tuple[float, ...] = ()
+  lookahead_lo_m: tuple[float, ...] = ()
+  lookahead_hi_m: tuple[float, ...] = ()
+  lookahead_lo_t_s: float = 0.0
+  lookahead_hi_t_s: float = 0.0
   # Exact FOPDT inverse feedforward tuning (dead-time advance + tau * dkappa_model/dt rack-pole cancellation)
   inv_entry_scale: float = 0.85        # city fraction of exact tau*dk/dt applied on curve entry (crisp turn-in)
   inv_entry_scale_hwy: float = 0.48    # highway fraction of tau*dk/dt (smooth zero-overshoot turn-in, no mid-curve jerk)
@@ -229,11 +260,15 @@ class FordPlatformModel:
       damp_scale *= 0.95  # Lincoln Excite / Sport firms EPS rack response -> 5% highway on-center calm
 
     if self.use_decoded_lookahead_table:
+      v_bp = self.lookahead_v_bp or _CD6_LOOKAHEAD_V_BP
+      lo_m_tbl = self.lookahead_lo_m or _CD6_LOOKAHEAD_LO_M
+      hi_m_tbl = self.lookahead_hi_m or _CD6_LOOKAHEAD_HI_M
+      v_max = v_bp[-1]
+      lo_t_s = self.lookahead_lo_t_s if self.lookahead_lo_t_s > 0.0 else _CD6_LOOKAHEAD_LO_T_S
+      hi_t_s = self.lookahead_hi_t_s if self.lookahead_hi_t_s > 0.0 else _CD6_LOOKAHEAD_HI_T_S
       hi_scale = _interp_1d(v_ego, _GAIN_SPEED_BP, (low_speed_factor, high_speed_factor))
-      m_lo_base = ((_CD6_LOOKAHEAD_LO_T_S * v_ego) if v_ego > _CD6_LOOKAHEAD_V_MAX
-                   else _interp_1d(v_ego, _CD6_LOOKAHEAD_V_BP, _CD6_LOOKAHEAD_LO_M))
-      m_hi_base = ((_CD6_LOOKAHEAD_HI_T_S * v_ego) if v_ego > _CD6_LOOKAHEAD_V_MAX
-                   else _interp_1d(v_ego, _CD6_LOOKAHEAD_V_BP, _CD6_LOOKAHEAD_HI_M))
+      m_lo_base = ((lo_t_s * v_ego) if v_ego > v_max else _interp_1d(v_ego, v_bp, lo_m_tbl))
+      m_hi_base = ((hi_t_s * v_ego) if v_ego > v_max else _interp_1d(v_ego, v_bp, hi_m_tbl))
       m_lo = m_lo_base * damp_scale
       m_hi = m_hi_base * hi_scale
       curv_lo = _interp_1d(v_ego, _CD6_CURV_SPEED_BP, _CD6_CURV_LO_VALS)
@@ -271,6 +306,11 @@ MODEL_CD6_100HZ = FordPlatformModel(
   gain_low_c_high_v=0.93,
   gain_high_c_high_v=1.01,
   use_decoded_lookahead_table=True,
+  lookahead_v_bp=_CD6_LOOKAHEAD_V_BP,
+  lookahead_lo_m=_CD6_LOOKAHEAD_LO_M,
+  lookahead_hi_m=_CD6_LOOKAHEAD_HI_M,
+  lookahead_lo_t_s=_CD6_LOOKAHEAD_LO_T_S,
+  lookahead_hi_t_s=_CD6_LOOKAHEAD_HI_T_S,
   inv_entry_scale=0.85,
   inv_entry_scale_hwy=0.42,
   inv_exit_scale=0.42,
@@ -292,7 +332,12 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   plant_config=CANFD_BOF_PLANT_CONFIG,
   gain_low_c_high_v=ANGLE_GAIN_CANFD_BOF[0],
   gain_high_c_high_v=ANGLE_GAIN_CANFD_BOF[1],
-  use_decoded_lookahead_table=False,
+  use_decoded_lookahead_table=True,
+  lookahead_v_bp=_CANFD_BOF_LOOKAHEAD_V_BP,
+  lookahead_lo_m=_CANFD_BOF_LOOKAHEAD_LO_M,
+  lookahead_hi_m=_CANFD_BOF_LOOKAHEAD_HI_M,
+  lookahead_lo_t_s=_CANFD_BOF_LOOKAHEAD_LO_T_S,
+  lookahead_hi_t_s=_CANFD_BOF_LOOKAHEAD_HI_T_S,
   inv_entry_scale=0.58,
   inv_exit_scale=0.34,
   inv_deadtime_scale=0.58,
@@ -310,7 +355,12 @@ MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
   plant_config=CANFD_SUV_PLANT_CONFIG,
   gain_low_c_high_v=ANGLE_GAIN_MACH_E[0],
   gain_high_c_high_v=ANGLE_GAIN_MACH_E[1],
-  use_decoded_lookahead_table=False,
+  use_decoded_lookahead_table=True,
+  lookahead_v_bp=_MACHE_LOOKAHEAD_V_BP,
+  lookahead_lo_m=_MACHE_LOOKAHEAD_LO_M,
+  lookahead_hi_m=_MACHE_LOOKAHEAD_HI_M,
+  lookahead_lo_t_s=_MACHE_LOOKAHEAD_LO_T_S,
+  lookahead_hi_t_s=_MACHE_LOOKAHEAD_HI_T_S,
   inv_entry_scale=0.50,
   inv_exit_scale=0.25,
   inv_deadtime_scale=0.50,

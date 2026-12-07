@@ -192,13 +192,13 @@ class AviatorPlantConfig:
 DEFAULT_AVIATOR_PLANT_CONFIG = AviatorPlantConfig()
 
 # 20 Hz CAN-FD Body-on-Frame Ford/Lincoln trucks & SUVs (F-150, F-150 Lightning, Expedition, Navigator, Ranger):
-# Issue #8 F-150 Lightning RL38-14D003-AA PlantSysId (R^2=0.9948) proved CAN-FD BOF REPS reacts much faster
-# than CD6 Classic CAN (effectiveDelay ~0.18 s vs lagd 0.42 s); calibrate tighter FOPDT dynamics and calm Smith
-# observer so phase mismatch never fights straightaway lane recovery. c3 clothoid FF stays strictly disabled.
+# Issue #8 F-150 Lightning RL38-14D003-AA PlantSysId (n=531, R^2=0.9929) proved CAN-FD BOF REPS reacts much faster
+# than CD6 Classic CAN (bestL=40 ms, bestTau=60 ms open-loop + tire relaxation -> ~120-140 ms yaw delay); calibrate
+# crisp FOPDT dynamics and calm Smith observer so phase mismatch never fights straightaway lane recovery.
 CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
   speed_bp_mps=(6.0, 10.0, 15.0, 22.0, 30.0),
-  dead_time_s=(0.16, 0.15, 0.14, 0.14, 0.13),
-  tau_s=(0.13, 0.12, 0.12, 0.13, 0.14),
+  dead_time_s=(0.14, 0.13, 0.12, 0.12, 0.12),
+  tau_s=(0.10, 0.09, 0.09, 0.10, 0.11),
   lagd_blend=0.35,
   lagd_max_dev_s=0.07,
   smith_kp=0.14,
@@ -206,7 +206,7 @@ CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
   smith_tau_r=0.65,
   smith_max_rel_corr=0.16,
   smith_max_rel_corr_hwy=0.09,
-  mpc_compensated_delay_s=0.15,
+  mpc_compensated_delay_s=0.14,
   preview_max_look_s=0.28,
   preview_entry_gain=0.48,
   preview_exit_gain=0.32,
