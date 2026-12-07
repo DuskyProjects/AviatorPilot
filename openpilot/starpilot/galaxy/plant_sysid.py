@@ -39,10 +39,10 @@ FORD_EPAS_INFO_ADDR = 0x082
 
 
 def decode_ford_steer_cmd(addr: int, data: bytes) -> tuple[int, float, float, float] | None:
-  """Bit-exact decoder matching opendbc/safety/modes/ford.h for 0x3D3 & 0x3D6.
+  """Bit-exact decoder matching opendbc/safety/modes/ford.h & carcontroller_ext.py for 0x3D3 & 0x3D6.
 
-  Returns (mode, c1_path_angle_rad, c2_curv_right_pos, c3_curv_rate) or None.
-  Sign convention: c1 > 0 = RIGHT, c2_curv_right_pos > 0 = RIGHT (matching openpilot curvature).
+  Returns (mode, c1_path_angle_rad, c2_curv, c3_curv_rate) in openpilot curvature sign convention
+  (carcontroller_ext packs negated -path_angle, -apply_curvature, -curvature_rate onto CAN).
   """
   if len(data) < 8:
     return None
@@ -51,18 +51,18 @@ def decode_ford_steer_cmd(addr: int, data: bytes) -> tuple[int, float, float, fl
     raw_curv = (data[0] << 3) | (data[1] >> 5)
     raw_rate = ((data[1] & 0x1F) << 8) | data[2]
     raw_angle = (data[3] << 3) | (data[4] >> 5)
-    c1 = (raw_angle - 1000) * 0.0005
+    c1 = -(raw_angle - 1000) * 0.0005
     c2 = -(raw_curv - 1000) * 0.00002
-    c3 = (raw_rate - 4096) * 0.00000025
+    c3 = -(raw_rate - 4096) * 0.00000025
     return mode, c1, c2, c3
   if addr == FORD_LMC2_ADDR:
     mode = (data[0] >> 4) & 0x7
     raw_curv = (data[2] << 3) | (data[3] >> 5)
     raw_rate = (data[6] << 3) | (data[7] >> 5)
     raw_angle = ((data[3] & 0x1F) << 6) | (data[4] >> 2)
-    c1 = (raw_angle - 1000) * 0.0005
+    c1 = -(raw_angle - 1000) * 0.0005
     c2 = -(raw_curv - 1000) * 0.00002
-    c3 = (raw_rate - 1024) * 0.000001
+    c3 = -(raw_rate - 1024) * 0.000001
     return mode, c1, c2, c3
   return None
 

@@ -79,6 +79,10 @@ FORD_CANFD_FINGERPRINTS = frozenset((
   "FORD_MUSTANG_MACH_E_MK1",
   "FORD_RANGER_MK2",
 ))
+FORD_EV_FINGERPRINTS = frozenset((
+  "FORD_F_150_LIGHTNING_MK1",
+  "FORD_MUSTANG_MACH_E_MK1",
+))
 FORD_VEHICLE_LABELS = {
   "LINCOLN_AVIATOR_MK2": "Lincoln Aviator MK2",
   "LINCOLN_NAVIGATOR_MK4": "Lincoln Navigator MK4",
@@ -135,7 +139,7 @@ _FALLBACK_LABEL_MATCHES: tuple[tuple[str, str], ...] = (
   ("FORD_MONDEO_MK5", "FORD_MONDEO_MK5"),
   ("FORD MONDEO", "FORD_MONDEO_MK5"),
 )
-CACHE_SCHEMA_VERSION = 4
+CACHE_SCHEMA_VERSION = 5
 CACHE_FILENAME = "aviator-review-cache.json"
 HISTORY_FILENAME = "aviator-autotune-history.jsonl"
 MAX_HISTORY_ITEMS = 80
@@ -647,11 +651,16 @@ def analyze_route_segments(
   events_loader: Callable[[Path], Iterable[Any]] = _iter_rlog_events,
   progress_cb: Callable[[int, int], None] | None = None,
   deadline_s: float = MAX_SCAN_WALL_S,
+  vehicle_fp: str | None = None,
 ) -> dict[str, Any]:
-  """Analyze a route's rlog segments into a compact Galaxy Aviator Drive Review summary."""
+  """Analyze a route's rlog segments into a compact Stratosphere Angle Drive Review summary."""
   t_start = time.monotonic()
   selected = segments[-MAX_SCAN_SEGMENTS:]
   total_segs = len(selected)
+  is_cd6 = (vehicle_fp is None) or (vehicle_fp in CD6_FINGERPRINTS)
+  city_min_curv = 0.0012 if is_cd6 else 0.0022
+  hwy_min_curv = 0.0010 if is_cd6 else 0.0015
+  hwy_straight_max_curv = 0.00042
 
   duration_s = 0.0
   lat_active_s = 0.0
@@ -680,22 +689,32 @@ def analyze_route_segments(
   }
   total_curve = [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
-  # O(1) residual phase-lag sweep (-150..+150 ms in 30 ms steps around liveDelay) on clean curved frames
-  lag_offsets_ms = (-150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150)
+  # O(1) residual phase-lag sweep (-240..+240 ms in 30 ms steps around liveDelay) on clean curved frames
+  lag_offsets_ms = (-240, -210, -180, -150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150, 180, 210, 240)
   lag_sweep: list[list[float]] = [[0, 0.0, 0.0, 0.0] for _ in lag_offsets_ms]  # [n, cm, c2, m2]
 
-  # Lane centering accumulators
+  # Lane centering & straightaway weave accumulators
   lane_offsets_cm: list[float] = []
-  ping_pong_episodes = 0
+  lane_ping_pong_episodes = 0
+  curv_ping_pong_episodes = 0
+
+  # Vision stop-sign & ForceStop accumulators
+  vision_stop_detections = 0
+  vision_stop_confirmations = 0
+  vision_stop_cadences_ms: list[float] = []
+  force_stop_braking_count = 0
+  force_stop_hold_count = 0
 
   # Best plot windows (strictly gap-free contiguous clips so PlotGraph never fragments into islands)
   best_clean_curv_score = -1.0
   best_clean_curv_seg = None
   best_clean_curv_points: list[dict[str, Any]] = []
+  best_clean_curv_des_trace: list[tuple[int, float]] = []
 
   best_active_curv_score = -1.0
   best_active_curv_seg = None
   best_active_curv_points: list[dict[str, Any]] = []
+  best_active_curv_des_trace: list[tuple[int, float]] = []
 
   best_clean_lane_score = -1
   best_clean_lane_seg = None
@@ -796,16 +815,36 @@ def analyze_route_segments(
     prev_lag_alert = False
 
     # O(1) delay lookup buffer: (t_s, desired_curv, clean_settled, v_ego)
-    cmd_buf: deque[tuple[float, float, bool, float]] = deque(maxlen=200)
-    lag_buf: deque[tuple[float, float]] = deque(maxlen=180)
+    cmd_buf: deque[tuple[float, float, bool, float]] = deque(maxlen=260)
+    lag_buf: deque[tuple[float, float]] = deque(maxlen=260)
     last_lag_sample_t = -1e9
     clean_since_t: float | None = None
 
-    # Per-segment ping-pong state (mirrors aviator_autotune.py 8 cm / 14 s / 4 reversals)
+    # Per-segment DC-removed lane-sway ping-pong state (catches biased lane waves as well as zero-crossing)
     lane_reversals: deque[tuple[float, int]] = deque(maxlen=16)
     lane_last_sign = 0
     lane_last_valid_t = -1e9
     lane_last_episode_t = -1e9
+    lane_dc_m: float | None = None
+
+    # Per-segment DC-removed straightaway curvature weave state (mirrors AviatorPingPongDamper)
+    curv_reversals: deque[tuple[float, int]] = deque(maxlen=16)
+    curv_last_sign = 0
+    curv_last_valid_t = -1e9
+    curv_last_episode_t = -1e9
+    curv_dc: float | None = None
+    road_k_dc: float | None = None
+    road_straight_now = True
+
+    # Per-segment vision stop-sign tracker (mirrors stop_observation.py 1.5 s max age & 0.5 s span)
+    last_stop_frame_id = -1
+    prev_stop_obs_ns = 0
+    stop_first_seen_ns = 0
+    last_stop_confirm_t = -1e9
+    last_stop_seen_t = -1e9
+
+    seg_des_trace: list[tuple[int, float]] = []
+    last_des_trace_t = -1e9
 
     seg_clean_curv_points: list[dict[str, Any]] = []
     last_clean_curv_t = -1e9
@@ -826,7 +865,7 @@ def analyze_route_segments(
           "carState", "controlsState", "carControl", "modelV2",
           "pandaStates", "selfdriveState", "lateralDelay", "liveDelay", "logMessage",
           "longitudinalPlan", "starpilotLongitudinalPlan", "radarState", "userBookmark",
-          "sendcan", "can",
+          "slcVisionObservation", "sendcan", "can",
         ):
           continue
 
@@ -886,6 +925,7 @@ def analyze_route_segments(
             _record_long_ev("fcw", t_s)
           prev_fcw = fcw_now
           if (long_active and not lead_present and not brake_pressed and not gas_pressed
+              and not fs_braking and (t_s - last_stop_seen_t) > 4.0
               and v_ego >= 6.0 and a_target <= -1.4):
             _record_long_ev("phantom_brake_candidate", t_s)
           sysid.observe_long_plan(t_s, long_active=long_active, a_target=a_target, should_stop=plan_should_stop)
@@ -895,11 +935,45 @@ def analyze_route_segments(
           fs_braking = bool(getattr(slp, "forceStopBraking", False))
           fs_holding = bool(getattr(slp, "forceStopHolding", False))
           if fs_braking and not prev_fs_braking:
+            force_stop_braking_count += 1
             _record_long_ev("force_stop_braking", t_s)
           if fs_holding and not prev_fs_holding:
+            force_stop_hold_count += 1
             _record_long_ev("force_stop_hold", t_s)
           prev_fs_braking = fs_braking
           prev_fs_holding = fs_holding
+
+        elif which == "slcVisionObservation":
+          vis = getattr(event.slcVisionObservation, "vision", None)
+          ss_msg = getattr(vis, "stopSigns", None) if vis is not None else None
+          if ss_msg is not None and str(getattr(ss_msg, "status", "")) == "valid":
+            fid = int(getattr(ss_msg, "frameId", -1))
+            if fid != last_stop_frame_id:
+              last_stop_frame_id = fid
+              dets = getattr(ss_msg, "detections", ()) or ()
+              strong = [float(getattr(d, "confidence", 0.0)) for d in dets if float(getattr(d, "confidence", 0.0)) >= 0.70]
+              if strong:
+                vision_stop_detections += 1
+                last_stop_seen_t = t_s
+                obs_ns = int(getattr(ss_msg, "observedMonoTime", 0))
+                if obs_ns > 0 and prev_stop_obs_ns > 0:
+                  gap_ns = obs_ns - prev_stop_obs_ns
+                  if 100_000_000 <= gap_ns <= 4_000_000_000 and len(vision_stop_cadences_ms) < 200:
+                    vision_stop_cadences_ms.append(gap_ns * 1e-6)
+                  if 100_000_000 <= gap_ns < 1_500_000_000:
+                    if stop_first_seen_ns == 0:
+                      stop_first_seen_ns = prev_stop_obs_ns
+                    if (obs_ns - stop_first_seen_ns) >= 500_000_000 and (t_s - last_stop_confirm_t) >= 6.0:
+                      vision_stop_confirmations += 1
+                      last_stop_confirm_t = t_s
+                  else:
+                    stop_first_seen_ns = obs_ns
+                elif obs_ns > 0:
+                  stop_first_seen_ns = obs_ns
+                if obs_ns > 0:
+                  prev_stop_obs_ns = obs_ns
+              else:
+                stop_first_seen_ns = 0
 
         elif which == "radarState":
           lead = getattr(event.radarState, "leadOne", None)
@@ -985,9 +1059,40 @@ def analyze_route_segments(
 
           cmd_buf.append((t_s, desired_curv, settled_now, v_ego))
           lag_buf.append((t_s, desired_curv))
-          min_lag_t = t_s - live_delay_s - 0.25
+          min_lag_t = t_s - live_delay_s - 0.35
           while len(lag_buf) > 1 and lag_buf[1][0] <= min_lag_t:
             lag_buf.popleft()
+
+          if seg_first_t is not None and (t_s - last_des_trace_t) >= 0.095:
+            last_des_trace_t = t_s
+            seg_des_trace.append((int(round((t_s - seg_first_t) * 1000.0)), desired_curv))
+
+          # Straightaway curvature weave check (mirrors AviatorPingPongDamper speed-scheduled threshold)
+          if lat_active and not steering_pressed and v_ego >= 11.0 and road_straight_now and abs(actual_curv) <= 0.0012:
+            curv_last_valid_t = t_s
+            if curv_dc is None:
+              curv_dc = actual_curv
+            else:
+              curv_dc += (dt / (8.0 + dt)) * (actual_curv - curv_dc)
+            ac_k = actual_curv - curv_dc
+            frac_h = max(0.0, min(1.0, (v_ego - 18.0) / 8.0))
+            k_thresh = 0.00016 + frac_h * (0.00011 - 0.00016)
+            if abs(ac_k) >= k_thresh:
+              k_sign = 1 if ac_k > 0.0 else -1
+              if curv_last_sign != 0 and k_sign != curv_last_sign:
+                if not curv_reversals or (t_s - curv_reversals[-1][0]) >= 0.50:
+                  curv_reversals.append((t_s, k_sign))
+              curv_last_sign = k_sign
+              while curv_reversals and (t_s - curv_reversals[0][0]) > 14.0:
+                curv_reversals.popleft()
+              if len(curv_reversals) >= 4 and (t_s - curv_last_episode_t) > 14.0:
+                curv_ping_pong_episodes += 1
+                curv_last_episode_t = t_s
+                curv_reversals.clear()
+          elif (t_s - curv_last_valid_t) > 0.8:
+            curv_reversals.clear()
+            curv_last_sign = 0
+            curv_dc = None
 
           # Delay-align commanded curvature to actual curvature (O(1) pop-left).
           target_t = t_s - live_delay_s
@@ -1035,11 +1140,11 @@ def analyze_route_segments(
               )
               if within_lkas:
                 rname = None
-                if v_ego >= 22.0 and abs_cmd <= 0.00065:
+                if v_ego >= 22.0 and road_straight_now and abs_cmd <= hwy_straight_max_curv:
                   rname = "hwyStraight"
-                elif v_ego >= 22.0 and abs_cmd >= 0.0010:
+                elif v_ego >= 22.0 and abs_cmd >= hwy_min_curv:
                   rname = "hwyCurve"
-                elif 11.0 <= v_ego < 21.0 and abs_cmd >= 0.0012:
+                elif 11.0 <= v_ego < 21.0 and abs_cmd >= city_min_curv:
                   rname = "cityCurve"
                 if rname is not None:
                   err = actual_curv - aligned_cmd
@@ -1106,6 +1211,21 @@ def analyze_route_segments(
           act = getattr(md, "action", None)
           if act is not None:
             model_should_stop = bool(getattr(act, "shouldStop", False))
+          ori = getattr(md, "orientationRate", None)
+          ori_z = getattr(ori, "z", None) if ori is not None else None
+          if ori_z is not None and len(ori_z) >= 13 and v_ego >= 8.0:
+            inv_v = 1.0 / v_ego
+            k0 = float(ori_z[0]) * inv_v
+            k_mid = float(ori_z[5]) * inv_v
+            k_far = float(ori_z[12]) * inv_v
+            if math.isfinite(k0):
+              if road_k_dc is None:
+                road_k_dc = k0
+              else:
+                road_k_dc += (0.05 / 2.55) * (k0 - road_k_dc)
+              same_sign = math.isfinite(k_mid) and math.isfinite(k_far) and (k0 * k_mid > 0.0) and (k0 * k_far > 0.0)
+              k_sust = min(abs(k0), abs(k_mid), abs(k_far)) if same_sign else 0.0
+              road_straight_now = max(abs(road_k_dc), k_sust) <= 0.00030
           probs = md.laneLineProbs
           lines = md.laneLines
           has_lines = len(probs) >= 3 and len(lines) >= 3 and len(lines[1].y) >= 1 and len(lines[2].y) >= 1
@@ -1127,11 +1247,13 @@ def analyze_route_segments(
             if t_s - lane_last_valid_t > LANE_DROPOUT_GRACE_S:
               lane_reversals.clear()
               lane_last_sign = 0
+              lane_dc_m = None
             continue
           if not has_lines or float(probs[1]) < 0.50 or float(probs[2]) < 0.50:
             if t_s - lane_last_valid_t > LANE_DROPOUT_GRACE_S:
               lane_reversals.clear()
               lane_last_sign = 0
+              lane_dc_m = None
             continue
           if not valid_center:
             continue
@@ -1140,9 +1262,14 @@ def analyze_route_segments(
           if len(lane_offsets_cm) < 50000:
             lane_offsets_cm.append(offset_cm)
 
-          # Ping-pong excursion check (mirrors aviator_autotune.py)
-          if abs(center_m) >= LANE_PINGPONG_AMP_M:
-            sign = 1 if center_m > 0.0 else -1
+          # DC-removed lane-sway ping-pong check (catches biased lane waves as well as zero-crossing swings)
+          if lane_dc_m is None:
+            lane_dc_m = center_m
+          else:
+            lane_dc_m += (0.05 / 8.05) * (center_m - lane_dc_m)
+          ac_lane_m = center_m - lane_dc_m
+          if abs(ac_lane_m) >= LANE_PINGPONG_AMP_M:
+            sign = 1 if ac_lane_m > 0.0 else -1
             if lane_last_sign != 0 and sign != lane_last_sign:
               if not lane_reversals or (t_s - lane_reversals[-1][0]) >= LANE_PINGPONG_MIN_SPACING_S:
                 lane_reversals.append((t_s, sign))
@@ -1150,7 +1277,7 @@ def analyze_route_segments(
             while lane_reversals and (t_s - lane_reversals[0][0]) > LANE_PINGPONG_WINDOW_S:
               lane_reversals.popleft()
             if len(lane_reversals) >= LANE_PINGPONG_MIN_REVERSALS and (t_s - lane_last_episode_t) > LANE_PINGPONG_WINDOW_S:
-              ping_pong_episodes += 1
+              lane_ping_pong_episodes += 1
               lane_last_episode_t = t_s
               lane_reversals.clear()
 
@@ -1180,6 +1307,7 @@ def analyze_route_segments(
         best_clean_curv_score = score
         best_clean_curv_seg = seg_num
         best_clean_curv_points = run
+        best_clean_curv_des_trace = list(seg_des_trace)
 
     for run in _split_contiguous_runs(seg_active_curv_points):
       score = _score_curvature_run(run)
@@ -1187,6 +1315,7 @@ def analyze_route_segments(
         best_active_curv_score = score
         best_active_curv_seg = seg_num
         best_active_curv_points = run
+        best_active_curv_des_trace = list(seg_des_trace)
 
     for run in _split_contiguous_runs(seg_clean_lane_points):
       if len(run) >= 12 and len(run) > best_clean_lane_score:
@@ -1230,10 +1359,11 @@ def analyze_route_segments(
         var_m = max(0.0, mean_m2 - mean_m * mean_m)
         cov_cm = mean_cm - mean_c * mean_m
         if var_c >= 0.25 * mean_c2 and var_m > 1e-15:
-          ratio = math.sqrt(var_m / var_c)
+          # Unbiased AC OLS (cov_cm / var_c) matching AviatorAngleAutoTuner exactly
+          ratio = cov_cm / var_c
           corr = max(-1.0, min(1.0, cov_cm / math.sqrt(var_c * var_m)))
         else:
-          ratio = math.sqrt(m2 / c2)
+          ratio = cm / c2
           corr = max(-1.0, min(1.0, cm / math.sqrt(c2 * m2)))
       else:
         ratio = cm / c2
@@ -1313,17 +1443,21 @@ def analyze_route_segments(
     bias_cm = std_cm = abs_mean_cm = None
 
   live_delay_med = round(statistics.median(delay_samples), 3) if delay_samples else None
+  effective_delay_s = (
+    round(max(0.0, live_delay_med + residual_lag_ms * 1e-3), 3)
+    if (live_delay_med is not None and residual_lag_ms is not None) else live_delay_med
+  )
 
   # Prefer clean hands-free contiguous clips >= 20 s; fall back to continuous lat_active clips when hands touched the wheel.
   if best_clean_curv_points and _run_duration_s(best_clean_curv_points) >= SERIES_PREFERRED_CLEAN_DUR_S:
-    best_curv_seg, best_curv_points = best_clean_curv_seg, best_clean_curv_points
+    best_curv_seg, best_curv_points, best_curv_trace = best_clean_curv_seg, best_clean_curv_points, best_clean_curv_des_trace
   elif best_active_curv_points and (
     not best_clean_curv_points
     or _run_duration_s(best_active_curv_points) > _run_duration_s(best_clean_curv_points) * 1.25
   ):
-    best_curv_seg, best_curv_points = best_active_curv_seg, best_active_curv_points
+    best_curv_seg, best_curv_points, best_curv_trace = best_active_curv_seg, best_active_curv_points, best_active_curv_des_trace
   else:
-    best_curv_seg, best_curv_points = best_clean_curv_seg, best_clean_curv_points
+    best_curv_seg, best_curv_points, best_curv_trace = best_clean_curv_seg, best_clean_curv_points, best_clean_curv_des_trace
 
   if best_clean_lane_points and _run_duration_s(best_clean_lane_points) >= SERIES_PREFERRED_CLEAN_DUR_S:
     best_lane_seg, best_lane_points = best_clean_lane_seg, best_clean_lane_points
@@ -1332,13 +1466,44 @@ def analyze_route_segments(
   else:
     best_lane_seg, best_lane_points = best_clean_lane_seg, best_clean_lane_points
 
-  curv_points_norm = _rezero_series(_downsample_series(best_curv_points))
+  # Re-align curvature plot desired line by true effectiveDelayS (compensating FOPDT FF lead)
+  plot_align_s = (
+    effective_delay_s
+    if (effective_delay_s is not None and 0.0 <= effective_delay_s <= 0.65)
+    else (live_delay_med if live_delay_med is not None else DEFAULT_DELAY_S)
+  )
+  curv_down = _downsample_series(best_curv_points)
+  if curv_down and best_curv_trace and len(best_curv_trace) >= 2:
+    align_ms = int(round(plot_align_s * 1000.0))
+    aligned_pts: list[dict[str, Any]] = []
+    t_idx = 0
+    n_tr = len(best_curv_trace)
+    for pt in curv_down:
+      want_ms = pt["at"] - align_ms
+      while t_idx + 1 < n_tr and best_curv_trace[t_idx + 1][0] <= want_ms:
+        t_idx += 1
+      t0_ms, d0 = best_curv_trace[t_idx]
+      if t_idx + 1 < n_tr:
+        t1_ms, d1 = best_curv_trace[t_idx + 1]
+        if t0_ms <= want_ms <= t1_ms and (t1_ms - t0_ms) > 0:
+          des_k = d0 + (d1 - d0) * ((want_ms - t0_ms) / float(t1_ms - t0_ms))
+        elif abs(t0_ms - want_ms) <= abs(t1_ms - want_ms):
+          des_k = d0
+        else:
+          des_k = d1
+      else:
+        des_k = d0
+      aligned_pts.append({**pt, "desired": round(des_k * 1000.0, 3)})
+    curv_points_norm = _rezero_series(aligned_pts)
+  else:
+    curv_points_norm = _rezero_series(curv_down)
   lane_points_norm = _rezero_series(_downsample_series(best_lane_points))
 
   curv_series = {
     "segment": best_curv_seg,
     "units": "1/km",
     "durationS": round(_run_duration_s(curv_points_norm), 1),
+    "alignedDelayS": round(plot_align_s, 3),
     "points": curv_points_norm,
   } if curv_points_norm else None
 
@@ -1348,6 +1513,10 @@ def analyze_route_segments(
     "durationS": round(_run_duration_s(lane_points_norm), 1),
     "points": lane_points_norm,
   } if lane_points_norm else None
+
+  total_ping_pong = lane_ping_pong_episodes + curv_ping_pong_episodes
+  city_range_label = "25 – 47 mph · ≥1.2 /km" if is_cd6 else "25 – 47 mph · ≥2.2 /km"
+  hwy_curve_range_label = "49+ mph · ≥1.0 /km" if is_cd6 else "49+ mph · ≥1.5 /km"
 
   return {
     "schemaVersion": CACHE_SCHEMA_VERSION,
@@ -1364,10 +1533,7 @@ def analyze_route_segments(
       "lagAlerts": lag_alert_episodes,
       "liveDelayS": live_delay_med,
       "residualLagMs": residual_lag_ms,
-      "effectiveDelayS": (
-        round(live_delay_med + residual_lag_ms * 1e-3, 3)
-        if (live_delay_med is not None and residual_lag_ms is not None) else live_delay_med
-      ),
+      "effectiveDelayS": effective_delay_s,
     },
     "curves": {
       "samples": overall_n,
@@ -1390,15 +1556,15 @@ def analyze_route_segments(
     },
     "regimes": {
       "cityCurve": _format_bucket(
-        "cityCurve", "City curves", "25 – 47 mph", regimes["cityCurve"],
+        "cityCurve", "City curves", city_range_label, regimes["cityCurve"],
         target_param=SLIDER_META[KEY_LOW_SPEED]["shortLabel"],
       ),
       "hwyCurve": _format_bucket(
-        "hwyCurve", "Highway curves", "49+ mph", regimes["hwyCurve"],
+        "hwyCurve", "Highway curves", hwy_curve_range_label, regimes["hwyCurve"],
         target_param=SLIDER_META[KEY_HIGH_SPEED]["shortLabel"],
       ),
       "hwyStraight": _format_bucket(
-        "hwyStraight", "Highway straight", "49+ mph · crown-free", regimes["hwyStraight"],
+        "hwyStraight", "Highway straight", "49+ mph · ≤0.42 /km · crown-free OLS", regimes["hwyStraight"],
         crown_removed=True,
         target_param=SLIDER_META[KEY_HIGH_DAMPENING]["shortLabel"],
       ),
@@ -1408,7 +1574,16 @@ def analyze_route_segments(
       "biasCm": round(bias_cm, 1) if bias_cm is not None else None,
       "stdCm": round(std_cm, 1) if std_cm is not None else None,
       "absMeanCm": round(abs_mean_cm, 1) if abs_mean_cm is not None else None,
-      "pingPongEpisodes": ping_pong_episodes,
+      "lanePingPongEpisodes": lane_ping_pong_episodes,
+      "curvatureWeaveEpisodes": curv_ping_pong_episodes,
+      "pingPongEpisodes": total_ping_pong,
+    },
+    "stopSigns": {
+      "visionDetections": vision_stop_detections,
+      "visionConfirmations": vision_stop_confirmations,
+      "visionCadenceMs": round(statistics.median(vision_stop_cadences_ms)) if vision_stop_cadences_ms else None,
+      "forceStopBrakingCount": force_stop_braking_count,
+      "forceStopHoldCount": force_stop_hold_count,
     },
     "curvatureSeries": curv_series,
     "laneSeries": lane_series,
@@ -1474,7 +1649,7 @@ class AviatorReviewManager:
       return
     try:
       data = json.loads(path.read_text(encoding="utf-8"))
-      if isinstance(data, dict) and data.get("schemaVersion") in (1, CACHE_SCHEMA_VERSION) and isinstance(data.get("routeId"), str):
+      if isinstance(data, dict) and data.get("schemaVersion") in (1, 4, CACHE_SCHEMA_VERSION) and isinstance(data.get("routeId"), str):
         self._cached_review = data
     except (OSError, ValueError):
       pass
@@ -1489,7 +1664,13 @@ class AviatorReviewManager:
     except OSError:
       pass
 
-  def _start_scan_locked(self, route_id: str, segments: list[tuple[int, Path]]) -> bool:
+  def _start_scan_locked(
+    self,
+    route_id: str,
+    segments: list[tuple[int, Path]],
+    *,
+    vehicle_fp: str | None = None,
+  ) -> bool:
     if self._scanning:
       return False
     self._scanning = True
@@ -1510,6 +1691,7 @@ class AviatorReviewManager:
           segments,
           events_loader=self._events_loader,
           progress_cb=on_progress,
+          vehicle_fp=vehicle_fp,
         )
         with self._lock:
           prior = self._cached_review
@@ -1548,7 +1730,7 @@ class AviatorReviewManager:
     thread.start()
     return True
 
-  def _maybe_schedule_scan(self, *, parked: bool | None, force: bool = False) -> None:
+  def _maybe_schedule_scan(self, *, parked: bool | None, force: bool = False, vehicle_fp: str | None = None) -> None:
     if parked is False and not force:
       return
     now = time.monotonic()
@@ -1574,7 +1756,7 @@ class AviatorReviewManager:
         and int(cached.get("segmentsTotal") or 0) == len(segments)
       )
       if force or not cache_fresh:
-        self._start_scan_locked(route_id, segments)
+        self._start_scan_locked(route_id, segments, vehicle_fp=vehicle_fp)
 
   def _build_sliders(self, params: Any, vehicle_fp: str) -> list[dict[str, Any]]:
     baselines = _baselines_for_vehicle(vehicle_fp)
@@ -1618,8 +1800,9 @@ class AviatorReviewManager:
         "parked": parked,
       }
 
+    vehicle_fp = vehicle if vehicle in FORD_ANGLE_FINGERPRINTS else AVIATOR_FINGERPRINT
     if allow_auto_scan:
-      self._maybe_schedule_scan(parked=parked, force=False)
+      self._maybe_schedule_scan(parked=parked, force=False, vehicle_fp=vehicle_fp)
     else:
       with self._lock:
         self._load_cache_locked()
@@ -1635,10 +1818,11 @@ class AviatorReviewManager:
         "error": self._last_scan_error,
       }
 
-    vehicle_fp = vehicle if vehicle in FORD_ANGLE_FINGERPRINTS else AVIATOR_FINGERPRINT
     is_cd6 = vehicle_fp in CD6_FINGERPRINTS
     is_nexteer = vehicle_fp in NEXTEER_T3T6_FINGERPRINTS
-    platform = "CD6" if is_cd6 else ("Ford CAN-FD" if vehicle_fp in FORD_CANFD_FINGERPRINTS else "Ford CAN")
+    is_canfd = vehicle_fp in FORD_CANFD_FINGERPRINTS
+    is_ev = vehicle_fp in FORD_EV_FINGERPRINTS
+    platform = "CD6" if is_cd6 else ("Ford CAN-FD" if is_canfd else "Ford CAN")
     _, mode_label, is_curvature = _resolve_controller(params, vehicle_fp)
     sliders = self._build_sliders(params, vehicle_fp)
     auto_learn = _read_auto_learn_status(params, cp, is_curvature=is_curvature)
@@ -1650,40 +1834,17 @@ class AviatorReviewManager:
     if review is not None:
       review.pop("routeAdaptations", None)
 
-    is_nextgen = vehicle_fp in FORD_NEXTGEN_CARS
-    if is_cd6:
-      nextgen_features = [
-        "100 Hz FOPDT Plant Inverse",
-        "Filtered Smith Predictor",
-        "Straightaway Anti-Hunt",
-        "Verified Nexteer EPS Guards",
-        "Online Angle Auto-Tune",
-      ]
-    elif is_nextgen and is_nexteer:
-      nextgen_features = [
-        "20 Hz FOPDT Plant Inverse",
-        "Filtered Smith Predictor",
-        "Straightaway Anti-Hunt",
-        "Verified Nexteer EPS Guards",
-        "Online Angle Auto-Tune",
-      ]
-    elif is_nextgen:
-      nextgen_features = [
-        "20 Hz FOPDT Plant Inverse",
-        "Filtered Smith Predictor",
-        "Straightaway Anti-Hunt",
-        "Online Angle Auto-Tune",
-      ]
-    elif is_nexteer:
-      nextgen_features = [
-        "Verified Nexteer EPS Guards",
-        "Dynamic Ramp Shaping",
-        "Online Angle Auto-Tune",
-      ]
-    else:
-      nextgen_features = [
-        "Online Angle Auto-Tune",
-      ]
+    op_long = _read_bool_param(params, "AlphaLongitudinalEnabled", False)
+    nextgen_features = [
+      "100 Hz FOPDT Plant Inverse" if is_cd6 else "20 Hz FOPDT Plant Inverse",
+      "Filtered Smith Predictor",
+      "Straightaway Anti-Hunt",
+    ]
+    if is_nexteer:
+      nextgen_features.append("Verified Nexteer EPS Guards")
+    if op_long and not is_ev:
+      nextgen_features.append("10-Speed Shift Guard")
+    nextgen_features.append("Online Angle Auto-Tune")
 
     try:
       from opendbc.bluepilot_lateral.core.values_ext import FORD_PINION_GEOMETRY_INDEX
@@ -1704,11 +1865,17 @@ class AviatorReviewManager:
       "controller": {
         "mode": mode_label,
         "curvatureMode": is_curvature,
+        "pinionSupported": pinion_supported,
+        "isNexteer": is_nexteer,
+        "isCanfd": is_canfd,
+        "isEv": is_ev,
         "steerAngleCurvature": bool(pinion_supported and _read_bool_param(params, "FordPrefSteerAngleCurvature", is_cd6)),
         "laneCentering": _read_bool_param(params, "LaneCentering", False),
         "laneCenterOffsetCm": round(_read_float_param(params, "LaneCenterOffset", 0.0) * 100.0, 1),
         "alwaysOnLateral": _read_bool_param(params, "AlwaysOnLateral", False),
-        "opLong": _read_bool_param(params, "AlphaLongitudinalEnabled", False),
+        "opLong": op_long,
+        "forceStops": _read_bool_param(params, "ForceStops", False),
+        "curveSpeed": _read_bool_param(params, "CurveSpeedController", False),
         "nextGenFeatures": nextgen_features,
       },
       "sliders": sliders,
@@ -1720,10 +1887,11 @@ class AviatorReviewManager:
 
   def trigger_refresh(self) -> dict[str, Any]:
     params = self._get_params()
-    is_angle_ford, _, parked, _ = self._vehicle_detector(params)
+    is_angle_ford, vehicle, parked, _ = self._vehicle_detector(params)
     if not is_angle_ford:
       raise AviatorReviewError("Angle Drive Review is only available on supported angle-steering Ford & Lincoln vehicles.")
-    self._maybe_schedule_scan(parked=parked, force=True)
+    vehicle_fp = vehicle if vehicle in FORD_ANGLE_FINGERPRINTS else AVIATOR_FINGERPRINT
+    self._maybe_schedule_scan(parked=parked, force=True, vehicle_fp=vehicle_fp)
     return self.snapshot(allow_auto_scan=False)
 
   def set_slider(self, key: str, value: float) -> dict[str, Any]:

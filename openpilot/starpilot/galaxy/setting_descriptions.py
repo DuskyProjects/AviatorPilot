@@ -383,6 +383,14 @@ def purpose(row):
     from openpilot.starpilot.longitudinal.developer_tuning import FIELDS, PREFIX
     field = FIELDS.get(key.removeprefix(PREFIX).removesuffix(":reset"))
     return field[-1] if field is not None else None
+  if key == 'FordPrefLateralControl':
+    fp = str((row.capability or ("",))[0] or "")
+    from openpilot.starpilot.galaxy.aviator_review import CD6_FINGERPRINTS, NEXTEER_T3T6_FINGERPRINTS
+    cadence = "100 Hz " if fp in CD6_FINGERPRINTS else ("20 Hz " if fp else "")
+    eps = "Nexteer EPS guards, " if fp in NEXTEER_T3T6_FINGERPRINTS else ""
+    return (f'Runs Stratosphere Controller ({cadence}exact FOPDT plant-inverse curve control, '
+            f'straightaway anti-hunt damping, Filtered Smith Predictor, {eps}and Online Auto-Tune). '
+            'Lane centering and offset use the global Lane Centering settings.')
   if key == 'ForceAutoTuneOff' and (row.capability or ())[2:3] == ('angle',):
     return ('Continuously adapts Stratosphere Controller angle steering feel factors and Lane Centering Strength' +
             ' as you drive. Turn off to lock your manual sliders.')

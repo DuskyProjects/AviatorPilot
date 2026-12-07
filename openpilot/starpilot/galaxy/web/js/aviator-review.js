@@ -22,9 +22,17 @@ function formatTimestamp(ts) {
   }
 }
 
+const SPEED_BAND_LABELS = Object.freeze([
+  ["6_11", "13 – 25 mph"],
+  ["11_16", "25 – 36 mph"],
+  ["16_22", "36 – 49 mph"],
+  ["22_27", "49 – 60 mph"],
+  ["27_35", "60 – 78 mph"],
+])
+
 function formatReason(reason, source) {
   if (source === "manual") return "Adjusted manually in Stratosphere"
-  if (source === "reset") return reason === "reset_ford_baseline" ? "Reset to Ford baseline" : "Reset to AviatorPilot verified baseline"
+  if (source === "reset") return reason === "reset_ford_baseline" ? "Reset to Stratosphere Ford baseline" : "Reset to Stratosphere CD6 baseline"
   if (!reason) return "Automatic online curve/lane adaptation"
   return reason
     .replaceAll("_", " ")
@@ -123,8 +131,73 @@ export const AviatorReviewPanel = {
         `${h.pandaFaults ?? 0} Panda faults`,
         `${h.lagAlerts ?? 0} lag alerts`,
       ]
-      if (h.liveDelayS != null) parts.push(`${h.liveDelayS.toFixed(2)}s steering lag`)
+      if (h.effectiveDelayS != null && h.liveDelayS != null && Math.abs(h.effectiveDelayS - h.liveDelayS) >= 0.015) {
+        parts.push(`${h.effectiveDelayS.toFixed(2)}s effective lag (plant ${h.liveDelayS.toFixed(2)}s)`)
+      } else if (h.liveDelayS != null) {
+        parts.push(`${h.liveDelayS.toFixed(2)}s plant delay`)
+      }
       return parts.join(" · ") + "."
+    },
+    plantSysId() { return this.review?.plantSystemId || null },
+    canControl() { return this.plantSysId?.canControl || null },
+    stopSigns() { return this.review?.stopSigns || null },
+    showStopSignCard() {
+      const ss = this.stopSigns
+      const lp = this.plantSysId?.longitudinalPlant
+      if (!ss && !lp?.standstillLaunchLagMs) return false
+      return Boolean(
+        this.data?.controller?.forceStops
+        || (ss?.visionDetections || 0) > 0
+        || (ss?.forceStopBrakingCount || 0) > 0
+        || (ss?.forceStopHoldCount || 0) > 0
+        || (this.data?.controller?.opLong && lp?.standstillLaunchLagMs)
+      )
+    },
+    showPlantSection() {
+      const ps = this.plantSysId
+      return Boolean(ps?.fopdtOpenLoop || ps?.fopdtClosedLoop || ps?.canControl || this.showStopSignCard)
+    },
+    pingPongDetail() {
+      const lc = this.review?.laneCentering
+      if (!lc) return "0 ping-pong"
+      const total = lc.pingPongEpisodes || 0
+      const lane = lc.lanePingPongEpisodes
+      const weave = lc.curvatureWeaveEpisodes
+      if (total > 0 && Number.isFinite(lane) && Number.isFinite(weave) && (lane > 0 || weave > 0)) {
+        const bits = []
+        if (lane > 0) bits.push(`${lane} lane`)
+        if (weave > 0) bits.push(`${weave} weave`)
+        return `${total} ping-pong (${bits.join(" · ")})`
+      }
+      return `${total} ping-pong`
+    },
+    lookaheadRows() {
+      const table = this.plantSysId?.fordPlantLookaheadM
+      if (!table || typeof table !== "object") return []
+      const rows = []
+      for (const [key, label] of SPEED_BAND_LABELS) {
+        const band = table[key]
+        if (!band || typeof band !== "object") continue
+        if (!band.low && !band.mid && !band.high) continue
+        rows.push({
+          key,
+          label,
+          low: band.low || null,
+          mid: band.mid || null,
+          high: band.high || null,
+        })
+      }
+      return rows
+    },
+    lagPillText() {
+      const h = this.review?.health
+      if (!h) return ""
+      if (h.effectiveDelayS != null && h.liveDelayS != null) {
+        return `Effective ${h.effectiveDelayS.toFixed(2)}s · Plant ${h.liveDelayS.toFixed(2)}s`
+      }
+      if (h.effectiveDelayS != null) return `Effective lag ${h.effectiveDelayS.toFixed(2)}s`
+      if (h.liveDelayS != null) return `Plant delay ${h.liveDelayS.toFixed(2)}s`
+      return ""
     },
     curvatureChart() {
       const pts = this.review?.curvatureSeries?.points || []
@@ -280,7 +353,7 @@ export const AviatorReviewPanel = {
           <i class="bi" :class="heroTone === 'saved' ? 'bi-check2-circle' : heroTone === 'review' ? 'bi-exclamation-triangle' : 'bi-speedometer2'"></i>
         </div>
         <div class="gx-tuner__drive-copy">
-          <p class="gx-tuner__eyebrow">AVIATORPILOT ANGLE AUTO-TUNE</p>
+          <p class="gx-tuner__eyebrow">STRATOSPHERE ANGLE AUTO-TUNE</p>
           <h3>{{ heroTitle }}</h3>
           <p>{{ heroDescription }}</p>
           <p class="gx-tuner__summary">
@@ -305,22 +378,22 @@ export const AviatorReviewPanel = {
         <article class="gx-card gx-aviator__stat" :data-tone="(review.health.steerFaults || 0) + (review.health.pandaFaults || 0) === 0 ? 'good' : 'warn'">
           <span class="gx-tuner__eyebrow">SAFETY &amp; FAULTS</span>
           <strong>{{ review.health.steerFaults }} / {{ review.health.pandaFaults }}</strong>
-          <small>Steer / Panda faults · {{ review.health.lagAlerts }} lag alerts</small>
+          <small>Steer / Panda faults · {{ review.health.lagAlerts }} lag alerts<template v-if="canControl && (canControl.epsRampOutCount || 0) > 0"> · {{ canControl.epsRampOutCount }} EPS ramp-out</template></small>
         </article>
         <article class="gx-card gx-aviator__stat" :data-tone="review.curves.verdict === 'On target' ? 'good' : 'neutral'">
           <span class="gx-tuner__eyebrow">CURVE TRACKING</span>
           <strong>{{ review.curves.trackingPct != null ? review.curves.trackingPct.toFixed(1) + '%' : '—' }}</strong>
-          <small>{{ review.curves.verdict }}<template v-if="review.curves.rmseMrad != null"> · {{ review.curves.rmseMrad.toFixed(2) }} /km RMS</template><template v-if="review.curves.correlationPct != null"> · {{ review.curves.correlationPct.toFixed(0) }}% fit</template><template v-if="review.curves.residualLagMs != null"> · {{ review.curves.residualLagMs >= 0 ? '+' : '' }}{{ review.curves.residualLagMs }}ms lag</template></small>
+          <small>{{ review.curves.verdict }}<template v-if="review.curves.rmseMrad != null"> · {{ review.curves.rmseMrad.toFixed(2) }} /km RMS</template><template v-if="review.curves.correlationPct != null"> · {{ review.curves.correlationPct.toFixed(0) }}% fit</template><template v-if="review.health.effectiveDelayS != null"> · {{ review.health.effectiveDelayS.toFixed(2) }}s effective lag</template></small>
         </article>
         <article class="gx-card gx-aviator__stat" :data-tone="(review.laneCentering.pingPongEpisodes || 0) === 0 ? 'good' : 'warn'">
           <span class="gx-tuner__eyebrow">LANE CENTERING</span>
           <strong>{{ review.laneCentering.biasCm != null ? (review.laneCentering.biasCm >= 0 ? '+' : '') + review.laneCentering.biasCm.toFixed(1) + ' cm' : '—' }}</strong>
-          <small><template v-if="review.laneCentering.stdCm != null">±{{ review.laneCentering.stdCm.toFixed(1) }} cm spread · </template>{{ review.laneCentering.pingPongEpisodes }} ping-pong</small>
+          <small><template v-if="review.laneCentering.stdCm != null">±{{ review.laneCentering.stdCm.toFixed(1) }} cm spread · </template>{{ pingPongDetail }}</small>
         </article>
         <article class="gx-card gx-aviator__stat">
           <span class="gx-tuner__eyebrow">DRIVE SUMMARY</span>
           <strong>{{ formatDuration(review.durationS) }}</strong>
-          <small>{{ formatDuration(review.latActiveS) }} active · {{ review.maxSpeedMph.toFixed(0) }} mph max<template v-if="review.health.liveDelayS != null"> · {{ review.health.liveDelayS.toFixed(2) }}s lag</template></small>
+          <small>{{ formatDuration(review.latActiveS) }} active · {{ review.maxSpeedMph.toFixed(0) }} mph max<template v-if="review.health.liveDelayS != null"> · {{ review.health.liveDelayS.toFixed(2) }}s plant delay</template></small>
         </article>
       </div>
 
@@ -333,7 +406,7 @@ export const AviatorReviewPanel = {
             </div>
             <span class="gx-tuner__pill">{{ review?.curvatureSeries ? 'Seg #' + review.curvatureSeries.segment + ' · ' + review.curvatureSeries.durationS.toFixed(0) + 's' : 'Waiting for drive' }}</span>
           </div>
-          <p class="gx-tuner__graph-explainer">Peak curved window from your latest drive, delay-aligned using measured steering lag.</p>
+          <p class="gx-tuner__graph-explainer"><template v-if="review?.curvatureSeries?.alignedDelayS != null">Peak curved window from your latest drive, aligned at {{ review.curvatureSeries.alignedDelayS.toFixed(2) }}s effective lag.</template><template v-else>Peak curved window from your latest drive, delay-aligned using measured steering lag.</template></p>
           <template v-if="review?.curvatureSeries && curvatureChart.valid">
             <PlotGraph :chart="curvatureChart" title="Delay-aligned desired and measured curvature in 1/km" start-label="Start · 0s" :end-label="'End · ' + review.curvatureSeries.durationS.toFixed(0) + 's'" />
             <div class="gx-tuner__legend">
@@ -373,6 +446,56 @@ export const AviatorReviewPanel = {
           </div>
         </section>
       </div>
+
+      <section v-if="review && showPlantSection" class="gx-card gx-tuner__section" aria-label="Plant dynamics and drive telemetry">
+        <div class="gx-tuner__section-heading">
+          <div>
+            <p class="gx-tuner__eyebrow">STRATOSPHERE TELEMETRY</p>
+            <h3>Plant dynamics &amp; vehicle health</h3>
+          </div>
+          <span class="gx-tuner__pill">{{ data?.platform || 'Ford' }} · {{ review.routeId }}</span>
+        </div>
+        <div class="gx-aviator__buckets">
+          <article v-if="plantSysId?.fopdtOpenLoop || plantSysId?.fopdtClosedLoop" class="gx-aviator__bucket">
+            <div class="gx-aviator__bucket-head">
+              <h4>Steering plant (FOPDT)</h4>
+              <span class="gx-tuner__badge" data-tone="saved">{{ Math.round(((plantSysId.fopdtClosedLoop || plantSysId.fopdtOpenLoop).bestR2 || 0) * 100) }}% R²</span>
+            </div>
+            <strong v-if="plantSysId.fopdtClosedLoop">L {{ plantSysId.fopdtClosedLoop.bestLMs }} ms · τ {{ plantSysId.fopdtClosedLoop.bestTauMs }} ms</strong>
+            <strong v-else>L {{ plantSysId.fopdtOpenLoop.bestLMs }} ms · τ {{ plantSysId.fopdtOpenLoop.bestTauMs }} ms</strong>
+            <small>
+              <template v-if="plantSysId.fopdtOpenLoop && plantSysId.fopdtClosedLoop">Open-loop plant: L {{ plantSysId.fopdtOpenLoop.bestLMs }} ms · τ {{ plantSysId.fopdtOpenLoop.bestTauMs }} ms ({{ Math.round((plantSysId.fopdtOpenLoop.bestR2 || 0) * 100) }}% R²)</template>
+              <template v-else-if="plantSysId.fopdtClosedLoop">Closed-loop tracking response</template>
+              <template v-else>Open-loop steering response</template>
+              <template v-if="review.health.residualLagMs != null && review.health.residualLagMs < -15"> · {{ Math.abs(review.health.residualLagMs) }} ms FF lead</template>
+            </small>
+          </article>
+
+          <article v-if="canControl" class="gx-aviator__bucket">
+            <div class="gx-aviator__bucket-head">
+              <h4>CAN bus &amp; EPS</h4>
+              <span class="gx-tuner__badge" :data-tone="(canControl.epsDeniedCount || 0) > 0 || (canControl.epsDeratedFrames || 0) > 0 ? 'review' : 'saved'">{{ canControl.canfd ? 'CAN-FD' : 'CAN' }}</span>
+            </div>
+            <strong>{{ canControl.steerAddr }}<template v-if="canControl.cadenceHz != null"> · {{ canControl.cadenceHz.toFixed(0) }} Hz</template></strong>
+            <small>
+              <template v-if="data?.controller?.isNexteer && canControl.peakEpsAmps != null">Peak {{ canControl.peakEpsAmps.toFixed(1) }} A · </template>{{ canControl.epsLimCounts?.reached || 0 }} limit · {{ canControl.epsRampOutCount || 0 }} ramp-out<template v-if="(canControl.epsDeniedCount || 0) > 0"> · {{ canControl.epsDeniedCount }} denied</template>
+            </small>
+          </article>
+
+          <article v-if="showStopSignCard" class="gx-aviator__bucket">
+            <div class="gx-aviator__bucket-head">
+              <h4>Stop signs &amp; ForceStop</h4>
+              <span class="gx-tuner__badge" :data-tone="(stopSigns?.visionDetections || 0) > 0 && (stopSigns?.visionConfirmations || 0) === 0 ? 'review' : 'saved'">{{ data?.controller?.forceStops ? 'ForceStop On' : 'Observed' }}</span>
+            </div>
+            <strong v-if="(stopSigns?.visionDetections || 0) > 0">{{ stopSigns.visionConfirmations || 0 }} / {{ stopSigns.visionDetections }} confirmed</strong>
+            <strong v-else-if="(stopSigns?.forceStopBrakingCount || 0) > 0">{{ stopSigns.forceStopBrakingCount }} {{ stopSigns.forceStopBrakingCount === 1 ? 'ForceStop' : 'ForceStops' }}</strong>
+            <strong v-else>Ready</strong>
+            <small>
+              <template v-if="stopSigns?.visionCadenceMs != null">{{ stopSigns.visionCadenceMs }} ms vision cadence · </template>{{ stopSigns?.forceStopBrakingCount || 0 }} braking · {{ stopSigns?.forceStopHoldCount || 0 }} holds<template v-if="data?.controller?.opLong && plantSysId?.longitudinalPlant?.standstillLaunchLagMs"> · {{ Math.round(plantSysId.longitudinalPlant.standstillLaunchLagMs.median) }} ms launch lag</template>
+            </small>
+          </article>
+        </div>
+      </section>
     </template>
 
     <template v-else-if="view === 'tune'">
@@ -385,10 +508,13 @@ export const AviatorReviewPanel = {
           <span class="gx-tuner__badge" :data-tone="data?.autoLearnEnabled ? 'saved' : 'neutral'">{{ data?.autoLearnEnabled ? 'Auto-Learn On' : 'Auto-Learn Off' }}</span>
         </div>
         <div class="gx-tuner__area-tags" v-if="data?.controller">
-          <span>SteerAngle Curvature: {{ data.controller.steerAngleCurvature ? 'On' : 'Off' }}</span>
+          <span>Platform: {{ data.platform }}</span>
+          <span v-if="data.controller.pinionSupported">Pinion Curvature: {{ data.controller.steerAngleCurvature ? 'On' : 'Off' }}</span>
           <span>Lane Centering: {{ data.controller.laneCentering ? 'On' : 'Off' }} ({{ data.controller.laneCenterOffsetCm >= 0 ? '+' : '' }}{{ data.controller.laneCenterOffsetCm.toFixed(0) }} cm)</span>
           <span>Always-On Lateral: {{ data.controller.alwaysOnLateral ? 'On' : 'Off' }}</span>
           <span>OP Long: {{ data.controller.opLong ? 'On' : 'Off' }}</span>
+          <span v-if="data.controller.opLong">ForceStop: {{ data.controller.forceStops ? 'On' : 'Off' }}</span>
+          <span v-if="data.controller.opLong">Curve Speed: {{ data.controller.curveSpeed ? 'On' : 'Off' }}</span>
           <span v-for="feat in (data.controller.nextGenFeatures || [])" :key="feat">{{ feat }}</span>
         </div>
         <div class="gx-aviator__reset-row">
@@ -406,7 +532,7 @@ export const AviatorReviewPanel = {
           <div>
             <p class="gx-tuner__eyebrow">LIVE ANGLE &amp; LANE SLIDERS</p>
             <h3>Auto-tuned parameters</h3>
-            <p>All five sliders stay synced with Galaxy Settings and the online Angle Auto-Tuner.</p>
+            <p>All five sliders stay synced with Stratosphere Toggles and the online Angle Auto-Tuner.</p>
           </div>
         </div>
         <div class="gx-aviator__sliders">
@@ -475,9 +601,9 @@ export const AviatorReviewPanel = {
             <p class="gx-tuner__eyebrow">AUTO-TUNE LEARNING SIGNALS</p>
             <h3>Per-regime plant telemetry</h3>
           </div>
-          <span v-if="review.curves?.residualLagMs != null" class="gx-tuner__pill">Lag err {{ review.curves.residualLagMs >= 0 ? '+' : '' }}{{ review.curves.residualLagMs }} ms</span>
+          <span v-if="lagPillText" class="gx-tuner__pill">{{ lagPillText }}</span>
         </div>
-        <p class="gx-tuner__graph-explainer">Clean hands-free data feeding each Auto-Tune slider. Mild 5–12% deviations require two agreeing windows and ≥ 80% curve fit (≥ 65% crown-free straight fit) before stepping.</p>
+        <p class="gx-tuner__graph-explainer">Clean hands-free data feeding each Auto-Tune slider. Mild 5–12% deviations require two agreeing windows and ≥ 80% curve fit (≥ 65% crown-free straight OLS fit) before stepping.</p>
         <div class="gx-aviator__buckets">
           <article v-for="regime in [review.regimes.cityCurve, review.regimes.hwyCurve, review.regimes.hwyStraight].filter(Boolean)" :key="regime.id" class="gx-aviator__bucket">
             <div class="gx-aviator__bucket-head">
@@ -487,6 +613,41 @@ export const AviatorReviewPanel = {
             <strong>{{ regime.trackingPct != null ? regime.trackingPct.toFixed(1) + '%' : '—' }}</strong>
             <small><template v-if="regime.targetParam">{{ regime.targetParam }} · </template>{{ regime.range }}<template v-if="regime.durationS != null"> · {{ regime.durationS.toFixed(0) }}s clean</template><template v-if="regime.correlationPct != null"> · {{ regime.correlationPct.toFixed(0) }}% fit</template></small>
           </article>
+        </div>
+      </section>
+
+      <section v-if="lookaheadRows.length" class="gx-card gx-tuner__section" aria-label="Measured steering plant lookahead matrix">
+        <div class="gx-tuner__section-heading">
+          <div>
+            <p class="gx-tuner__eyebrow">EMPIRICAL PLANT SYSTEM-ID</p>
+            <h3>Measured lookahead M_plant(v, |κ|)</h3>
+          </div>
+          <span class="gx-tuner__pill">{{ vehicleName }}</span>
+        </div>
+        <p class="gx-tuner__graph-explainer">Open-loop steering lookahead distance measured directly from CAN c1 path angle vs. actual vehicle curvature across speed and curvature bands.</p>
+        <div class="gx-aviator__matrix-wrap">
+          <table class="gx-aviator__matrix">
+            <thead>
+              <tr>
+                <th>Speed band</th>
+                <th>Straight / low<small>0.15 – 0.60 /km</small></th>
+                <th>Sweeper / mid<small>0.60 – 1.80 /km</small></th>
+                <th>Curve / high<small>1.80+ /km</small></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in lookaheadRows" :key="row.key">
+                <th>{{ row.label }}</th>
+                <td v-for="col in ['low', 'mid', 'high']" :key="col">
+                  <template v-if="row[col]">
+                    <strong>{{ row[col].mPlantM.toFixed(1) }} m</strong>
+                    <small>{{ row[col].mOverV.toFixed(2) }}s · {{ Math.round((row[col].r2 || 0) * 100) }}% R²</small>
+                  </template>
+                  <span v-else class="gx-aviator__matrix-empty">—</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </section>
 

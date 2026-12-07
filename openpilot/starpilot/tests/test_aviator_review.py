@@ -592,6 +592,132 @@ class TestAviatorReview(unittest.TestCase):
       self.assertGreater(hwy_st["correlationPct"], 95.0)
       self.assertGreater(hwy_st["durationS"], 10.0)
 
+  def test_stratosphere_telemetry_per_car_gating_weave_stop_signs_and_ff_lead(self):
+    """Verify per-vehicle capability gating, FF lead >150ms, biased lane sway + weave, and vision stop signs."""
+    with tempfile.TemporaryDirectory() as tmp:
+      # 1. EV vs ICE vs non-Nexteer vs CD6 capability badges
+      for fp, exp_cd6, exp_nexteer, exp_ev, exp_shift in (
+        ("LINCOLN_AVIATOR_MK2", True, True, False, True),
+        ("FORD_F_150_LIGHTNING_MK1", False, True, True, False),
+        ("FORD_MUSTANG_MACH_E_MK1", False, False, True, False),
+        ("FORD_EDGE_MK2", False, False, False, True),
+      ):
+        params = _FakeParams({
+          "IsOffroad": True,
+          "AlphaLongitudinalEnabled": True,
+          "ForceStops": True,
+          "CurveSpeedController": True,
+        })
+        mgr = AviatorReviewManager(
+          params=params,
+          log_root=Path(tmp),
+          cache_path=Path(tmp) / f"{fp}.json",
+          history_path=Path(tmp) / f"{fp}.jsonl",
+          vehicle_detector=lambda _p, f=fp: (True, f, True, None),
+        )
+        snap = mgr.snapshot(allow_auto_scan=False)
+        ctrl = snap["controller"]
+        self.assertEqual(snap["isCd6"], exp_cd6, fp)
+        self.assertEqual(ctrl["isNexteer"], exp_nexteer, fp)
+        self.assertEqual(ctrl["isEv"], exp_ev, fp)
+        self.assertTrue(ctrl["forceStops"], fp)
+        self.assertTrue(ctrl["curveSpeed"], fp)
+        self.assertIn("100 Hz FOPDT Plant Inverse" if exp_cd6 else "20 Hz FOPDT Plant Inverse", ctrl["nextGenFeatures"], fp)
+        self.assertEqual("Verified Nexteer EPS Guards" in ctrl["nextGenFeatures"], exp_nexteer, fp)
+        self.assertEqual("10-Speed Shift Guard" in ctrl["nextGenFeatures"], exp_shift, fp)
+
+      # 2. Synthetic drive with: -180ms FF lead (effective 0.22s vs 0.40s plant), biased lane sway (+10cm +- 11cm),
+      #    highway curvature weave (+-0.15 /km @ 28 m/s), and 2-frame confirmed vision stop sign @ 1.20 s cadence.
+      events: list[_FakeEvent] = []
+      t0_ns = 5_000_000_000_000
+      dt = 0.05
+      events.append(_FakeEvent("lateralDelay", t0_ns, SimpleNamespace(lateralDelay=0.40)))
+      for step in range(int(40.0 / dt)):
+        t_s = step * dt
+        t_ns = t0_ns + int(t_s * 1e9)
+        if t_s < 18.0:
+          v_ego = 28.0
+          # Highway straight with +-0.15 /km 0.20 Hz curvature weave & biased +10 cm +- 11 cm lane wave
+          des = 0.00015 * math.sin(2.0 * math.pi * 0.20 * t_s)
+          act = 0.00015 * math.sin(2.0 * math.pi * 0.20 * max(0.0, t_s - 0.22))
+          offset_m = 0.10 + 0.11 * math.sin(2.0 * math.pi * 0.22 * t_s)
+          ori_z = [0.0] * 15
+        else:
+          v_ego = 16.0
+          # City curves with FOPDT FF lead: true lag 0.22s vs 0.40s liveDelay -> residualLagMs ~ -180 ms
+          des = 0.0030 * math.sin(2.0 * math.pi * 0.20 * (t_s - 18.0))
+          act = 1.00 * 0.0030 * math.sin(2.0 * math.pi * 0.20 * max(0.0, (t_s - 18.0) - 0.22))
+          offset_m = 0.0
+          ori_z = [des * v_ego] * 15
+        events.append(_FakeEvent("carState", t_ns, SimpleNamespace(
+          vEgo=v_ego, steeringPressed=False, steeringTorque=0.0,
+          steerFaultTemporary=False, steerFaultPermanent=False,
+        )))
+        events.append(_FakeEvent("carControl", t_ns, SimpleNamespace(latActive=True, longActive=True)))
+        events.append(_FakeEvent("controlsState", t_ns, SimpleNamespace(
+          desiredCurvature=des, curvature=act,
+        )))
+        events.append(_FakeEvent("modelV2", t_ns, SimpleNamespace(
+          orientationRate=SimpleNamespace(z=ori_z),
+          laneLineProbs=[0.0, 0.9, 0.9, 0.0],
+          laneLines=[
+            SimpleNamespace(y=[0.0]),
+            SimpleNamespace(y=[1.8 + offset_m]),
+            SimpleNamespace(y=[-1.8 + offset_m]),
+            SimpleNamespace(y=[0.0]),
+          ],
+        )))
+        events.append(_FakeEvent("pandaStates", t_ns, [SimpleNamespace(faultStatus="none", faults=[])]))
+        events.append(_FakeEvent("selfdriveState", t_ns, SimpleNamespace(alertText1="", alertText2="", alertType="")))
+        # Two stop-sign vision observations spaced 1.20 s apart (< 1.50 s STOP_MAX_AGE_NS -> confirmed!)
+        if step in (100, 124):
+          fid = 10 if step == 100 else 34
+          events.append(_FakeEvent("slcVisionObservation", t_ns, SimpleNamespace(
+            vision=SimpleNamespace(stopSigns=SimpleNamespace(
+              status="valid", frameId=fid, observedMonoTime=t_ns,
+              detections=[SimpleNamespace(confidence=0.82)],
+            )),
+          )))
+        if step == 130:
+          events.append(_FakeEvent("starpilotLongitudinalPlan", t_ns, SimpleNamespace(
+            forceStopBraking=True, forceStopHolding=False,
+          )))
+          events.append(_FakeEvent("longitudinalPlan", t_ns, SimpleNamespace(
+            aTarget=-1.8, shouldStop=True, longitudinalPlanSource="cruise", fcw=False,
+          )))
+        elif step == 140:
+          events.append(_FakeEvent("starpilotLongitudinalPlan", t_ns, SimpleNamespace(
+            forceStopBraking=False, forceStopHolding=True,
+          )))
+
+      seg_file = Path(tmp) / "rlog.zst"
+      seg_file.write_bytes(b"fake")
+      rev = analyze_route_segments(
+        "00000024--abcdef1234",
+        [(0, seg_file)],
+        events_loader=lambda _p: events,
+        vehicle_fp="FORD_MUSTANG_MACH_E_MK1",
+      )
+      # Residual lag sweep goes past -150ms to capture -180ms FF lead cleanly!
+      self.assertLess(rev["health"]["residualLagMs"], -155)
+      self.assertAlmostEqual(rev["health"]["effectiveDelayS"], 0.22, delta=0.03)
+      self.assertAlmostEqual(rev["curvatureSeries"]["alignedDelayS"], rev["health"]["effectiveDelayS"], delta=0.01)
+      # Both biased lane sway AND straightaway curvature weave detected!
+      self.assertGreaterEqual(rev["laneCentering"]["lanePingPongEpisodes"], 1)
+      self.assertGreaterEqual(rev["laneCentering"]["curvatureWeaveEpisodes"], 1)
+      self.assertGreaterEqual(rev["laneCentering"]["pingPongEpisodes"], 2)
+      # Stop-sign vision confirmation & ForceStop counts tracked without false phantom brake!
+      self.assertEqual(rev["stopSigns"]["visionDetections"], 2)
+      self.assertEqual(rev["stopSigns"]["visionConfirmations"], 1)
+      self.assertAlmostEqual(rev["stopSigns"]["visionCadenceMs"], 1200, delta=25)
+      self.assertEqual(rev["stopSigns"]["forceStopBrakingCount"], 1)
+      self.assertEqual(rev["stopSigns"]["forceStopHoldCount"], 1)
+      self.assertFalse(any(e["kind"] == "phantom_brake_candidate" for e in rev["longitudinalEvents"]))
+      # Non-CD6 Mach-E regime range labels reflect non-CD6 thresholds!
+      self.assertIn("2.2 /km", rev["regimes"]["cityCurve"]["range"])
+      self.assertIn("1.5 /km", rev["regimes"]["hwyCurve"]["range"])
+      self.assertIn("0.42 /km", rev["regimes"]["hwyStraight"]["range"])
+
 
 if __name__ == "__main__":
   unittest.main()

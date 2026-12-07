@@ -131,8 +131,7 @@ export const FlmPage = {
       if (this.loading && !this.report) return 'Connecting…'
       if (!this.choiceLive && !this.live) return this.state.key === 'offline' ? 'Connection interrupted' : 'Waiting for device'
       if (this.isAviator) {
-        const label = this.aviator?.isCd6 === false ? 'Ford Angle Auto-Learn ' : 'Aviator Angle Auto-Learn '
-        return 'Connected · ' + label + ((this.aviator ? this.aviator.autoLearnEnabled : this.preference?.enabled) ? 'on' : 'off')
+        return 'Connected · Stratosphere Auto-Tune ' + ((this.aviator ? this.aviator.autoLearnEnabled : this.preference?.enabled) ? 'on' : 'off')
       }
       if (this.preference?.controller !== undefined && this.preference.controller !== 'torque') return 'Connected'
       return this.preference?.valid ? 'Connected · Auto Learn ' + (this.preference.enabled ? 'on' : 'off') : 'Connected'

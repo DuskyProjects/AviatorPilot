@@ -404,9 +404,9 @@ class TestDeepAuditBatchD(unittest.TestCase):
       decode_ford_steer_cmd,
     )
 
-    # 1. Bit-exact 0x3D3 (Classic CAN) & 0x3D6 (CAN-FD) decode check
-    c1_in = 0.045  # rad (+right) -> raw = 1090
-    raw_ang = round(c1_in / 0.0005) + 1000
+    # 1. Bit-exact 0x3D3 (Classic CAN) & 0x3D6 (CAN-FD) decode check (carcontroller_ext negates -path_angle on wire)
+    c1_in = 0.045  # rad in openpilot curvature sign -> wire raw = 1000 - 90 = 910
+    raw_ang = round(-c1_in / 0.0005) + 1000
     raw_curv = 1000
     raw_rate = 4096
     d3d3 = bytes([
@@ -465,7 +465,7 @@ class TestDeepAuditBatchD(unittest.TestCase):
       k_target = c1_del / m_true
       k_meas += (1.0 - math.exp(-dt / tau_s)) * (k_target - k_meas)
 
-      ra = max(0, min(2047, round(c1_cmd / 0.0005) + 1000))
+      ra = max(0, min(2047, round(-c1_cmd / 0.0005) + 1000))
       pkt = bytes([
         1 << 4, 0,
         (1000 >> 3) & 0xFF,

@@ -486,10 +486,18 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
     "lagAlerts": health.get("lagAlerts"),
     "liveDelayS": health.get("liveDelayS"),
   }
+  if health.get("effectiveDelayS") is not None:
+    summary["effectiveDelayS"] = health.get("effectiveDelayS")
+  if lane.get("lanePingPongEpisodes") is not None:
+    summary["lanePingPongEpisodes"] = lane.get("lanePingPongEpisodes")
+  if lane.get("curvatureWeaveEpisodes") is not None:
+    summary["curvatureWeaveEpisodes"] = lane.get("curvatureWeaveEpisodes")
   if curves.get("correlationPct") is not None:
     summary["curveCorrelationPct"] = curves.get("correlationPct")
   if curves.get("residualLagMs") is not None:
     summary["residualLagMs"] = curves.get("residualLagMs")
+  if isinstance(raw.get("stopSigns"), dict):
+    summary["stopSigns"] = raw["stopSigns"]
   if "bookmarks" in raw:
     summary["bookmarks"] = bookmarks
   if "longitudinalEvents" in raw:
