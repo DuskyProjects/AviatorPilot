@@ -718,6 +718,105 @@ class TestAviatorReview(unittest.TestCase):
       self.assertIn("1.5 /km", rev["regimes"]["hwyCurve"]["range"])
       self.assertIn("0.42 /km", rev["regimes"]["hwyStraight"]["range"])
 
+  def test_bluecruise_cluster_ui_gating_active_steer_faults_and_qlog_fallback(self):
+    """Verify Show BlueCruise UI on Cluster API gating, active-only steer faults, and truncated-rlog qlog fallback."""
+    from openpilot.starpilot.galaxy.aviator_review import AviatorReviewError
+
+    with tempfile.TemporaryDirectory() as tmp:
+      # 1. CAN-FD Lightning supports Show BlueCruise UI on Cluster; Classic CAN Aviator rejects it.
+      for fp, supported in (("FORD_F_150_LIGHTNING_MK1", True), ("LINCOLN_NAVIGATOR_MK4", True), ("LINCOLN_AVIATOR_MK2", False)):
+        params = _FakeParams({"IsOffroad": True})
+        mgr = AviatorReviewManager(
+          params=params,
+          log_root=Path(tmp),
+          cache_path=Path(tmp) / f"bc_{fp}.json",
+          history_path=Path(tmp) / f"bc_{fp}.jsonl",
+          vehicle_detector=lambda _p, f=fp: (True, f, True, None),
+        )
+        snap = mgr.snapshot(allow_auto_scan=False)
+        self.assertEqual(snap["controller"]["blueCruiseClusterSupported"], supported, fp)
+        self.assertFalse(snap["controller"]["blueCruiseClusterUi"], fp)
+        if supported:
+          updated = mgr.set_bluecruise_cluster_ui(True)
+          self.assertTrue(updated["controller"]["blueCruiseClusterUi"])
+          self.assertTrue(updated["updated"]["value"])
+          off = mgr.set_bluecruise_cluster_ui(False)
+          self.assertFalse(off["controller"]["blueCruiseClusterUi"])
+        else:
+          with self.assertRaises(AviatorReviewError):
+            mgr.set_bluecruise_cluster_ui(True)
+
+      # 2. Safe Mode blocks toggling BlueCruise cluster UI.
+      safe_mgr = AviatorReviewManager(
+        params=_FakeParams({"IsOffroad": True, "SafeMode": True}),
+        log_root=Path(tmp),
+        cache_path=Path(tmp) / "bc_safe.json",
+        history_path=Path(tmp) / "bc_safe.jsonl",
+        vehicle_detector=lambda _p: (True, "FORD_F_150_LIGHTNING_MK1", True, None),
+      )
+      with self.assertRaises(AviatorReviewError):
+        safe_mgr.set_bluecruise_cluster_ui(True)
+
+      # 3. Parked/startup steerFaultTemporary does not inflate steerFaultsWhileActive, while an active fault does;
+      #    and a corrupt rlog.zst segment falls back automatically to sibling qlog.zst.
+      seg0_dir = Path(tmp) / "seg0"
+      seg1_dir = Path(tmp) / "seg1"
+      seg0_dir.mkdir()
+      seg1_dir.mkdir()
+      seg0_rlog = seg0_dir / "rlog.zst"
+      seg1_rlog = seg1_dir / "rlog.zst"
+      seg1_qlog = seg1_dir / "qlog.zst"
+      seg0_rlog.write_bytes(b"seg0")
+      seg1_rlog.write_bytes(b"corrupt")
+      seg1_qlog.write_bytes(b"qlog_ok")
+
+      t0 = 1_000_000_000_000
+      # Segment 0: parked/disengaged startup fault (latActive=False -> steerFaults=1, steerFaultsWhileActive=0)
+      ev_seg0 = [
+        _FakeEvent("carControl", t0, SimpleNamespace(latActive=False, longActive=False)),
+        _FakeEvent("carState", t0 + 100_000_000, SimpleNamespace(
+          vEgo=0.0, steeringPressed=False, steeringTorque=0.0,
+          steerFaultTemporary=True, steerFaultPermanent=False,
+        )),
+        _FakeEvent("carState", t0 + 500_000_000, SimpleNamespace(
+          vEgo=1.0, steeringPressed=False, steeringTorque=0.0,
+          steerFaultTemporary=False, steerFaultPermanent=False,
+        )),
+      ]
+      # Segment 1 (via qlog fallback): active steering fault -> steerFaultsWhileActive=1 + CAN-FD 0x3CC steCounts
+      ev_seg1 = [
+        _FakeEvent("sendcan", t0 + 10_000_000_000, [SimpleNamespace(address=0x3D6, src=0, dat=bytes([0x10, 0, 0x7D, 0x0F, 0xA0, 0, 0x80, 0]))]),
+        _FakeEvent("carControl", t0 + 10_000_000_000, SimpleNamespace(latActive=True, longActive=False)),
+        _FakeEvent("can", t0 + 10_050_000_000, [SimpleNamespace(address=0x3CC, src=0, dat=bytes([0, 0, 0x00, 0, 0x00, 0, 0, 0]))]),
+        _FakeEvent("carState", t0 + 10_100_000_000, SimpleNamespace(
+          vEgo=15.6, steeringPressed=False, steeringTorque=0.0,
+          steerFaultTemporary=True, steerFaultPermanent=False,
+        )),
+      ]
+
+      def loader(path: Path):
+        if path == seg0_rlog:
+          return ev_seg0
+        if path == seg1_rlog:
+          raise RuntimeError("incomplete or trailing zstd frame")
+        if path == seg1_qlog:
+          return ev_seg1
+        raise AssertionError(path)
+
+      rev = analyze_route_segments(
+        "00000000--61949d9dc4",
+        [(0, seg0_rlog), (1, seg1_rlog)],
+        events_loader=loader,
+        vehicle_fp="FORD_F_150_LIGHTNING_MK1",
+      )
+      self.assertEqual(rev["segmentsTotal"], 2)
+      self.assertEqual(rev["segmentsScanned"], 2)
+      self.assertEqual(rev["health"]["steerFaults"], 2)
+      self.assertEqual(rev["health"]["steerFaultsWhileActive"], 1)
+      can_ctrl = rev["plantSystemId"]["canControl"]
+      self.assertEqual(can_ctrl["epsSteCounts"]["unavail"], 1)
+      self.assertEqual(can_ctrl["epsUnavailWhileActive"], 1)
+
 
 if __name__ == "__main__":
   unittest.main()

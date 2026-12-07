@@ -6,6 +6,7 @@ import gzip
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 import zlib
 
@@ -14,6 +15,16 @@ from openpilot.starpilot.galaxy.feedback import (
   FeedbackManager,
   scrub_pii,
 )
+
+
+class _Ev:
+  def __init__(self, which_name, t_ns, payload):
+    self._w = which_name
+    self.logMonoTime = t_ns
+    setattr(self, which_name, payload)
+
+  def which(self):
+    return self._w
 
 
 class _FakeParams:
@@ -401,16 +412,6 @@ class TestStratosphereFeedback(unittest.TestCase):
         mgr.close()
 
   def test_bookmarks_forcestop_timeline_and_duplicate_submit_dedup(self):
-    from types import SimpleNamespace
-
-    class _Ev:
-      def __init__(self, which_name, t_ns, payload):
-        self._w = which_name
-        self.logMonoTime = t_ns
-        setattr(self, which_name, payload)
-      def which(self):
-        return self._w
-
     def fake_events(_path):
       t0 = 1_000_000_000_000
       return [
@@ -493,6 +494,108 @@ class TestStratosphereFeedback(unittest.TestCase):
         self.assertEqual(second["issueNumber"], 42)
         self.assertEqual(second["issueUrl"], "https://github.com/DuskyProjects/AviatorPilot/issues/42")
         self.assertEqual(len(posted), 1)
+      finally:
+        mgr.close()
+
+  def test_prioritizes_preserved_and_recent_segments_before_seg0_and_reports_cluster_ui(self):
+    """Issue #7 regression: preserved/bookmarked and newest segments scan ahead of Seg 0, reporting totals & cluster UI."""
+    from unittest import mock
+    from openpilot.starpilot.galaxy.feedback import _prioritize_feedback_segments
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      storage = root / "starpilot"
+      logs = root / "realdata"
+      swag = root / "log"
+      storage.mkdir()
+      logs.mkdir()
+      swag.mkdir()
+
+      route = "00000000--61949d9dc4"
+      seg_rows = []
+      for seg_num in range(6):
+        sdir = logs / f"{route}--{seg_num}"
+        sdir.mkdir()
+        rlog = sdir / "rlog.zst"
+        rlog.write_bytes(b"fake")
+        seg_rows.append((seg_num, rlog, 1700000000.0 + seg_num * 60.0))
+
+      # Mark segment 3 as preserved (bookmarked) -> must be scanned FIRST, followed by 5, 4, 2, 1, and 0 last.
+      with mock.patch("openpilot.starpilot.galaxy.feedback._is_preserved_segment",
+                      side_effect=lambda p: p.name.endswith("--3")):
+        ordered = _prioritize_feedback_segments(seg_rows)
+      self.assertEqual([num for num, _ in ordered], [3, 5, 4, 2, 1, 0])
+
+      # Verify feedback submission includes segmentsTotal, steerFaultsWhileActive, and blueCruiseClusterUi.
+      scan_order: list[int] = []
+      t0 = 2_000_000_000_000
+
+      def fake_loader(path: Path):
+        num = int(path.parent.name.rsplit("--", 1)[1])
+        scan_order.append(num)
+        t_seg = t0 + num * 60_000_000_000
+        evs = [
+          _Ev("carControl", t_seg, SimpleNamespace(latActive=(num == 3), longActive=False)),
+          _Ev("carState", t_seg + 100_000_000, SimpleNamespace(
+            vEgo=15.6 if num == 3 else 0.0, steeringPressed=False, steeringTorque=0.0,
+            steerFaultTemporary=(num == 0), steerFaultPermanent=False,
+          )),
+          _Ev("controlsState", t_seg + 200_000_000, SimpleNamespace(desiredCurvature=0.0, curvature=0.0)),
+        ]
+        if num == 3:
+          evs.append(_Ev("userBookmark", t_seg + 150_000_000, SimpleNamespace()))
+        return evs
+
+      params = _FakeParams({
+        "CarModel": "FORD_F_150_LIGHTNING_MK1",
+        "GitBranch": "stable",
+        "GitCommit": "deadbeef12",
+        "FordHandsFreeCluster": True,
+        "AlwaysOnLateral": True,
+        "LaneCentering": True,
+      })
+      fake_cp = SimpleNamespace(
+        carFingerprint="FORD_F_150_LIGHTNING_MK1",
+        brand="ford",
+        steerControlType="angle",
+        lateralTuning=SimpleNamespace(which=lambda: "pid"),
+        openpilotLongitudinalControl=False,
+        radarUnavailable=False,
+        flags=3,
+        mass=3084.0,
+        wheelbase=3.70,
+        steerRatio=16.9,
+        steerActuatorDelay=0.22,
+        carFw=[],
+      )
+      mgr = FeedbackManager(
+        params=params,
+        storage_root=storage,
+        log_root=logs,
+        swaglog_root=swag,
+        relay_url="https://relay.example/v1/feedback",
+        events_loader=fake_loader,
+      )
+      try:
+        with (
+          mock.patch("openpilot.starpilot.galaxy.feedback._read_car_params", return_value=(fake_cp, None)),
+          mock.patch("openpilot.starpilot.galaxy.feedback._is_preserved_segment",
+                     side_effect=lambda p: p.name.endswith("--3")),
+        ):
+          prev = mgr.submit({
+            "category": "steering",
+            "severity": "annoying",
+            "title": "Test Lightning bookmark prioritization",
+            "description": "Verify preserved segment scans first and BlueCruise UI flag is logged.",
+            "selectedDriveId": route,
+            "mode": "preview",
+          })
+        self.assertEqual(scan_order[0], 3)
+        self.assertEqual(scan_order[-1], 0)
+        self.assertIn('"segmentsTotal": 6', prev["markdown"])
+        self.assertIn('"steerFaultsWhileActive": 0', prev["markdown"])
+        self.assertIn('"blueCruiseClusterUi": true', prev["markdown"])
+        self.assertIn('"kind": "user_bookmark"', prev["markdown"])
       finally:
         mgr.close()
 

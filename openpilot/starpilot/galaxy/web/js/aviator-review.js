@@ -72,6 +72,7 @@ export const AviatorReviewPanel = {
   data: () => ({
     drafts: {},
     savingKey: "",
+    savingClusterUi: false,
     resetting: false,
     resetConfirm: false,
     refreshing: false,
@@ -90,10 +91,14 @@ export const AviatorReviewPanel = {
       if (!this.scan?.active || !this.scan.total) return null
       return Math.min(100, Math.round((this.scan.done / this.scan.total) * 100))
     },
+    activeSteerFaults() {
+      const h = this.review?.health || {}
+      return h.steerFaultsWhileActive != null ? h.steerFaultsWhileActive : (h.steerFaults || 0)
+    },
     heroTone() {
       if (!this.review) return "neutral"
       const h = this.review.health || {}
-      if ((h.steerFaults || 0) > 0 || (h.pandaFaults || 0) > 0 || (h.lagAlerts || 0) > 0) return "review"
+      if (this.activeSteerFaults > 0 || (h.pandaFaults || 0) > 0 || (h.lagAlerts || 0) > 0) return "review"
       return this.data?.autoLearnEnabled ? "saved" : "neutral"
     },
     vehicleName() { return this.data?.vehicleLabel || "Ford" },
@@ -109,7 +114,7 @@ export const AviatorReviewPanel = {
         return this.data.autoLearnEnabled ? "Angle Auto-Tune active" : "Angle Auto-Tune ready"
       }
       const h = this.review.health || {}
-      const totalFaults = (h.steerFaults || 0) + (h.pandaFaults || 0)
+      const totalFaults = this.activeSteerFaults + (h.pandaFaults || 0)
       if (totalFaults > 0) return `Drive review · ${totalFaults} steering/Panda ${totalFaults === 1 ? "fault" : "faults"}`
       if (this.review.curves?.trackingPct != null) {
         return `Angle steering healthy · ${this.review.curves.trackingPct.toFixed(1)}% curve match`
@@ -127,7 +132,7 @@ export const AviatorReviewPanel = {
       const parts = [
         `${mode}`,
         `${autoText}`,
-        `${h.steerFaults ?? 0} steering faults`,
+        `${this.activeSteerFaults} steering faults`,
         `${h.pandaFaults ?? 0} Panda faults`,
         `${h.lagAlerts ?? 0} lag alerts`,
       ]
@@ -302,6 +307,29 @@ export const AviatorReviewPanel = {
         this.resetting = false
       }
     },
+    async toggleBlueCruiseClusterUi() {
+      if (!this.parked || this.savingClusterUi || !this.data?.controller?.blueCruiseClusterSupported) return
+      const nextVal = !this.data.controller.blueCruiseClusterUi
+      this.savingClusterUi = true
+      this.actionError = ""
+      this.actionNotice = ""
+      try {
+        const result = await requestJson("./api/aviator/cluster-ui", {
+          request: {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: nextVal }),
+          },
+        })
+        this.$emit("updated", result)
+        this.actionNotice = `Show BlueCruise UI on Cluster turned ${nextVal ? "On" : "Off"}.`
+      } catch (err) {
+        if (err.status === 401) this.unauthorized()
+        else this.actionError = err.message || "Could not update cluster display setting."
+      } finally {
+        this.savingClusterUi = false
+      }
+    },
     async rescanDrive() {
       if (this.refreshing) return
       this.refreshing = true
@@ -375,10 +403,10 @@ export const AviatorReviewPanel = {
       </section>
 
       <div v-if="review" class="gx-aviator__metrics">
-        <article class="gx-card gx-aviator__stat" :data-tone="(review.health.steerFaults || 0) + (review.health.pandaFaults || 0) === 0 ? 'good' : 'warn'">
+        <article class="gx-card gx-aviator__stat" :data-tone="activeSteerFaults + (review.health.pandaFaults || 0) === 0 ? 'good' : 'warn'">
           <span class="gx-tuner__eyebrow">SAFETY &amp; FAULTS</span>
-          <strong>{{ review.health.steerFaults }} / {{ review.health.pandaFaults }}</strong>
-          <small>Steer / Panda faults · {{ review.health.lagAlerts }} lag alerts<template v-if="canControl && (canControl.epsRampOutCount || 0) > 0"> · {{ canControl.epsRampOutCount }} EPS ramp-out</template></small>
+          <strong>{{ activeSteerFaults }} / {{ review.health.pandaFaults }}</strong>
+          <small>Active steer / Panda faults · {{ review.health.lagAlerts }} lag alerts<template v-if="(review.health.steerFaults || 0) > activeSteerFaults"> · {{ review.health.steerFaults - activeSteerFaults }} startup/parked</template><template v-if="canControl && (canControl.epsRampOutCount || 0) > 0"> · {{ canControl.epsRampOutCount }} EPS ramp-out</template></small>
         </article>
         <article class="gx-card gx-aviator__stat" :data-tone="review.curves.verdict === 'On target' ? 'good' : 'neutral'">
           <span class="gx-tuner__eyebrow">CURVE TRACKING</span>
@@ -510,12 +538,22 @@ export const AviatorReviewPanel = {
         <div class="gx-tuner__area-tags" v-if="data?.controller">
           <span>Platform: {{ data.platform }}</span>
           <span v-if="data.controller.pinionSupported">Pinion Curvature: {{ data.controller.steerAngleCurvature ? 'On' : 'Off' }}</span>
+          <span v-if="data.controller.blueCruiseClusterSupported">BlueCruise Cluster UI: {{ data.controller.blueCruiseClusterUi ? 'On' : 'Off' }}</span>
           <span>Lane Centering: {{ data.controller.laneCentering ? 'On' : 'Off' }} ({{ data.controller.laneCenterOffsetCm >= 0 ? '+' : '' }}{{ data.controller.laneCenterOffsetCm.toFixed(0) }} cm)</span>
           <span>Always-On Lateral: {{ data.controller.alwaysOnLateral ? 'On' : 'Off' }}</span>
           <span>OP Long: {{ data.controller.opLong ? 'On' : 'Off' }}</span>
           <span v-if="data.controller.opLong">ForceStop: {{ data.controller.forceStops ? 'On' : 'Off' }}</span>
           <span v-if="data.controller.opLong">Curve Speed: {{ data.controller.curveSpeed ? 'On' : 'Off' }}</span>
           <span v-for="feat in (data.controller.nextGenFeatures || [])" :key="feat">{{ feat }}</span>
+        </div>
+        <div v-if="data?.controller?.blueCruiseClusterSupported" class="gx-aviator__reset-row">
+          <div>
+            <strong>Show BlueCruise UI on Cluster</strong>
+            <p class="gx-tuner__caption">Shows BlueCruise-style hands-free graphics in supported Ford/Lincoln CAN-FD clusters. Driver supervision remains required.</p>
+          </div>
+          <button type="button" class="gx-btn" :class="data.controller.blueCruiseClusterUi ? '' : 'gx-btn--tonal'" :disabled="!parked || savingClusterUi" @click="toggleBlueCruiseClusterUi">
+            {{ savingClusterUi ? 'Saving…' : (data.controller.blueCruiseClusterUi ? 'On' : 'Off') }}
+          </button>
         </div>
         <div class="gx-aviator__reset-row">
           <p class="gx-tuner__caption">Manual edits pause Auto-Learn on that parameter for 60 s so your choice always sticks.</p>

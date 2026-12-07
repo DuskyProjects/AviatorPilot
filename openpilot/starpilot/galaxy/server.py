@@ -1876,7 +1876,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                       '/api/crash-reports/delete',
                       '/api/navigation/search', '/api/navigation/action', '/api/navigation/offline', '/api/drive-state/action',
                       '/api/toyota-tools/action', '/api/vehicle-selection/preview', '/api/vehicle-selection/confirm',
-                      '/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh',
+                      '/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh', '/api/aviator/cluster-ui',
                       '/api/mount-calibration/reset', '/api/feedback/submit',
                       '/api/feedback/outbox/flush', '/api/feedback/outbox/delete'):
         self.json(405, {'error': 'Method unavailable'})
@@ -1983,7 +1983,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         else:
           self.json(401, {'error': 'Sign in to Stratosphere'})
         return
-      if path in ('/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh'):
+      if path in ('/api/aviator/slider', '/api/aviator/reset', '/api/aviator/refresh', '/api/aviator/cluster-ui'):
         identity = self.settings_session()
         if identity is None:
           self.json(401, {'error': 'Sign in to Galaxy'})
@@ -2004,6 +2004,11 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                 raise AviatorReviewError('Invalid slider update.')
               with effect_lock:
                 result = aviator_review_owner().set_slider(payload['key'], payload['value'])
+            elif path == '/api/aviator/cluster-ui':
+              if type(payload) is not dict or set(payload) != {'enabled'} or type(payload['enabled']) is not bool:
+                raise AviatorReviewError('Invalid cluster UI update.')
+              with effect_lock:
+                result = aviator_review_owner().set_bluecruise_cluster_ui(payload['enabled'])
             else:
               if type(payload) is not dict or payload.get('confirmed') is not True:
                 raise AviatorReviewError('Confirm baseline reset first.')

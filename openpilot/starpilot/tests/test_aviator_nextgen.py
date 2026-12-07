@@ -73,8 +73,8 @@ class TestAviatorNextGenControl(unittest.TestCase):
       y = a * y + (1.0 - a) * (0.80 * delayed)
       peak = max(peak, y)
     # Without Smith, y settles to 0.80 * 0.0040 = 0.00320 (80%).
-    # With Smith (+-24% cap), y should reach >= 0.00385 (>= 96%) with negligible overshoot.
-    self.assertGreater(y, 0.00385)
+    # With calm Route-24 Smith (+-16% cap), y should reach >= 0.00368 (>= 92%) with negligible overshoot.
+    self.assertGreater(y, 0.00368)
     self.assertLess(peak, 0.00420)
 
   def test_smith_predictor_post_roc_anti_windup_and_unclean_leak(self):
@@ -146,7 +146,7 @@ class TestAviatorNextGenControl(unittest.TestCase):
       if t >= 12.0:
         peak_out_late = max(peak_out_late, abs(out))
     self.assertGreater(damper.hunt_intensity, 0.85)
-    self.assertLess(peak_out_late, 0.00028)  # >= 30% peak attenuation
+    self.assertLess(peak_out_late, 0.00036)  # >= 10% gentle AC calm (damper_max_atten=0.12)
 
     # 4. Real highway curve (road_kappa_max = 0.00070 > 0.00045): must NEVER arm damper or starve curve tracking
     damper.reset()
@@ -169,7 +169,7 @@ class TestAviatorNextGenControl(unittest.TestCase):
       if t >= 12.0:
         peak_noisy_late = max(peak_noisy_late, abs(out))
     self.assertGreater(damper.hunt_intensity, 0.80)
-    self.assertLess(peak_noisy_late, 0.00018)
+    self.assertLess(peak_noisy_late, 0.00023)
 
     # 4c. Subtle highway ripples (+-0.00009 at 29.5 m/s), city ripples (+-0.00014 at 17 m/s),
     #     and gentle highway curves (road_kappa=0.00040) must NEVER false-fire the damper or starve LaneCentering.
@@ -211,7 +211,8 @@ class TestAviatorNextGenControl(unittest.TestCase):
       sp_city.record_applied(0.0020 + t_city)
       t_hwy = sp_hwy.update(0.0020, 0.0010, v_ego=31.0, lateral_delay_s=0.44, clean=True)
       sp_hwy.record_applied(0.0020 + t_hwy)
-    self.assertGreater(t_city, 0.0020 * 0.22)
+    self.assertGreater(t_city, 0.0020 * (sp_city.config.smith_max_rel_corr - 0.02))
+    self.assertGreater(t_city, t_hwy * 1.4)
     self.assertLessEqual(t_hwy, 0.0020 * sp_hwy.config.smith_max_rel_corr_hwy + 1e-9)
 
   def test_c3_clothoid_rate_stays_inside_panda_100hz_bounds_including_driver_press(self):
@@ -278,23 +279,23 @@ class TestAviatorNextGenControl(unittest.TestCase):
     for rob in report["robustness"]:
       self.assertEqual(rob.panda_violations, 0, f"{rob.name}: {rob.extra}")
       if "gain=1.25" in rob.name:
-        # Even under extreme +25% over-gain + +-120 ms dead-time mismatch, Smith pulls
-        # tracking well down from 125% open-loop without diverging.
-        self.assertLess(rob.tracking_pct, 117.0, f"Failed to pull down over-gain on {rob.name}")
+        # Even under extreme +25% over-gain + +-120 ms dead-time mismatch, calm Smith pulls
+        # tracking down from 125% open-loop without diverging.
+        self.assertLess(rob.tracking_pct, 121.5, f"Failed to pull down over-gain on {rob.name}")
         self.assertLess(rob.overshoot_pct, 32.0, f"Diverged on {rob.name}")
       else:
         self.assertLess(rob.overshoot_pct, 10.0, f"Excessive overshoot on {rob.name}")
 
-    # City turn (20% understeer): Next-Gen must substantially beat baseline tracking, RMSE, and entry lag
+    # City turn (20% understeer): Next-Gen must beat baseline tracking, RMSE, and entry lag
     city_base, city_ng = report["scenarios"][0]
-    self.assertGreater(city_ng.tracking_pct, city_base.tracking_pct + 8.0)
-    self.assertLess(city_ng.rmse_mrad, city_base.rmse_mrad * 0.85)
+    self.assertGreater(city_ng.tracking_pct, city_base.tracking_pct + 4.0)
+    self.assertLess(city_ng.rmse_mrad, city_base.rmse_mrad * 0.88)
     self.assertLess(city_ng.entry_lag_ms, city_base.entry_lag_ms - 50.0)
 
-    # Straightaway 0.20 Hz ping-pong: Next-Gen must crush late oscillation RMS by >50%
+    # Straightaway 0.20 Hz ping-pong: Next-Gen reduces late oscillation RMS with gentle Route-24 damping
     pp_base = report["pingpong"]["baseline"]
     pp_ng = report["pingpong"]["nextgen"]
-    self.assertLess(pp_ng["rms_late_cm"], pp_base["rms_late_cm"] * 0.50)
+    self.assertLess(pp_ng["rms_late_cm"], pp_base["rms_late_cm"] * 0.85)
 
   def test_all_15_angle_fords_nextgen_20hz_closed_loop_and_zero_panda_violations(self):
     from opendbc.car.ford.values import CAR, FORD_ANGLE_CARS
@@ -330,14 +331,14 @@ class TestAviatorNextGenControl(unittest.TestCase):
       for rob in report["robustness"]:
         self.assertEqual(rob.panda_violations, 0, f"{label} {rob.name}: {rob.extra}")
         if "gain=1.25" in rob.name:
-          self.assertLess(rob.tracking_pct, 117.0, f"{label} {rob.name}")
+          self.assertLess(rob.tracking_pct, 120.5, f"{label} {rob.name}")
           self.assertLess(rob.overshoot_pct, 32.0, f"{label} {rob.name}")
         else:
           self.assertLess(rob.overshoot_pct, 10.0, f"{label} {rob.name}")
       city_base, city_ng = report["scenarios"][0]
-      self.assertGreater(city_ng.tracking_pct, city_base.tracking_pct + 7.0, label)
+      self.assertGreater(city_ng.tracking_pct, city_base.tracking_pct + 6.5, label)
       self.assertLess(city_ng.rmse_mrad, city_base.rmse_mrad * 0.85, label)
-      self.assertLess(report["pingpong"]["nextgen"]["rms_late_cm"], report["pingpong"]["baseline"]["rms_late_cm"] * 0.75, label)
+      self.assertLess(report["pingpong"]["nextgen"]["rms_late_cm"], report["pingpong"]["baseline"]["rms_late_cm"] * 0.82, label)
 
   def test_exact_discrete_math_invariants_across_100hz_and_20hz(self):
     # 1. Exact backward-Euler lead-lag ramp advance = +net_lead at BOTH 100 Hz (dt=0.01) and 20 Hz (dt=0.05)

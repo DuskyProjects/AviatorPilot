@@ -116,7 +116,7 @@ def test_actual_owner_projections_have_no_uncovered_setting(tmp_path):
     check(DeviceSettingsOwner(params, lambda: True).snapshot(page).rows, page)
 
   for candidate in (GM.CHEVROLET_BOLT_EUV, GM.CHEVROLET_VOLT, HYUNDAI.HYUNDAI_IONIQ_6,
-                    TOYOTA.TOYOTA_RAV4_TSS2_2023, FORD.FORD_ESCAPE_MK4):
+                    TOYOTA.TOYOTA_RAV4_TSS2_2023, FORD.FORD_ESCAPE_MK4, FORD.FORD_F_150_LIGHTNING_MK1):
     cp = interfaces[candidate].get_non_essential_params(candidate)
     owner = FeatureSettingsOwner(params, lambda group: True, vehicle_fingerprint=lambda cp=cp: cp.carFingerprint,
                                  vehicle_params=lambda cp=cp: cp, show_cruise_intervals=True, galaxy=lambda: True)

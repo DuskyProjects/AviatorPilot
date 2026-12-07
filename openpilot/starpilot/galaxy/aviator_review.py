@@ -139,7 +139,7 @@ _FALLBACK_LABEL_MATCHES: tuple[tuple[str, str], ...] = (
   ("FORD_MONDEO_MK5", "FORD_MONDEO_MK5"),
   ("FORD MONDEO", "FORD_MONDEO_MK5"),
 )
-CACHE_SCHEMA_VERSION = 5
+CACHE_SCHEMA_VERSION = 6
 CACHE_FILENAME = "aviator-review-cache.json"
 HISTORY_FILENAME = "aviator-autotune-history.jsonl"
 MAX_HISTORY_ITEMS = 80
@@ -652,10 +652,11 @@ def analyze_route_segments(
   progress_cb: Callable[[int, int], None] | None = None,
   deadline_s: float = MAX_SCAN_WALL_S,
   vehicle_fp: str | None = None,
+  preserve_order: bool = False,
 ) -> dict[str, Any]:
   """Analyze a route's rlog segments into a compact Stratosphere Angle Drive Review summary."""
   t_start = time.monotonic()
-  selected = segments[-MAX_SCAN_SEGMENTS:]
+  selected = segments[:MAX_SCAN_SEGMENTS] if preserve_order else segments[-MAX_SCAN_SEGMENTS:]
   total_segs = len(selected)
   is_cd6 = (vehicle_fp is None) or (vehicle_fp in CD6_FINGERPRINTS)
   city_min_curv = 0.0012 if is_cd6 else 0.0022
@@ -666,6 +667,7 @@ def analyze_route_segments(
   lat_active_s = 0.0
   max_speed_mps = 0.0
   steer_fault_episodes = 0
+  steer_fault_active_episodes = 0
   panda_fault_episodes = 0
   lag_alert_episodes = 0
   delay_samples: list[float] = []
@@ -742,16 +744,32 @@ def analyze_route_segments(
     except OSError:
       seg_mtime = time.time()
 
-    try:
-      events = events_loader(seg_path)
-    except Exception:
+    def _load_segment_events(path: Path) -> Iterable[Any] | None:
+      try:
+        return events_loader(path)
+      except Exception:
+        # If a truncated trailing rlog.zst fails decompression (e.g. ignition-off power loss),
+        # fall back to sibling qlog.* when available so the segment isn't completely lost.
+        if path.name.startswith("rlog."):
+          for fallback_name in ("qlog.zst", "qlog.bz2"):
+            qpath = path.parent / fallback_name
+            if qpath.is_file():
+              try:
+                return events_loader(qpath)
+              except Exception:
+                pass
+        return None
+
+    events = _load_segment_events(seg_path)
+    if events is None:
       continue
 
-    segments_scanned += 1
+    seg_had_events = False
     sysid.start_segment()
     seg_first_t: float | None = None
     seg_last_t: float | None = None
     last_ctrl_t: float | None = None
+    last_lat_active_t: float = -1e9
 
     v_ego = 0.0
     steering_pressed = False
@@ -860,6 +878,7 @@ def analyze_route_segments(
 
     try:
       for event in events:
+        seg_had_events = True
         which = event.which()
         if which not in (
           "carState", "controlsState", "carControl", "modelV2",
@@ -880,7 +899,7 @@ def analyze_route_segments(
           continue
 
         if which == "can":
-          sysid.observe_can(event.can)
+          sysid.observe_can(event.can, lat_active=lat_active)
           continue
 
         if which == "carState":
@@ -896,6 +915,8 @@ def analyze_route_segments(
           sf = bool(cs.steerFaultTemporary or cs.steerFaultPermanent)
           if sf and not prev_steer_fault:
             steer_fault_episodes += 1
+            if lat_active or (t_s > 0.0 and (t_s - last_lat_active_t) <= 0.6):
+              steer_fault_active_episodes += 1
           prev_steer_fault = sf
           sysid.observe_car_state(
             t_s,
@@ -911,6 +932,8 @@ def analyze_route_segments(
         elif which == "carControl":
           cc = event.carControl
           lat_active = bool(cc.latActive)
+          if lat_active and t_s > 0.0:
+            last_lat_active_t = t_s
           long_active = bool(getattr(cc, "longActive", False))
 
         elif which == "longitudinalPlan":
@@ -1298,6 +1321,8 @@ def analyze_route_segments(
       # Corrupt trailing event in one segment should not discard the rest of the drive.
       pass
 
+    if seg_had_events:
+      segments_scanned += 1
     if seg_first_t is not None and seg_last_t is not None and seg_last_t > seg_first_t:
       duration_s += min(120.0, seg_last_t - seg_first_t)
 
@@ -1518,6 +1543,9 @@ def analyze_route_segments(
   city_range_label = "25 – 47 mph · ≥1.2 /km" if is_cd6 else "25 – 47 mph · ≥2.2 /km"
   hwy_curve_range_label = "49+ mph · ≥1.0 /km" if is_cd6 else "49+ mph · ≥1.5 /km"
 
+  bookmarks.sort(key=lambda b: (int(b.get("seg", 0)), float(b.get("atS", 0.0))))
+  longitudinal_events.sort(key=lambda e: (int(e.get("seg", 0)), float(e.get("atS", 0.0))))
+
   return {
     "schemaVersion": CACHE_SCHEMA_VERSION,
     "routeId": route_id,
@@ -1529,6 +1557,7 @@ def analyze_route_segments(
     "maxSpeedMph": round(max_speed_mps * 2.23693629, 1),
     "health": {
       "steerFaults": steer_fault_episodes,
+      "steerFaultsWhileActive": steer_fault_active_episodes,
       "pandaFaults": panda_fault_episodes,
       "lagAlerts": lag_alert_episodes,
       "liveDelayS": live_delay_med,
@@ -1649,7 +1678,7 @@ class AviatorReviewManager:
       return
     try:
       data = json.loads(path.read_text(encoding="utf-8"))
-      if isinstance(data, dict) and data.get("schemaVersion") in (1, 4, CACHE_SCHEMA_VERSION) and isinstance(data.get("routeId"), str):
+      if isinstance(data, dict) and data.get("schemaVersion") in (1, 4, 5, CACHE_SCHEMA_VERSION) and isinstance(data.get("routeId"), str):
         self._cached_review = data
     except (OSError, ValueError):
       pass
@@ -1869,6 +1898,8 @@ class AviatorReviewManager:
         "isNexteer": is_nexteer,
         "isCanfd": is_canfd,
         "isEv": is_ev,
+        "blueCruiseClusterSupported": is_canfd,
+        "blueCruiseClusterUi": bool(is_canfd and _read_bool_param(params, "FordHandsFreeCluster", False)),
         "steerAngleCurvature": bool(pinion_supported and _read_bool_param(params, "FordPrefSteerAngleCurvature", is_cd6)),
         "laneCentering": _read_bool_param(params, "LaneCentering", False),
         "laneCenterOffsetCm": round(_read_float_param(params, "LaneCenterOffset", 0.0) * 100.0, 1),
@@ -1936,4 +1967,21 @@ class AviatorReviewManager:
         changed.append(key)
     snap = self.snapshot(allow_auto_scan=False)
     snap["resetKeys"] = changed
+    return snap
+
+  def set_bluecruise_cluster_ui(self, enabled: bool) -> dict[str, Any]:
+    if type(enabled) is not bool:
+      raise AviatorReviewError("Cluster UI toggle must be true or false.")
+    params = self._get_params()
+    is_angle_ford, vehicle, _, _ = self._vehicle_detector(params)
+    if not is_angle_ford or vehicle not in FORD_CANFD_FINGERPRINTS:
+      raise AviatorReviewError("Show BlueCruise UI on Cluster is only available on supported Ford & Lincoln CAN-FD vehicles.")
+    if _read_bool_param(params, "SafeMode", False):
+      raise AviatorReviewError("Cluster display settings cannot be modified while Safe Mode is enabled.")
+    if hasattr(params, "put_bool"):
+      params.put_bool("FordHandsFreeCluster", enabled)
+    else:
+      params.put("FordHandsFreeCluster", b"1" if enabled else b"0")
+    snap = self.snapshot(allow_auto_scan=False)
+    snap["updated"] = {"key": "FordHandsFreeCluster", "value": enabled}
     return snap

@@ -801,7 +801,8 @@ class StratosphereController:
 
     pscm_lim = int(getattr(CS, "lat_ctl_lim_stat", 0))
     dbc_sat = abs(self.shared.path_angle_last) >= 0.45
-    in_hard_sat = pscm_lim >= 2 or dbc_sat
+    # Only LimitReached (2) or DBC ceiling is hard saturation; never classify LimitWithDriverActive (3) as hard sat.
+    in_hard_sat = pscm_lim == 2 or dbc_sat
 
     # 2. Extract modelV2 horizon once (zero-alloc read)
     yaw_rates = (
@@ -916,18 +917,26 @@ class StratosphereController:
     path_angle = (kappa_cmd + smith_trim) * lookahead_m
 
     # 11. PSCM Authority Saturation Unwind & DBC Range Bounds
+    # Only clamp magnitude growth / rate-limit unwind during genuine high-angle saturation (|last_pa| >= 0.15 rad):
+    # never freeze straightaway corrections (last_pa ~ 0), never treat LimitWithDriverActive (pscm_lim == 3) as
+    # hard saturation, and never trap an opposite-sign corrective turn back toward lane center.
     sat_unwind = _PSCM_SAT_UNWIND_RATE * self._cadence_scale
-    if in_hard_sat:
-      last_pa = self.shared.path_angle_last
-      last_mag = abs(last_pa)
-      curr_mag = abs(path_angle)
-      if curr_mag > last_mag:
-        path_angle = last_pa
-      elif last_mag - curr_mag > sat_unwind:
+    last_pa = self.shared.path_angle_last
+    last_mag = abs(last_pa)
+    same_sign = (path_angle * last_pa) > 0.0
+    if in_hard_sat and last_mag >= 0.15:
+      if same_sign:
+        curr_mag = abs(path_angle)
+        if curr_mag > last_mag:
+          path_angle = last_pa
+        elif last_mag - curr_mag > sat_unwind:
+          lim_mag = last_mag - sat_unwind
+          path_angle = float(lim_mag if last_pa >= 0.0 else -lim_mag)
+      elif last_mag > sat_unwind:
         lim_mag = last_mag - sat_unwind
         path_angle = float(lim_mag if last_pa >= 0.0 else -lim_mag)
-    elif pscm_lim >= 1:
-      path_angle = _clip(path_angle, -abs(self.shared.path_angle_last), abs(self.shared.path_angle_last))
+    elif pscm_lim == 1 and last_mag >= 0.15 and same_sign:
+      path_angle = _clip(path_angle, -last_mag, last_mag)
 
     path_angle = min(FORD_PATH_ANGLE_MAX, max(FORD_PATH_ANGLE_MIN, path_angle))
 

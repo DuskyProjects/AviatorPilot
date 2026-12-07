@@ -97,6 +97,8 @@ class PlantSysIdAccumulator:
     self._max_abs_curv: float = 0.0
     self._max_abs_lat_accel: float = 0.0
     self._eps_lim_counts: list[int] = [0, 0, 0, 0]  # 0=none, 1=close, 2=reached, 3=driver
+    self._eps_ste_counts: list[int] = [0, 0, 0, 0, 0]  # 0=unavail, 1=avail, 2=active, 3=rampout, 4=denied
+    self._eps_unavail_while_active: int = 0
     self._eps_rampout_count: int = 0
     self._eps_denied_count: int = 0
     self._eps_derated_frames: int = 0
@@ -241,9 +243,10 @@ class PlantSysIdAccumulator:
         if abs(c1) > self._max_abs_c1:
           self._max_abs_c1 = abs(c1)
 
-  def observe_can(self, can_msgs: Any) -> None:
+  def observe_can(self, can_msgs: Any, *, lat_active: bool = False) -> None:
     if self._steer_addr is None:
       return
+    active_now = bool(lat_active or self._last_c1_active)
     for msg in can_msgs:
       addr = int(getattr(msg, "address", 0))
       if addr not in (FORD_TRAILER_AID_ADDR, FORD_LKA3_ADDR, FORD_EPAS_INFO_ADDR):
@@ -257,7 +260,11 @@ class PlantSysIdAccumulator:
         lim = (dat[2] >> 5) & 0x3
         ste = (dat[2] >> 2) & 0x7
         self._eps_lim_counts[lim] += 1
-        if ste == 3:
+        if 0 <= ste < len(self._eps_ste_counts):
+          self._eps_ste_counts[ste] += 1
+        if ste == 0 and active_now:
+          self._eps_unavail_while_active += 1
+        elif ste == 3:
           self._eps_rampout_count += 1
         elif ste == 4:
           self._eps_denied_count += 1
@@ -266,7 +273,11 @@ class PlantSysIdAccumulator:
           ste = dat[2] & 0x7
           lim = dat[4] & 0x3
           self._eps_lim_counts[lim] += 1
-          if ste == 3:
+          if 0 <= ste < len(self._eps_ste_counts):
+            self._eps_ste_counts[ste] += 1
+          if ste == 0 and active_now:
+            self._eps_unavail_while_active += 1
+          elif ste == 3:
             self._eps_rampout_count += 1
           elif ste == 4:
             self._eps_denied_count += 1
@@ -482,6 +493,14 @@ class PlantSysIdAccumulator:
           "reached": self._eps_lim_counts[2],
           "driver": self._eps_lim_counts[3],
         },
+        "epsSteCounts": {
+          "unavail": self._eps_ste_counts[0],
+          "avail": self._eps_ste_counts[1],
+          "active": self._eps_ste_counts[2],
+          "rampout": self._eps_ste_counts[3],
+          "denied": self._eps_ste_counts[4],
+        },
+        "epsUnavailWhileActive": self._eps_unavail_while_active,
         "epsRampOutCount": self._eps_rampout_count,
         "epsDeniedCount": self._eps_denied_count,
         "epsDeratedFrames": self._eps_derated_frames,

@@ -25,10 +25,10 @@ class FordClusterFeature:
     if capability is None:
       return ()
     value, raw, readable, valid = read_choice(self.owner.params)
-    return (FeatureRow(KEY, "Ford hands-free cluster display", CHOICES[value] if valid else "Invalid saved choice", raw,
+    return (FeatureRow(KEY, "Show BlueCruise UI on Cluster", CHOICES[value] if valid else "Invalid saved choice", raw,
                        choices=tuple(CHOICES.values()), available=parked and self.owner.authority("parked_preferences") and readable,
                        capability=capability, repair_value="" if valid else CHOICES[0], default_value=CHOICES[0],
-                       reason="Changes the active cluster icon only; driver attention requirements remain unchanged."),)
+                       reason="Shows BlueCruise-style graphics in a supported Ford or Lincoln CAN-FD instrument cluster. Driver supervision remains required."),)
 
   def apply(self, request):
     from openpilot.starpilot.car.ford.cluster_preferences import KEY, CHOICES, read_choice

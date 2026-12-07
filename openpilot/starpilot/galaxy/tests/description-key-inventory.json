@@ -39,6 +39,7 @@
   "ForceStopDistanceOffset",
   "ForceStops",
   "GentleCurveSlowdown",
+  "FordHandsFreeCluster",
   "FordHighSpeedDampening_ang",
   "FordHighSpeedFactor_ang",
   "FordLowSpeedFactor_ang",

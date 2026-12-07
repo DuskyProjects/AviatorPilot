@@ -43,6 +43,7 @@ from openpilot.starpilot.car.ford.aviator_autotune import (
 from openpilot.starpilot.galaxy.aviator_review import (
   CACHE_FILENAME as REVIEW_CACHE_FILENAME,
   FORD_ANGLE_FINGERPRINTS,
+  FORD_CANFD_FINGERPRINTS,
   HISTORY_FILENAME as AUTOTUNE_HISTORY_FILENAME,
   _SEGMENT_RE,
   _read_bool_param,
@@ -107,7 +108,7 @@ MAX_OUTBOX_QUEUED = 5
 MAX_OUTBOX_DELIVERED = 8
 OUTBOX_FLUSH_INTERVAL_S = 60.0
 MAX_RECENT_DRIVES = 12
-DRIVE_ANALYSIS_DEADLINE_S = 8.0
+DRIVE_ANALYSIS_DEADLINE_S = 22.0
 
 _ROUTE_ID_RE = re.compile(r"^[A-Za-z0-9_|:-]{6,80}$")
 # 17-char standard VIN (no I/O/Q, must include both letters and digits so pure words/numbers don't falsely match)
@@ -122,6 +123,7 @@ _DONGLE_KV_RE = re.compile(r'(?i)("?(?:dongle_?id|serial|carVin|vin)"?\s*[:=]\s*
 _SWAGLOG_KEYWORDS = (
   "aviatorautotune", "aviator", "bluepilot", "starpilot", "carinterface", "carcontroller",
   "fingerprint", "fault", "lagging", "mismatch", "pandad", "mount", "forcestop",
+  "preserving", "bookmark", "calibration",
   "crash", "traceback", "exception", "error", "warning", "commissue", "steering",
 )
 
@@ -400,6 +402,8 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
     info["fordControllerMode"] = mode_label
     info["fordCurvatureMode"] = is_curv
     info["steerAngleCurvature"] = _read_bool_param(params, "FordPrefSteerAngleCurvature", False)
+    if fp in FORD_CANFD_FINGERPRINTS:
+      info["blueCruiseClusterUi"] = _read_bool_param(params, "FordHandsFreeCluster", False)
     sm_en, sm_menu = read_angle_smoothing_prefs(storage_root)
     info["angleSmoothing"] = {"enabled": sm_en, "menu": sm_menu}
     info["fordAngleSliders"] = {
@@ -474,6 +478,7 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
     "engagedPct": round((lat_active_s / duration_s) * 100.0, 1) if duration_s > 0.0 else None,
     "maxSpeedMph": raw.get("maxSpeedMph"),
     "segmentsScanned": raw.get("segmentsScanned"),
+    **({"segmentsTotal": raw.get("segmentsTotal")} if raw.get("segmentsTotal") is not None else {}),
     "curveTrackingPct": curves.get("trackingPct"),
     "curveRmseMrad": curves.get("rmseMrad"),
     "curveVerdict": curves.get("verdict"),
@@ -482,6 +487,8 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
     "laneStdCm": lane.get("stdCm"),
     "pingPongEpisodes": lane.get("pingPongEpisodes"),
     "steerFaults": health.get("steerFaults"),
+    **({"steerFaultsWhileActive": health.get("steerFaultsWhileActive")}
+       if health.get("steerFaultsWhileActive") is not None else {}),
     "pandaFaults": health.get("pandaFaults"),
     "lagAlerts": health.get("lagAlerts"),
     "liveDelayS": health.get("liveDelayS"),
@@ -599,6 +606,37 @@ def _list_recent_drives(
   return drives
 
 
+def _is_preserved_segment(seg_dir: Path) -> bool:
+  """True if loggerd marked this segment preserved (e.g. driver tapped bookmark during an event)."""
+  getxattr = getattr(os, "getxattr", None)
+  if getxattr is None:
+    return False
+  try:
+    val = getxattr(seg_dir, "user.preserve")
+    return bool(val and val != b"0")
+  except OSError:
+    return False
+
+
+def _prioritize_feedback_segments(seg_rows: list[tuple[int, Path, float]]) -> list[tuple[int, Path]]:
+  """Order segments for time-bounded feedback scanning: preserved/bookmarked first, then newest active segments,
+  with Segment 0 (usually initial unengaged pull-out/calibration) scanned last."""
+  preserved: list[tuple[int, Path]] = []
+  recent_nonzero: list[tuple[int, Path]] = []
+  seg_zero: list[tuple[int, Path]] = []
+  for num, path, _ in seg_rows:
+    if _is_preserved_segment(path.parent):
+      preserved.append((num, path))
+    elif num == 0:
+      seg_zero.append((num, path))
+    else:
+      recent_nonzero.append((num, path))
+  preserved.sort(key=lambda item: item[0], reverse=True)
+  recent_nonzero.sort(key=lambda item: item[0], reverse=True)
+  seg_zero.sort(key=lambda item: item[0])
+  return [*preserved, *recent_nonzero, *seg_zero]
+
+
 def _analyze_route_for_feedback(
   log_root: Path,
   route_id: str,
@@ -611,9 +649,8 @@ def _analyze_route_for_feedback(
   seg_rows = routes.get(route_id)
   if not seg_rows:
     return None, []
-  seg_rows.sort(key=lambda row: row[0])
-  segments = [(num, path) for num, path, _ in seg_rows]
-  kwargs: dict[str, Any] = {"deadline_s": deadline_s}
+  segments = _prioritize_feedback_segments(seg_rows)
+  kwargs: dict[str, Any] = {"deadline_s": deadline_s, "preserve_order": True}
   if events_loader is not None:
     kwargs["events_loader"] = events_loader
   try:

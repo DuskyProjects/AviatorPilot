@@ -195,6 +195,8 @@ DESCRIPTIONS = {
   'conditional:mode': 'Chooses Chill, End to End or automatic switching based on the configured driving conditions.',
   'conditional:reset': 'Restores the default conditional driving-mode settings.',
   'conditional:manual_reset': 'Returns both remembered manual driving-mode choices to Automatic.',
+  'FordHandsFreeCluster': ('Shows BlueCruise-style hands-free graphics in a supported Ford or Lincoln CAN-FD instrument cluster.' +
+    ' It changes the cluster icon only and keeps full driver supervision active.'),
   'FordPrefLateralControl': ('Runs AviatorPilot’s clean-sheet Stratosphere Controller with exact FOPDT plant-inverse' +
     ' curve control, straightaway anti-hunt damping, Filtered Smith Predictor, Nexteer EPS guards, and Online Auto-Tune.' +
     ' Lane centering and offset use the global Lane Centering settings.'),

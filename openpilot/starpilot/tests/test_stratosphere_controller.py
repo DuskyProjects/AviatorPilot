@@ -254,6 +254,68 @@ class TestStratosphereController(unittest.TestCase):
       ctrl.update_angle_strategy(cc.as_reader(), cs_hwy, cc.as_reader().actuators)
     self.assertGreater(ctrl.last_hunt_intensity, 0.5)
 
+  def test_lightning_pscm_lim_never_freezes_straight_or_locks_opposite_sign(self):
+    """Issue #7 regression: CAN-FD RL38 LatCtlLim_D_Stat (1/2/3) must never freeze straight steering or lock sign."""
+    ctrl = _make_ctrl(CAR.FORD_F_150_LIGHTNING_MK1)
+    ctrl.autotuner = None
+    v_ego = 15.65  # 35 mph
+
+    # 1. Straight road (last_pa == 0.0): LimitWithDriverActive (3), LimitReached (2), and LimitClose (1)
+    #    must all allow corrective steering away from a lane line instead of freezing at 0.0.
+    for lim_stat in (1, 2, 3):
+      ctrl.shared.path_angle_last = 0.0
+      cs_out = structs.CarState.new_message(
+        vEgo=v_ego, vEgoRaw=v_ego, yawRate=0.0, steeringAngleDeg=0.0,
+        steeringTorque=0.2, steeringPressed=False, canValid=True,
+      )
+      cs = SimpleNamespace(
+        out=cs_out.as_reader(), eps_current_amps=8.0, eps_module_stat=2, eps_voltage_v=14.1,
+        lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=lim_stat, chassis_drive_mode=0,
+      )
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc.actuators.curvature = 0.0012  # corrective right steer
+      res = ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+      self.assertGreater(res.path_angle, 0.003, f"lim_stat={lim_stat} froze straightaway right correction")
+
+    # 2. Opposite-sign correction from slight left trim (-0.015 rad -> steer right +0.0015 /m):
+    #    must never lock path_angle at -0.015 (left)!
+    for lim_stat in (1, 2, 3):
+      ctrl.shared.path_angle_last = -0.015
+      cs_out = structs.CarState.new_message(
+        vEgo=v_ego, vEgoRaw=v_ego, yawRate=0.0, steeringAngleDeg=0.0,
+        steeringTorque=0.2, steeringPressed=False, canValid=True,
+      )
+      cs = SimpleNamespace(
+        out=cs_out.as_reader(), eps_current_amps=8.0, eps_module_stat=2, eps_voltage_v=14.1,
+        lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=lim_stat, chassis_drive_mode=0,
+      )
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc.actuators.curvature = 0.0015
+      res = ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+      self.assertGreater(res.path_angle, -0.014, f"lim_stat={lim_stat} locked opposite-sign left steering")
+
+    # 3. Genuine high-angle hard saturation (pscm_lim == 2 at last_pa = 0.30 rad):
+    #    blocks deeper same-sign windup AND smoothly unwinds without snap on exit.
+    ctrl.shared.path_angle_last = 0.30
+    cs_sat = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=v_ego, vEgoRaw=v_ego, yawRate=-0.018 * v_ego, steeringAngleDeg=-120.0,
+        steeringTorque=0.2, steeringPressed=False, canValid=True,
+      ).as_reader(),
+      eps_current_amps=25.0, eps_module_stat=2, eps_voltage_v=14.0,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=2, chassis_drive_mode=0,
+    )
+    cc_deep = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_deep.actuators.curvature = 0.025  # deeper same-sign request
+    res_deep = ctrl.update_angle_strategy(cc_deep.as_reader(), cs_sat, cc_deep.as_reader().actuators)
+    self.assertLessEqual(res_deep.path_angle, 0.30 + 1e-6)
+
+    ctrl.shared.path_angle_last = 0.30
+    cc_exit = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_exit.actuators.curvature = 0.002  # abrupt exit drop -> bounded unwind (0.30 - 0.02 = 0.28)
+    res_exit = ctrl.update_angle_strategy(cc_exit.as_reader(), cs_sat, cc_exit.as_reader().actuators)
+    self.assertAlmostEqual(res_exit.path_angle, 0.28, delta=0.002)
+
 
 if __name__ == "__main__":
   unittest.main()
