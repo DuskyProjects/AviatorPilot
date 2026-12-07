@@ -650,6 +650,25 @@ class MovingPreviewTests(unittest.TestCase):
     self.assertTrue(plan.should_stop)
     self.assertLess(plan.tracked_distance_m, 4.5)
 
+  def test_ford_smooth_handoff_tracks_far_red_light_preview_then_locks_under_40m(self):
+    # Reproduces Route 24 seg 11 / 32: far red lights (horizon > 45 m) refine depth smoothly until <= 40 m,
+    # then lock fixed-world odometry and stop cleanly right behind the stop bar (not 10 ft short).
+    owner = ForceStop()
+    tune = vehicle_tune('LINCOLN_AVIATOR_MK2')
+    for tick in range(15):
+      plan = owner.step(preview_frame(tick, speed_mps=16.0, horizon_m=90.0, moving_preview=True), tune)
+    self.assertTrue(plan.forcing)
+    self.assertTrue(owner.preview_tracking)
+    # Refined model depth moves smoothly to 88 m while still far (> 45 m): tracks refined depth
+    plan_ref = owner.step(preview_frame(15, speed_mps=16.0, horizon_m=88.0, moving_preview=True), tune)
+    self.assertAlmostEqual(plan_ref.tracked_distance_m, 88.0, places=5)
+    # Once inside 22 m (where vision depth is accurate), preview_tracking locks off permanently
+    # so hesitating horizons cannot push the stop back out.
+    plan_lock = owner.step(preview_frame(16, speed_mps=10.0, horizon_m=20.0, moving_preview=True), tune)
+    self.assertFalse(owner.preview_tracking)
+    plan_next = owner.step(preview_frame(17, speed_mps=10.0, horizon_m=55.0, moving_preview=True), tune)
+    self.assertLess(plan_next.tracked_distance_m, plan_lock.tracked_distance_m)
+
 
 class Ioniq5PreviewTests(unittest.TestCase):
   def test_only_pe_selects_the_distance_control_tune(self):

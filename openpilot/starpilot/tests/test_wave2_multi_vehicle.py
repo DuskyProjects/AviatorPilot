@@ -374,7 +374,7 @@ class TestWave2MultiVehicle(unittest.TestCase):
     self.assertLess(p_term.obstacle_m, p_term.tracked_distance_m * 0.93)
     self.assertAlmostEqual(p_term.obstacle_m, max(0.0, p_term.tracked_distance_m * 0.93 - SMOOTH_HANDOFF_BUMPER_BACKOFF_M), places=5)
 
-    # 1c. Runtime adapts stop_reserve_m to converged Mount Calibration hood length (e.g. Mach-E 1.857 m)
+    # 1c. Runtime adapts stop_reserve_m to excess hood length above standard 1.40 m (e.g. Mach-E 1.86 m -> 0.46 m excess)
     from pathlib import Path
     from openpilot.starpilot.lateral.mount_calibration import CachedMountOffsetReader
     with tempfile.TemporaryDirectory() as tmp_m:
@@ -394,7 +394,7 @@ class TestWave2MultiVehicle(unittest.TestCase):
         p_m = rt_m.sample(sm_m, cp_me, now_ns=sm_m.stamp + 1_000_000, now_boot_ns=sm_m.stamp + 2_001_000_000,
                           drive_id=DRIVE, follow_seconds=1.15, traffic_mode=False)
       self.assertTrue(p_m.forcing)
-      self.assertAlmostEqual(p_m.obstacle_m, max(0.0, p_m.tracked_distance_m * 0.93 - 1.86), places=4)
+      self.assertAlmostEqual(p_m.obstacle_m, max(0.0, p_m.tracked_distance_m * 0.93 - 0.46), places=4)
 
     # 2. Sustained close in-lane lead (>= 0.5 s, dRel <= d + 14 m) yields light-only ForceStop to MPC lead0,
     #    while brief flicker (< 0.5 s), distant lead across intersection, and confirmed stop sign do NOT yield.

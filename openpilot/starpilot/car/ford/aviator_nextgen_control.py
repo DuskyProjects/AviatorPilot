@@ -97,30 +97,31 @@ class AviatorPlantConfig:
   high-dead-time regimes across +-120 ms delay x +-25% gain uncertainty.
   """
   # Speed-scheduled FOPDT plant model breakpoints (m/s): 13, 22, 34, 49, 67 mph
-  # Calibrated from Drive 18 100 Hz system-ID (n=264,401 clean frames, R^2=0.973):
-  # - Pinion (0x07E): L=160-170 ms, tau=170-190 ms (L+tau=340-350 ms across 25-72 mph)
-  # - Tire relaxation lag (0x07E -> unbiased 0x091 yaw): 70 ms city -> 120-130 ms highway
-  # Stored in full chassis-yaw frame so subtracting pinion_sensor_offset_s=0.12 s recovers exact pinion L.
+  # Multi-drive 100 Hz system-ID consensus (Drive 18 + Drive 19 + Route 24, n > 850k frames, R^2 = 0.97-0.99):
+  # - Pinion (0x07E): L = 210-230 ms transport dead-time, tau = 120-140 ms fast ramp (L+tau = 340-360 ms)
+  # - Tire relaxation lag (0x07E -> unbiased 0x091 yaw): ~100 ms (L_yaw + tau = 440-460 ms)
+  # Stored in full chassis-yaw frame so subtracting pinion_sensor_offset_s=0.10 s recovers exact pinion L.
   speed_bp_mps: tuple[float, ...] = (6.0, 10.0, 15.0, 22.0, 30.0)
-  dead_time_s: tuple[float, ...] = (0.30, 0.29, 0.28, 0.28, 0.27)
-  tau_s: tuple[float, ...] = (0.16, 0.17, 0.18, 0.18, 0.19)
+  dead_time_s: tuple[float, ...] = (0.33, 0.32, 0.32, 0.31, 0.31)
+  tau_s: tuple[float, ...] = (0.12, 0.13, 0.13, 0.13, 0.14)
   # Blend weight on live lagd lateralDelay (clamped within +-0.08 s of nominal schedule)
   lagd_blend: float = 0.35
   lagd_max_dev_s: float = 0.08
   # Physical tire-relaxation lag between rack pinion angle (0x07E) and chassis yaw (0x091 / lagd).
-  # Drive 18 unbiased RCM yaw fit (n=264,401): pin->yaw lag = 70 ms city / 100 ms sub / 120-130 ms highway.
-  pinion_sensor_offset_s: float = 0.12
+  pinion_sensor_offset_s: float = 0.10
 
-  # Filtered Smith Predictor gains & safety envelope
-  smith_kp: float = 0.34
-  smith_ki: float = 1.10
-  smith_tau_r: float = 0.42           # Robustness filter F_r(s) time constant (s)
+  # Filtered Smith Predictor gains & safety envelope (calm steady-state observer: rejects +-100 ms
+  # dead-time uncertainty on curve entries/exits with zero transient oversteer spike, while still
+  # closing sustained curve gain mismatch smoothly).
+  smith_kp: float = 0.12
+  smith_ki: float = 0.42
+  smith_tau_r: float = 0.70           # Robustness filter F_r(s) time constant (s)
   smith_tau_leak_curve_s: float = 12.0  # Near-zero steady-state error in curves
   smith_tau_leak_straight_s: float = 0.6
   smith_tau_leak_unclean_s: float = 0.45
   smith_max_abs_corr: float = 0.0014  # rad/m hard ceiling
-  smith_max_rel_corr: float = 0.28    # max +-28% of |kappa_cmd| in city/mid-speed curves
-  smith_max_rel_corr_hwy: float = 0.16  # tighter +-16% cap at 60-70 mph (base gain is already ~98.5%)
+  smith_max_rel_corr: float = 0.16    # max +-16% of |kappa_cmd| in city/mid-speed curves
+  smith_max_rel_corr_hwy: float = 0.08  # tighter +-8% cap at 60-70 mph (exact M_plant already matches to ~2%)
   smith_straight_floor: float = 0.0   # strictly 0 on dead straights (zero interference with LaneCentering)
   smith_max_dist_est: float = 0.0022
   smith_min_speed_mps: float = 5.5    # Active down to ~12.3 mph to eliminate low-speed city corner understeer
@@ -164,8 +165,8 @@ class AviatorPlantConfig:
   damper_peak_thresh_hwy: float = 0.00011  # catches +-10 cm 0.15-0.20 Hz highway weave (>= 26 m/s)
   damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
-  damper_max_atten: float = 0.38      # attenuates genuine >=0.16 mrad/m 0.20 Hz hunting without starving straights
-  damper_extra_lead_s: float = 0.24   # phase-lead boost during active hunting (+18 deg net @ 0.20 Hz)
+  damper_max_atten: float = 0.12      # gentle 12% AC calm without starving straights into 500 ms PSCM deadband lag
+  damper_extra_lead_s: float = 0.08   # mild phase-lead boost during active straightaway hunting
   damper_decay_tau_s: float = 3.5
   damper_curve_clear_s: float = 0.35  # ignore brief <350 ms horizon ripples before clearing reversal history
 

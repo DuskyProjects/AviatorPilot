@@ -301,8 +301,10 @@ class ForceStopRuntime:
         stop_reserve_m = SMOOTH_HANDOFF_RESERVE_M
         geom = self._mount_reader.read(fingerprint=str(cp.carFingerprint))
         if geom.dx_blend >= 0.5 and math.isfinite(geom.effective_radar_to_camera_m):
-          hood_m = min(2.30, max(1.52, geom.effective_radar_to_camera_m))
-          stop_reserve_m = hood_m + STOP_RESERVE_M
+          # modelV2 already targets a human stop behind the line (~1.4 m typical hood); add only the
+          # bounded excess hood clearance (0.35-0.70 m) so long-hood SUVs/trucks never stop 10 ft short.
+          hood_excess_m = min(0.70, max(0.35, geom.effective_radar_to_camera_m - 1.40))
+          stop_reserve_m = hood_excess_m + STOP_RESERVE_M
       tune = replace(base_tune,
                      handoff_m=handoff_m,
                      distance_control=distance_enabled and sealed_distance_control,

@@ -92,14 +92,16 @@ _EPS_HW_VEL_2NM = (30.0, 20.0, 20.0, 15.0, 10.0, 10.0)
 _EPS_HW_VEL_4NM = (20.0, 20.0, 20.0, 10.0, 5.0, 5.0)
 
 # Decoded Ford CD6 Pure-Pursuit Lookahead half-distance M_eff(v, |kappa|) (meters)
-# Drive 21/1F + Route 22 steady-state calibration: straightaway M_plant is 13.4-15.5 m at 20-40 mph
-# and 22.8-24.5 m at 65-70 mph (0.78*v), while curve M_plant is 20.6-21.1 m city and 31.2-33.6 m highway (1.05*v).
+# Multi-drive 100 Hz system-ID across Drive 18, Drive 19, and Route 24 (n > 850k frames, R^2 = 0.97-0.99):
+# Ford CD6 PSCM holds a ~20 m floor across 4-15 m/s (eliminating slow-speed understeer & lane-keep
+# compensation), ~21-22.3 m across 15-20 m/s with minimal straight/curve cliff, and rises smoothly to
+# ~28.0-29.8 m (on-center highway) / ~30.8-32.4 m (highway curves) at 29-32 m/s (eliminating curve oversteer).
 _CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 15.0, 17.5, 20.0, 24.5, 29.0, 32.0)
-_CD6_LOOKAHEAD_LO_M = (0.0, 5.0, 9.5, 12.2, 13.4, 14.0, 14.5, 15.5, 17.5, 20.4, 23.0, 25.0)
-_CD6_LOOKAHEAD_HI_M = (0.0, 6.0, 13.0, 18.5, 20.6, 21.1, 21.1, 21.1, 22.8, 26.4, 31.2, 33.6)
+_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 20.0, 20.8, 20.6, 21.0, 22.0, 25.0, 28.0, 29.8)
+_CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.2, 21.2, 21.0, 21.4, 22.3, 25.8, 30.8, 32.4)
 _CD6_LOOKAHEAD_V_MAX = 32.0
-_CD6_LOOKAHEAD_LO_T_S = 0.78
-_CD6_LOOKAHEAD_HI_T_S = 1.05
+_CD6_LOOKAHEAD_LO_T_S = 0.93
+_CD6_LOOKAHEAD_HI_T_S = 1.01
 _CD6_CURV_SPEED_BP = (20.0, 25.0)
 _CD6_CURV_LO_VALS = (0.00045, 0.00032)
 _CD6_CURV_HI_VALS = (0.00115, 0.00090)
@@ -197,11 +199,11 @@ class FordPlatformModel:
   inv_lpf_hwy_s: float = 0.085
   # Straightaway non-model LaneCentering residual phase-lead (strictly tapered to 0 on curves;
   # band-limited by 0.07-0.11 s pole so 20 Hz step ripples never amplify into ping-pong).
-  straight_lead_tau_s: float = 0.03    # city net phase lead on quiet straights
-  straight_lead_tau_hwy_s: float = 0.06 # highway net phase lead (+phase margin against 0.15-0.20 Hz weave)
+  straight_lead_tau_s: float = 0.025    # city net phase lead on quiet straights
+  straight_lead_tau_hwy_s: float = 0.035 # highway net phase lead (gentle margin without curve-entry kicks)
   straight_pole_city_s: float = 0.07
   straight_pole_hwy_s: float = 0.11
-  straight_lead_max_abs: float = 0.00025
+  straight_lead_max_abs: float = 0.00020
 
   def lookahead_m(
     self,
@@ -261,21 +263,21 @@ MODEL_CD6_100HZ = FordPlatformModel(
   is_cd6=True,
   steer_step=1,
   plant_config=DEFAULT_AVIATOR_PLANT_CONFIG,
-  gain_low_c_high_v=0.78,
-  gain_high_c_high_v=1.05,
+  gain_low_c_high_v=0.93,
+  gain_high_c_high_v=1.01,
   use_decoded_lookahead_table=True,
-  inv_entry_scale=0.90,
-  inv_entry_scale_hwy=0.48,
-  inv_exit_scale=0.50,
-  inv_exit_scale_hwy=0.28,
-  inv_deadtime_scale=0.90,
-  inv_deadtime_scale_hwy=0.60,
-  inv_max_abs_kappa=0.00085,
-  inv_max_lat_accel=0.22,
+  inv_entry_scale=0.85,
+  inv_entry_scale_hwy=0.42,
+  inv_exit_scale=0.42,
+  inv_exit_scale_hwy=0.22,
+  inv_deadtime_scale=0.85,
+  inv_deadtime_scale_hwy=0.55,
+  inv_max_abs_kappa=0.00080,
+  inv_max_lat_accel=0.18,
   inv_deadzone_city=0.00012,
   inv_deadzone_hwy=0.000055,
-  inv_lpf_city_s=0.05,
-  inv_lpf_hwy_s=0.085,
+  inv_lpf_city_s=0.055,
+  inv_lpf_hwy_s=0.090,
 )
 
 MODEL_CANFD_BOF_20HZ = FordPlatformModel(
@@ -546,15 +548,20 @@ class ExactFopdtInverseFF:
     df_dt = (filt - prev_f) / self.dt
     self._lead_filt = filt
 
-    # Net derivative lead = speed-scheduled straightaway lead + gentle anti-hunt phase boost, tapered out on curves
+    # Net derivative lead = speed-scheduled straightaway lead + gentle anti-hunt phase boost.
+    # Strictly gated to dead-straight driving (tapers smoothly to 0 across 0.35 -> 0.65 /km)
+    # so straightaway derivative lead can NEVER inject oversteer kicks on curve entries or exits.
     h = _clip(float(hunt_intensity), 0.0, 1.0)
     ff_activity = _clip(abs(self._ff_lpf) / 0.00015, 0.0, 1.0)
+    road_dc = abs(self._road_kappa_dc) if self._road_kappa_dc is not None else 0.0
+    curv_mag = max(abs(float(kappa_ref)), road_dc)
+    straight_gate = _clip((0.00065 - curv_mag) / 0.00030, 0.0, 1.0)
     lead_sched = _interp_1d(v_ego, (18.0, 25.0), (m.straight_lead_tau_s, m.straight_lead_tau_hwy_s))
-    base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, 0.035)) * (1.0 - ff_activity)
-    net_lead_tau = base_lead + min(cfg.damper_extra_lead_s, 0.07) * h
+    base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, 0.025)) * (1.0 - ff_activity)
+    net_lead_tau = (base_lead + min(cfg.damper_extra_lead_s, 0.03) * h) * straight_gate
     # Exact pole-cancelled lead: kappa_ref passes through with ZERO lag on large steps/evasive maneuvers,
     # while ONLY the extra straightaway derivative lead bonus is bounded by lateral accel & max_abs.
-    lead_cap = min(m.straight_lead_max_abs, 0.14 / max(v_ego * v_ego, 1.0))
+    lead_cap = min(m.straight_lead_max_abs, 0.10 / max(v_ego * v_ego, 1.0))
     lead_bonus = _clip(net_lead_tau * df_dt, -lead_cap, lead_cap)
     straight_out = float(kappa_ref) + lead_bonus
 

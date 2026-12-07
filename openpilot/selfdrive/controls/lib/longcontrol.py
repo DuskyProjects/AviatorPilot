@@ -127,9 +127,16 @@ class LongControl:
         a_target = self.extension.target(a_target, CS, should_stop, self.last_output_accel, context)
       error = a_target - CS.aEgo
       feedforward, freeze_integrator = a_target, False
+      if getattr(self.CP, 'brand', '') == 'ford' and CS.standstill and a_target > 0.0:
+        # Ford ABS Auto-Hold keeps VehStop=1 (aEgo=0) for ~0.6-0.8 s during launch release;
+        # freezing pid.i prevents +0.4 m/s^2 integrator windup from catapulting the car at 1 mph.
+        freeze_integrator = True
+        if self.pid.i > 0.0:
+          self.pid.i = 0.0
       if self.extension is not None:
-        feedforward, freeze_integrator = self.extension.prepare_pid(
+        feedforward, ext_freeze = self.extension.prepare_pid(
           self.pid, a_target, error, CS, self.last_output_accel, accel_limits, should_stop, context)
+        freeze_integrator |= ext_freeze
       output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=feedforward,
                                      freeze_integrator=freeze_integrator)
       if self.extension is not None:

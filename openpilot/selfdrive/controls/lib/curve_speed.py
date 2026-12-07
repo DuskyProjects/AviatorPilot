@@ -1,3 +1,4 @@
+import math
 import numpy as np
 
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
@@ -9,6 +10,13 @@ MASS_LAT_ACCEL_VALS = (MAX_LAT_ACCEL, HEAVY_VEHICLE_LAT_ACCEL)
 MAX_ACCEL_OFFSET = 0.5
 MAX_OFFSET_JERK = 0.5
 LOOKAHEAD_TIME = 6.0
+CRUISE_LOOKAHEAD_TIME = 5.0
+CRUISE_MAX_CURVATURE = 0.08
+CRUISE_MIN_SPEED = 4.0
+CRUISE_MIN_DIST_M = 8.0
+CRUISE_MAX_BRAKE = 1.8
+CRUISE_BRAKE_JERK = 1.5
+CRUISE_RELEASE_JERK = 1.2
 
 
 def lat_accel_limit_for_mass(mass_kg: float) -> float:
@@ -23,9 +31,11 @@ class CurveSpeed:
     self.dt = dt
     self.max_lat_accel = float(max_lat_accel) if np.isfinite(max_lat_accel) and max_lat_accel > 0.5 else MAX_LAT_ACCEL
     self.accel_offset = 0.0
+    self.cruise_cap: float | None = None
 
   def reset(self):
     self.accel_offset = 0.0
+    self.cruise_cap = None
 
   def update(self, model, roll):
     target = 0.0
@@ -38,3 +48,105 @@ class CurveSpeed:
     max_step = MAX_OFFSET_JERK * self.dt
     self.accel_offset = float(np.clip(target, self.accel_offset - max_step, self.accel_offset + max_step))
     return self.accel_offset
+
+  def cruise_accel_cap(self, model, roll: float, v_ego: float, a_cruise: float) -> float | None:
+    """Progressive coast-and-brake cap for harsh/extreme curves in Chill Mode.
+
+    Stays completely inactive (returns None) on straights and gentle highway sweepers,
+    lifts throttle to coast on moderate-to-harsh curves approaching the comfort lateral limit,
+    and smoothly applies progressive braking on sharp/extreme curves (including tight <25 mph
+    turns below CurveSpeedController's minimum speed floor). Requires >= 2 consecutive horizon
+    points to reject single-point vision noise.
+    """
+    if not (np.isfinite(v_ego) and np.isfinite(roll) and np.isfinite(a_cruise)) or v_ego < CRUISE_MIN_SPEED:
+      self.cruise_cap = None
+      return None
+
+    limit = self.max_lat_accel
+    raw_cap: float | None = None
+    consec_lift = 0
+    consec_coast = 0
+    consec_brake = 0
+    best_lift_excess = 0.0
+    best_coast_need = 0.0
+    best_brake_need = 0.0
+    g_roll = ACCELERATION_DUE_TO_GRAVITY * roll
+
+    xs = model.position.x
+    ts = model.position.t
+    vs = model.velocity.x
+    yrs = model.orientationRate.z
+    for x, t, v, yaw_rate in zip(xs, ts, vs, yrs, strict=False):
+      if t >= CRUISE_LOOKAHEAD_TIME:
+        break
+      if not (np.isfinite(x) and np.isfinite(v) and np.isfinite(yaw_rate)) or x < 0.0 or v < 3.0:
+        consec_lift = consec_coast = consec_brake = 0
+        continue
+      curv = min(abs(yaw_rate) / v, CRUISE_MAX_CURVATURE)
+      signed_curv = curv if yaw_rate >= 0.0 else -curv
+      lat_ego = abs(signed_curv * v_ego * v_ego - g_roll)
+      lat_mod = abs(v * yaw_rate - g_roll)
+      lat_demand = max(lat_ego, lat_mod)
+
+      # Twisty suburban/backroad curves (>= 2.2 /km) feel much sharper than banked highway sweepers (<= 1.5 /km):
+      # scale comfort thresholds slightly tighter on high-curvature roads while keeping highway sweepers untouched.
+      tight_blend = float(np.clip((curv - 0.0015) / (0.0024 - 0.0015), 0.0, 1.0))
+      lift_lat = (0.66 - 0.10 * tight_blend) * limit    # 1.29 hwy -> 1.09 tight on 2300 kg SUV
+      coast_lat = (0.76 - 0.13 * tight_blend) * limit   # 1.48 hwy -> 1.23 tight on 2300 kg SUV
+      brake_lat = (0.95 - 0.15 * tight_blend) * limit   # 1.85 hwy -> 1.56 tight on 2300 kg SUV
+
+      if lat_demand >= lift_lat:
+        consec_lift += 1
+        if consec_lift >= 2:
+          lift_frac = float(np.clip((lat_demand - lift_lat) / max(coast_lat - lift_lat, 0.05), 0.0, 1.0))
+          best_lift_excess = max(best_lift_excess, lift_frac)
+      else:
+        consec_lift = 0
+
+      if lat_demand >= coast_lat and curv > 1e-4:
+        consec_coast += 1
+        if consec_coast >= 2:
+          v_safe = math.sqrt(coast_lat / curv)
+          if v_ego > v_safe:
+            need = (v_safe * v_safe - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
+            best_coast_need = min(best_coast_need, need)
+      else:
+        consec_coast = 0
+
+      if lat_demand >= brake_lat and curv > 1e-4:
+        consec_brake += 1
+        if consec_brake >= 2:
+          v_safe = math.sqrt(coast_lat / curv)
+          if v_ego > v_safe:
+            need = (v_safe * v_safe - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
+            best_brake_need = min(best_brake_need, need)
+      else:
+        consec_brake = 0
+
+    if best_brake_need < -0.45:
+      # Extreme / sharp curve: progressive braking up to -CRUISE_MAX_BRAKE (-1.8 m/s^2)
+      raw_cap = float(np.clip(best_brake_need, -CRUISE_MAX_BRAKE, -0.45))
+    elif best_coast_need < -0.05:
+      # Harsher curve: lift throttle and coast smoothly (down to -0.50 m/s^2)
+      raw_cap = float(np.clip(best_coast_need, -0.50, 0.0))
+    elif best_lift_excess > 0.0:
+      # Moderate curve approaching comfort limit: taper positive acceleration smoothly down to 0.0 (coast)
+      raw_cap = float(0.25 * (1.0 - best_lift_excess))
+
+    if raw_cap is None:
+      if self.cruise_cap is None:
+        return None
+      # Smoothly release back toward current cruise acceleration once clear of the curve
+      released = self.cruise_cap + CRUISE_RELEASE_JERK * self.dt
+      if released >= max(a_cruise, 0.35):
+        self.cruise_cap = None
+        return None
+      self.cruise_cap = released
+      return self.cruise_cap
+
+    prev = min(a_cruise, 0.35) if self.cruise_cap is None else self.cruise_cap
+    # Immediate throttle lift to <= 0 when coasting/braking; smooth jerk-limited onset into negative braking
+    if raw_cap < 0.0 and prev > 0.0:
+      prev = 0.0
+    self.cruise_cap = float(np.clip(raw_cap, prev - CRUISE_BRAKE_JERK * self.dt, prev + CRUISE_RELEASE_JERK * self.dt))
+    return self.cruise_cap

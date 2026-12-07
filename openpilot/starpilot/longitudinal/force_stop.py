@@ -28,11 +28,11 @@ QUEUE_LEAD_LENGTH_M = 4.5
 QUEUE_CLEAR_M = 5.0
 QUEUE_SIGN_RECENT_NS = 10_000_000_000
 QUEUE_MAX_SPEED_MPS = 6.0
-# Default camera-to-bumper hood offset + stop-line margin for smooth_handoff vehicles:
-# modelV2 horizon is measured from the windshield camera (~1.5-2.2 m behind the front bumper).
-# Stopping the camera at 2.3 m (1.8 m hood + 0.5 m STOP_RESERVE_M) puts the front bumper cleanly
-# behind the stop bar / crosswalk instead of ~1.4 m past it, without reverting to old 6.0 m early stops.
-SMOOTH_HANDOFF_BUMPER_BACKOFF_M = 1.8
+# Default stop-line margin for smooth_handoff vehicles:
+# modelV2's stop horizon is already trained on human camera-view stops behind the stop line, so
+# adding only a modest 0.45 m margin (+ 0.50 m STOP_RESERVE_M = 0.95 m) keeps the front bumper
+# cleanly behind the stop bar without stopping 10-12 ft short of stoplight road lines.
+SMOOTH_HANDOFF_BUMPER_BACKOFF_M = 0.45
 SMOOTH_HANDOFF_RESERVE_M = STOP_RESERVE_M + SMOOTH_HANDOFF_BUMPER_BACKOFF_M
 
 
@@ -380,10 +380,15 @@ class ForceStop:
         self.ranged_stop = True
       if self.entry_speed is None and not frame.standstill:
         self.entry_speed = speed
-        # Moving preview reset stays strictly on sealed distance_control profiles (Ioniq 6 / Ioniq 5 PE);
-        # smooth_handoff profiles keep fixed-world odometry countdown so hesitating E2E stop-sign horizons
-        # can never push the committed stop line back out.
-        self.preview_tracking = tune.distance_control and frame.moving_preview
+        # Sealed distance_control profiles (Ioniq 6 / Ioniq 5 PE) keep full moving_preview tracking.
+        # smooth_handoff profiles track moving_preview ONLY on far red lights (horizon > 45 m, not sign_confirmed)
+        # so premature 90 m previews refine cleanly to the true stop bar, while close stops (<= 45 m) and
+        # stop signs keep fixed-world odometry countdown so hesitating E2E horizons never push a stop back out.
+        self.preview_tracking = (
+          (tune.distance_control or
+           (tune.smooth_handoff and self.from_light and not self.sign_confirmed and available and horizon > 45.0))
+          and frame.moving_preview
+        )
       self.forcing |= not frame.standstill or held
       if held:
         self.distance = 0
@@ -400,11 +405,18 @@ class ForceStop:
                                             speed >= self.entry_speed - tune.reanchor_speed_tolerance)):
           self.distance = horizon
         elif available:
-          self.distance = min(self.distance, horizon)
+          if (tune.smooth_handoff and self.from_light and not self.sign_confirmed and
+              not frame.sign and not self.stop_requested and not frame.model_should_stop and
+              horizon < self.distance):
+            # Smooth downward depth jitter on red-light approaches instead of latching 1-frame -3 m dips forever.
+            self.distance += 0.25 * (horizon - self.distance)
+          else:
+            self.distance = min(self.distance, horizon)
         self.distance_cap = max(0.0, self.distance_cap - speed * dt)
         cap = self.distance_cap + 15 * min(self.distance_cap / 60, 1)
         self.distance = min(self.distance, cap)
-        if available and (not frame.moving_preview or frame.model_should_stop or self.sign_confirmed):
+        if available and (not frame.moving_preview or frame.model_should_stop or self.sign_confirmed or
+                          (tune.smooth_handoff and horizon <= 22.0)):
           self.preview_tracking = False
         if (self.preview_tracking and available and frame.moving_preview and not self.stop_requested and
             not self.sign_confirmed and not frame.model_should_stop):

@@ -90,16 +90,16 @@ class TestStratosphereController(unittest.TestCase):
 
   def test_cd6_lookahead_and_uniform_dampening_isolation(self):
     pm_cd6 = platform_model_for(CAR.LINCOLN_AVIATOR_MK2)
-    # Highway straight & curve decoded lookahead values (Route 22 calibrated)
+    # Highway straight & curve decoded lookahead values (multi-drive Drives 18/19/24 calibrated)
     lk_str, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00025)
     lk_crv, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00150)
-    self.assertAlmostEqual(lk_str, 23.33, delta=0.15)
-    self.assertAlmostEqual(lk_crv, 31.60, delta=0.15)
+    self.assertAlmostEqual(lk_str, 28.30, delta=0.20)
+    self.assertAlmostEqual(lk_crv, 31.07, delta=0.20)
     # Autobahn continuity (> 32 m/s)
     lk_fast_str, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00020)
     lk_fast_crv, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00150)
-    self.assertAlmostEqual(lk_fast_str / 38.0, 0.780, places=3)
-    self.assertAlmostEqual(lk_fast_crv / 38.0, 1.050, places=3)
+    self.assertAlmostEqual(lk_fast_str / 38.0, 0.930, places=3)
+    self.assertAlmostEqual(lk_fast_crv / 38.0, 1.010, places=3)
     # Highway dampening strictly isolated above 18.5 m/s on BOTH CD6 and non-CD6!
     for fp in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_MK14, CAR.FORD_ESCAPE_MK4):
       pm = platform_model_for(fp)
@@ -169,17 +169,21 @@ class TestStratosphereController(unittest.TestCase):
     self.assertAlmostEqual(seen[-1], 0.15, places=3)
 
   def test_straightaway_pingpong_calming_preserves_curve_authority(self):
-    # 1. CD6 straightaway lookahead stays calmly matched to measured straightaway plant (zero 25-55 mph bump)
-    #    while curve lookahead keeps full sharp curve authority.
+    # 1. CD6 lookahead closely matches physical ~20 m slow-speed floor and smooth straight-to-curve
+    #    progression (no 35% gain cliff at curve entry and no slow-speed understeer).
     m_cd6 = platform_model_for(CAR.LINCOLN_AVIATOR_MK2)
+    lo_10, _, _, _ = m_cd6.lookahead_m(4.5, 0.0010)
     lo_35, _, _, _ = m_cd6.lookahead_m(15.5, 0.0001)
     lo_55, _, _, _ = m_cd6.lookahead_m(24.5, 0.0001)
     hi_35, _, _, _ = m_cd6.lookahead_m(15.5, 0.0030)
     hi_65, _, _, _ = m_cd6.lookahead_m(29.0, 0.0030)
-    self.assertLessEqual(lo_35, 15.2)
-    self.assertLessEqual(lo_55, 21.0)
+    self.assertGreaterEqual(lo_10, 19.5)
+    self.assertAlmostEqual(lo_35, 20.68, delta=0.25)
+    self.assertAlmostEqual(lo_55, 25.00, delta=0.25)
     self.assertGreaterEqual(hi_35, 20.8)
-    self.assertGreaterEqual(hi_65, 31.0)
+    self.assertAlmostEqual(hi_65, 30.80, delta=0.25)
+    # No sharp straight->curve cliff at suburban speed (prevents oversteer -> LC ping-pong)
+    self.assertLess(hi_35 - lo_35, 1.0)
 
     # 2. Dead-straight highway road: FOPDT inverse FF and Smith trim stay strictly 0.0 (no jitter injection)
     v = 28.0
@@ -223,17 +227,18 @@ class TestStratosphereController(unittest.TestCase):
       ff_str.update(0.00030, v, yr_weave, 0.43, lane_centering_enabled=True)
     self.assertEqual(ff_str.last_total_ff, 0.0)
 
-    # 2. Highway curve entry ramp: FOPDT FF stays smoothly bounded below 0.22 m/s^2 (~2.4 /10k @ 68 mph)
+    # 2. Highway curve entry ramp: FOPDT FF stays smoothly bounded below 0.18 m/s^2 and straight_lead stays 0 on curves
     ff_crv = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
     max_ff = 0.0
     for step in range(80):
       t = step * 0.01
       k_now = 0.0014 * min(1.0, (t + 0.20) / 0.6)
       yr = [0.0014 * min(1.0, (t + 0.20 + tt) / 0.6) * v for tt in MODEL_T_IDXS]
-      ff_crv.update(k_now, v, yr, 0.43, lane_centering_enabled=True)
+      ff_crv.update(k_now, v, yr, 0.43, hunt_intensity=0.8, lane_centering_enabled=True)
       max_ff = max(max_ff, abs(ff_crv.last_total_ff))
-    self.assertGreater(max_ff, 0.00005)
-    self.assertLessEqual(max_ff, 0.22 / (v * v) + 1e-6)
+    self.assertGreater(max_ff, 0.00004)
+    self.assertLessEqual(max_ff, 0.18 / (v * v) + 1e-6)
+    self.assertEqual(ff_crv.last_straight_lead, 0.0)
 
     # 3. Highway 0.18 Hz +/-0.00013 rad/m weave engages speed-scheduled highway damper threshold (0.00011)
     ctrl = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2, yaw_rates=[0.0] * len(MODEL_T_IDXS), measured_fn=lambda _cs: 0.0)

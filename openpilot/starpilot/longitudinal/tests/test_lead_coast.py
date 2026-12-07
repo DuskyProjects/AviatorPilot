@@ -359,13 +359,14 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     from opendbc.car.ford.carcontroller import apply_ford_standstill_breakaway_gas
     from opendbc.car.ford.values import CAR
 
-    # Aviator at standstill (VehStop=1) with decisive launch command (0.48 m/s^2) and no close lead -> breakaway floor
+    # Aviator at standstill (VehStop=1) with decisive launch command (0.48 m/s^2) and no close lead -> gentle breakaway floor
     g, a = apply_ford_standstill_breakaway_gas(
       0.48, 0.48, 0.48, CAR.LINCOLN_AVIATOR_MK2,
       long_active=True, stopping=False, standstill=True,
       brake_pressed=False, gas_pressed=False, fcw_active=False, lead_one=None,
     )
-    self.assertGreaterEqual(g, 1.45)
+    self.assertGreaterEqual(g, 0.80)
+    self.assertLessEqual(g, 1.10)
     # Keep accel bounded at the planner request (never poison self.accel with breakaway gas)
     self.assertAlmostEqual(a, 0.48, places=4)
     # Immediately hands back to native accel once VehStop clears (standstill=False)

@@ -93,10 +93,47 @@ def apply_ford_standstill_breakaway_gas(
     d_rel2 = float(lead_two[0])
     if not math.isfinite(d_rel2) or d_rel2 < 3.5:
       return float(gas), float(accel)
-  breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 0.90], [1.35, 1.85])))
+  # Gentle standstill-only nudge releases ABS Auto-Hold without pre-loading 10-speed ICE torque converter
+  # into a violent +2.2 m/s^2 launch lunge when VehStop_D_Stat clears.
+  breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 1.20], [0.75, 1.10])))
   # Lift gas to breakaway while keeping accel just above zero (+0.05) to release ABS hold cleanly
-  # without poisoning self.accel to +1.85 m/s^2 if immediate braking follows on the next frame.
+  # without poisoning self.accel if immediate braking follows on the next frame.
   return float(max(gas, breakaway)), float(max(accel, 0.05))
+
+
+def apply_ford_ice_launch_slew(
+  gas: float,
+  gas_last: float,
+  v_ego: float,
+  car_fingerprint: str,
+  *,
+  long_active: bool,
+  stopping: bool,
+  standstill: bool,
+  gas_pressed: bool,
+  brake_pressed: bool,
+  dt: float = CarControllerParams.ACC_CONTROL_STEP * DT_CTRL,
+) -> tuple[float, float]:
+  """Smoothly slew-limit positive propulsion onset from standstill on Ford 10-speed ICE platforms.
+
+  Prevents 1st-gear torque-multiplication jolts when ABS Auto-Hold releases or a red light turns
+  green, while passing coasting/braking (gas <= 0) and speeds >= 6.0 m/s (~13.4 mph) untouched.
+  """
+  if (car_fingerprint not in FORD_10SPEED_ICE_CARS or not long_active or stopping or
+      gas_pressed or brake_pressed or not math.isfinite(gas) or not math.isfinite(v_ego)):
+    return float(gas), 0.0
+  if standstill:
+    # Seed post-release baseline modestly so clearing VehStop_D_Stat never hands off a high-gas jump.
+    seed = min(max(float(gas), 0.0), 0.65)
+    return float(gas), seed
+  if gas <= 0.0:
+    return float(gas), 0.0
+  if v_ego >= 6.0:
+    return float(gas), float(gas)
+  max_jerk = float(np.interp(v_ego, [0.0, 3.5, 6.0], [1.4, 1.8, 3.2]))
+  base = max(0.0, float(gas_last)) if math.isfinite(gas_last) else 0.0
+  slewed = min(float(gas), base + max_jerk * max(dt, 1e-3))
+  return slewed, slewed
 
 
 def apply_ford_ice_rpm_shift_guard(gas: float, engine_rpm: float, v_ego: float, car_fingerprint: str) -> float:
@@ -249,6 +286,7 @@ class CarController(CarControllerBase):
     self.anti_overshoot_curvature_last = 0
     self.accel = 0.0
     self.gas = 0.0
+    self.launch_gas_last = 0.0
     self.rpm_shift_guard = FordIceRpmShiftGuard()
     self.bp_speed_allow = False
     self.bp_accel_last = 0.0
@@ -404,6 +442,11 @@ class CarController(CarControllerBase):
           long_active=bool(CC.longActive), stopping=stopping,
           gas_pressed=bool(CS.out.gasPressed), brake_pressed=bool(CS.out.brakePressed),
         )
+        gas, self.launch_gas_last = apply_ford_ice_launch_slew(
+          gas, self.launch_gas_last, CS.out.vEgo, self.CP.carFingerprint,
+          long_active=bool(CC.longActive), stopping=stopping, standstill=bool(CS.out.standstill),
+          gas_pressed=bool(CS.out.gasPressed), brake_pressed=bool(CS.out.brakePressed),
+        )
         radar_valid = bool(getattr(self.bluepilot_inputs, "radar_valid", False)) if self.bluepilot_inputs is not None else False
         lead_one = getattr(self.bluepilot_inputs, "lead_one", None) if radar_valid else None
         lead_two = getattr(self.bluepilot_inputs, "lead_two", None) if radar_valid else None
@@ -417,6 +460,7 @@ class CarController(CarControllerBase):
 
       else:
         self.rpm_shift_guard.reset()
+        self.launch_gas_last = 0.0
 
       # Both gas and accel are in m/s^2, accel is used solely for braking
       if not CC.longActive or gas < CarControllerParams.MIN_GAS:

@@ -53,10 +53,65 @@ class TestDeepAuditBatchA(unittest.TestCase):
                                                   lead_two=(3.0, 0.0, 0.0))
     self.assertAlmostEqual(g_l2, 0.6, places=4)
 
-    # Clear path with fresh radar launches gas to breakaway while keeping accel bounded (does not poison self.accel!)
+    # Clear path with fresh radar launches gas to gentle breakaway (0.75-1.10) without lunging or poisoning self.accel!
     g_ok, a_ok = apply_ford_standstill_breakaway_gas(**common, radar_valid=True, lead_one=None)
-    self.assertGreater(g_ok, 1.5)
-    self.assertAlmostEqual(a_ok, 0.6, places=4)  # max(0.6, 0.05) = 0.6, NOT 1.6!
+    self.assertGreaterEqual(g_ok, 0.80)
+    self.assertLessEqual(g_ok, 1.10)
+    self.assertAlmostEqual(a_ok, 0.6, places=4)  # max(0.6, 0.05) = 0.6, NOT breakaway!
+
+  def test_ford_ice_launch_slew_and_chill_curve_coast_brake(self):
+    from opendbc.car.ford.carcontroller import apply_ford_ice_launch_slew
+    from opendbc.car.ford.values import CAR
+    from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
+
+    # 1. Ford 10-speed ICE launch slew: standstill seeds <= 0.65, then ramps smoothly at 1.4-1.8 m/s^3 (zero +2.0 slam!)
+    _, last = apply_ford_ice_launch_slew(
+      1.1, 0.0, 0.0, CAR.LINCOLN_AVIATOR_MK2,
+      long_active=True, stopping=False, standstill=True, gas_pressed=False, brake_pressed=False,
+    )
+    self.assertAlmostEqual(last, 0.65, places=4)
+    g1, last = apply_ford_ice_launch_slew(
+      2.0, last, 0.5, CAR.LINCOLN_AVIATOR_MK2,
+      long_active=True, stopping=False, standstill=False, gas_pressed=False, brake_pressed=False, dt=0.02,
+    )
+    self.assertLess(g1, 0.72)
+    # Braking passes through immediately with zero lag and resets launch baseline
+    gb, last_b = apply_ford_ice_launch_slew(
+      -1.5, last, 1.5, CAR.LINCOLN_AVIATOR_MK2,
+      long_active=True, stopping=False, standstill=False, gas_pressed=False, brake_pressed=False, dt=0.02,
+    )
+    self.assertEqual((gb, last_b), (-1.5, 0.0))
+    # EVs pass untouched
+    g_ev, _ = apply_ford_ice_launch_slew(
+      2.0, 0.0, 0.5, CAR.FORD_MUSTANG_MACH_E_MK1,
+      long_active=True, stopping=False, standstill=False, gas_pressed=False, brake_pressed=False, dt=0.02,
+    )
+    self.assertAlmostEqual(g_ev, 2.0, places=4)
+
+    # 2. CurveSpeed Chill Mode cruise_accel_cap: untouched on 70 mph sweeper, coasts on harsh 43 mph curve, brakes on sharp bend
+    cs = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
+    t_idx = [0.0, 0.5, 1.0, 1.5, 2.0]
+    def make_m(v, curv):
+      return SimpleNamespace(
+        position=SimpleNamespace(x=[v * t for t in t_idx], t=t_idx),
+        velocity=SimpleNamespace(x=[v] * len(t_idx)),
+        orientationRate=SimpleNamespace(z=[v * curv] * len(t_idx)),
+      )
+    # Gentle 70 mph highway sweeper (1.1 /km -> 1.07 m/s^2): None (untouched!)
+    self.assertIsNone(cs.cruise_accel_cap(make_m(31.2, 0.0011), 0.0, 31.2, 0.2))
+    # Harsh 43 mph curve (3.8 /km -> 1.41 m/s^2): lifts throttle & coasts (<= 0.0)
+    cap_harsh = None
+    for _ in range(10):
+      cap_harsh = cs.cruise_accel_cap(make_m(19.3, 0.0038), 0.0, 19.3, 0.4)
+    assert cap_harsh is not None
+    self.assertLessEqual(cap_harsh, 0.0)
+    # Extreme curve (9.0 /km @ 30 mph -> 1.62 m/s^2 -> v_safe ~ 26 mph, strong decel needed): progressive braking < -0.5!
+    cs.reset()
+    cap_ext = None
+    for _ in range(30):
+      cap_ext = cs.cruise_accel_cap(make_m(13.5, 0.012), 0.0, 13.5, 0.2)
+    assert cap_ext is not None
+    self.assertLess(cap_ext, -0.8)
 
   def test_ford_rpm_shift_guard_ignores_fault_sentinel_and_non_10speed(self):
     from opendbc.car.ford.carcontroller import apply_ford_ice_rpm_shift_guard

@@ -182,11 +182,13 @@ class Controls:
     camry_highway_damping = (self.CP.carFingerprint == TOYOTA_CAR.TOYOTA_CAMRY and bool(self.CP.flags & ToyotaFlags.HYBRID) and
                              self.CP.openpilotLongitudinalControl and radar_filter.configured(self.CP) and
                              self.lateral_controller_selection.mode == ControllerMode.STARPILOT)
+    ford_angle_highway_damping = (self.CP.brand == "ford" and
+                                  self.CP.steerControlType == car.CarParams.SteerControlType.angle)
     self.lane_centering_controller = LaneCenteringController(
       body=interface_dimensions(self.CI, self.CP) if predict_lane_clearance else None,
       body_required=predict_lane_clearance,
       damp_centered_highway=camry_highway_damping,
-      highway_center_damping=0.75 if camry_highway_damping else 0.0,
+      highway_center_damping=0.75 if camry_highway_damping else (0.45 if ford_angle_highway_damping else 0.0),
     )
     self.highway_correction_gain = HighwayCorrectionGain()
     self.highway_smoothing_supported = lateral_supported(self.CP)

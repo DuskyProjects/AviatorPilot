@@ -91,8 +91,8 @@ def get_cruise_accel(e2e, v_cruise, v_ego, a_cruise_prev, angle_steers, CP, dt, 
                      *, a_target_prev: float | None = None, ease_slc_braking: bool = False,
                      speed_step: bool = False, downhill_error: float | None = None, gentle_settle: bool = False,
                      takeoff_max: float = TAKEOFF_ACCEL_MAX):
-  ceiling = takeoff_max if faster_takeoffs else ACCEL_MAX
-  max_accel = ceiling if e2e else get_max_accel(v_ego, faster_takeoffs, takeoff_max=takeoff_max)
+  ceiling = takeoff_max if faster_takeoffs else min(ACCEL_MAX, takeoff_max)
+  max_accel = ceiling if e2e else min(ceiling, get_max_accel(v_ego, faster_takeoffs, takeoff_max=takeoff_max))
   if selected_acceleration_max is not None and not e2e:
     max_accel = selected_acceleration_max
   if profile is not None:
@@ -228,7 +228,13 @@ class LongitudinalPlanner:
     model_y_turn_takeoff = self.CP.carFingerprint == 'TESLA_MODEL_Y' and (
       sm['carState'].leftBlinker or sm['carState'].rightBlinker)
     faster_takeoffs = bool(faster_lead_takeoff and not model_y_no_lead_takeoff and not model_y_turn_takeoff)
+    v_ego = sm['carState'].vEgo
     accel_ceiling = (ACCEL_MAX if self.ford_ice_accel_cap else TAKEOFF_ACCEL_MAX) if faster_takeoffs else ACCEL_MAX
+    if self.ford_ice_accel_cap and v_ego < 12.0:
+      # Progressive 1st/2nd-gear launch ceiling for Ford ICE transmissions: eliminates violent
+      # +2.0-2.4 m/s^2 0-10 mph takeoff surges while keeping brisk suburban/highway acceleration.
+      ford_launch_cap = float(np.interp(max(0.0, v_ego), [0.0, 2.5, 5.0, 9.0, 12.0], [1.05, 1.25, 1.45, 1.70, ACCEL_MAX]))
+      accel_ceiling = min(accel_ceiling, ford_launch_cap)
     if self.max_accel_override is not None:
       accel_ceiling = min(accel_ceiling, self.max_accel_override)
     sample_now_ns = self.clock_ns() if now_ns is None else now_ns
@@ -237,7 +243,6 @@ class LongitudinalPlanner:
     else:
       accel_coast = ACCEL_MAX
 
-    v_ego = sm['carState'].vEgo
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
     ceiling = select_cruise_ceiling(
@@ -464,12 +469,14 @@ class LongitudinalPlanner:
       cruise_profile = replace(cruise_profile, cruise_brake_magnitude=global_magnitude)
     if sm['controlsState'].forceDecel:
       cruise_profile = None
-    elif curve.effective_mps is not None and cruise_profile is not None:
-      # Curve approach retains native braking when the saved cruise response is softer.
-      cruise_profile = replace(cruise_profile, cruise_brake_magnitude=max(cruise_profile.cruise_brake_magnitude,
-                                                                          abs(A_CRUISE_MIN)))
-    if curve.effective_mps is not None:
-      global_floor = min(global_floor, A_CRUISE_MIN)
+    elif curve.effective_mps is not None:
+      # Mild curve overspeed coasts smoothly (-0.5 m/s^2); harsher curve overspeed ramps braking up to -2.0 m/s^2.
+      curve_overspeed = max(0.0, v_ego - curve.effective_mps)
+      curve_brake_mag = float(np.interp(curve_overspeed, [1.5, 4.0, 7.5], [abs(A_CRUISE_MIN), 1.2, 2.0]))
+      global_floor = min(global_floor, -curve_brake_mag)
+      if cruise_profile is not None:
+        cruise_profile = replace(cruise_profile, cruise_brake_magnitude=max(cruise_profile.cruise_brake_magnitude,
+                                                                            curve_brake_mag))
     if navigation_target is not None and not sm['controlsState'].forceDecel:
       # A later turn approach must remain reachable with a soft cruise profile.
       global_floor = min(global_floor, -NAVIGATION_BRAKE_MAGNITUDE)
@@ -590,13 +597,22 @@ class LongitudinalPlanner:
     relaxed = personality == log.LongitudinalPersonality.relaxed
     curve_offset = 0.0
     roll = sm['vehicleParameters'].roll
-    if (self.gentle_curve_slowdown and e2e_active and self.CP.openpilotLongitudinalControl and not reset_state and
-        sm['selfdriveState'].enabled and sm['carControl'].longActive and curve.effective_mps is None and not sm['controlsState'].forceDecel and
-        not self.force_stop_plan.forcing and not self.force_stop_plan.should_stop and
-        not (output_should_stop_mpc or output_should_stop_e2e or cruise_should_stop) and
-        cs.canValid and not cs.canTimeout and not cs.gasPressed and not cs.brakePressed and math.isfinite(roll) and
-        all(fresh_service(sm, name, drive_id, sample_now_ns) for name in ('modelV2', 'vehicleParameters'))):
+    curve_slowdown_eligible = (
+      self.gentle_curve_slowdown and self.CP.openpilotLongitudinalControl and not reset_state and
+      sm['selfdriveState'].enabled and sm['carControl'].longActive and not sm['controlsState'].forceDecel and
+      not self.force_stop_plan.forcing and not self.force_stop_plan.should_stop and
+      not (output_should_stop_mpc or output_should_stop_e2e or cruise_should_stop) and
+      cs.canValid and not cs.canTimeout and not cs.gasPressed and not cs.brakePressed and math.isfinite(roll) and
+      all(fresh_service(sm, name, drive_id, sample_now_ns) for name in ('modelV2', 'vehicleParameters'))
+    )
+    if curve_slowdown_eligible and e2e_active and curve.effective_mps is None:
       curve_offset = self.curve_speed.update(sm['modelV2'], roll)
+      self.curve_speed.cruise_cap = None
+    elif curve_slowdown_eligible and not e2e_active:
+      self.curve_speed.accel_offset = 0.0
+      cruise_curve_cap = self.curve_speed.cruise_accel_cap(sm['modelV2'], roll, v_ego, self.a_cruise)
+      if cruise_curve_cap is not None and cruise_curve_cap < self.a_cruise:
+        self.a_cruise = cruise_curve_cap
     else:
       self.curve_speed.reset()
 
