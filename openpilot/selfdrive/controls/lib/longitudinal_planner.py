@@ -642,12 +642,17 @@ class LongitudinalPlanner:
       stop_target = distance_target(max(0.0, v_ego), sm['carState'].aEgo, self.force_stop_plan.obstacle_m, action_t,
                                     existing_brake=use_existing_brake)
       if self.distance_handoff_only and not self.fcw:
-        # At creeping speeds (< 2.5 m/s), distance_target divides by remaining -> 0.01 m and slams -3.5 m/s^2
-        # even at 1.2 mph where -1.35 m/s^2 stops in < 10 cm. Cap creeping decel by kinetic need and smooth onset.
-        if v_ego < 2.5:
-          stop_target = max(stop_target, -float(np.interp(v_ego, [0.0, 1.0, 2.5], [1.2, 1.5, 2.4])))
+        # At creeping speeds (< 2.5 m/s) with ample room ahead, soften distance_target's 1/remaining spike,
+        # but never cap braking weaker than the kinematic deceleration required to reach 0.0 mph at the stop bar.
+        obs_m = float(self.force_stop_plan.obstacle_m)
+        kinematic_need = -(v_ego * v_ego) / (2.0 * max(obs_m - 0.5, 0.25)) - 0.5
+        if v_ego < 2.5 and obs_m > 1.5 and kinematic_need > -1.8:
+          stop_target = max(stop_target, -float(np.interp(v_ego, [0.0, 1.0, 2.5], [1.4, 1.7, 2.4])))
+        elif v_ego < 2.5:
+          stop_target = max(stop_target, min(-1.4, max(-3.2, kinematic_need)))
         if stop_target > -2.4 or v_ego < 2.5:
-          stop_target = max(stop_target, min(a_prev, 0.0) - 2.0 * self.dt)
+          slew = 2.0 if (obs_m > 2.5 and stop_target > -2.4) else 4.0
+          stop_target = max(stop_target, min(a_prev, 0.0) - slew * self.dt)
       candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
       # Universal radar queue pull-up: when slowly closing right behind a vision+radar confirmed
@@ -704,11 +709,11 @@ class LongitudinalPlanner:
       non_lead_floor = min((c[0] for c in candidates if c[1] not in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)),
                            default=feathered_lead)
       output_a_target = min(feathered_lead, non_lead_floor)
-    # Finish committed stop-line stops cleanly instead of creeping for 4-5 s below 2.5 mph.
+    # Finish committed stop-line stops cleanly to 0.0 mph instead of creeping past at 2-3 mph.
     if (self.force_stop_plan.forcing and self.output_should_stop and not reset_state and not self.fcw and
-        0.15 < v_ego < 1.2 and self.force_stop_plan.tracked_distance_m <= 4.0 and
+        0.05 < v_ego < 1.5 and self.force_stop_plan.tracked_distance_m <= 4.0 and
         not any(lead.present for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo))):
-      output_a_target = min(output_a_target, -0.55)
+      output_a_target = min(output_a_target, -0.90)
     if conditional_handoff is None:
       self.experimental_release.reset()
     else:

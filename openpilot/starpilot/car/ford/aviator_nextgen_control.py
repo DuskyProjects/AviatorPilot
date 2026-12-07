@@ -161,6 +161,7 @@ class AviatorPlantConfig:
   damper_max_cmd_kappa: float = 0.00120
   damper_dc_tau_s: float = 10.0
   damper_peak_thresh: float = 0.00016
+  damper_peak_thresh_hwy: float = 0.00011  # catches +-10 cm 0.15-0.20 Hz highway weave (>= 26 m/s)
   damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
   damper_max_atten: float = 0.38      # attenuates genuine >=0.16 mrad/m 0.20 Hz hunting without starving straights
@@ -637,7 +638,8 @@ class AviatorPingPongDamper:
     self._non_straight_s = 0.0
 
     ac = val - self._curv_dc
-    if abs(ac) >= cfg.damper_peak_thresh:
+    peak_thresh = _interp_1d(v_ego, (18.0, 26.0), (cfg.damper_peak_thresh, cfg.damper_peak_thresh_hwy))
+    if abs(ac) >= peak_thresh:
       sign = 1 if ac > 0.0 else -1
       if self._last_sign != 0 and sign != self._last_sign:
         if not self._reversals or (self._t_s - self._reversals[-1]) >= cfg.damper_min_spacing_s:

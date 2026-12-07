@@ -101,7 +101,7 @@ SPECS: dict[str, ParamSpec] = {
     ui_min=0.25,
     ui_max=1.25,
     auto_min=0.75,
-    auto_max=1.15,
+    auto_max=1.05,
     step=0.01,
     max_update=0.01,
     min_duration_s=5.0,   # 5.0 s of clean highway straightaways
@@ -594,6 +594,7 @@ class AviatorAngleAutoTuner:
     lane_centering_enabled: bool = False,
     lane_error_m: float | None = None,
     damper_active: bool = False,
+    road_straight: bool = True,
   ) -> None:
     """Ingest one lateral frame (20 Hz or 100 Hz) and adapt Aviator angle factors if clean."""
     if not (math.isfinite(dt) and dt > 0.0):
@@ -752,9 +753,9 @@ class AviatorAngleAutoTuner:
         self._observe_straight_oscillation(cmd_f, measured_curvature, dt)
         # Keep the full continuous straightaway waveform (no zero-crossing or same-sign chopping)
         # so road-crown DC removal computes exact unbiased AC covariance; restrict gain-ratio
-        # learning to <=0.00050 rad/m where M_lo (FordHighSpeedDampening_ang) dominates rather
-        # than the 0.00050-0.00065 sweeper ramp toward M_hi (FordHighSpeedFactor_ang).
-        if not damper_active and abs_cmd <= 0.00050:
+        # learning to genuine straightaways (road_straight=True, <=0.00042 rad/m) so gentle
+        # highway sweepers / curve transitions never ratchet straightaway dampening upward.
+        if not damper_active and road_straight and abs_cmd <= 0.00042:
           self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_f, measured_curvature, dt)
 
   def _observe_straight_oscillation(self, cmd_d: float, meas: float, dt: float) -> None:

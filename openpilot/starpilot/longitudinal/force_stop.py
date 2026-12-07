@@ -380,7 +380,10 @@ class ForceStop:
         self.ranged_stop = True
       if self.entry_speed is None and not frame.standstill:
         self.entry_speed = speed
-        self.preview_tracking = preview_mode and frame.moving_preview
+        # Moving preview reset stays strictly on sealed distance_control profiles (Ioniq 6 / Ioniq 5 PE);
+        # smooth_handoff profiles keep fixed-world odometry countdown so hesitating E2E stop-sign horizons
+        # can never push the committed stop line back out.
+        self.preview_tracking = tune.distance_control and frame.moving_preview
       self.forcing |= not frame.standstill or held
       if held:
         self.distance = 0

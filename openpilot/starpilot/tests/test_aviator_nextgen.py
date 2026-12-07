@@ -171,13 +171,20 @@ class TestAviatorNextGenControl(unittest.TestCase):
     self.assertGreater(damper.hunt_intensity, 0.80)
     self.assertLess(peak_noisy_late, 0.00018)
 
-    # 4c. Subtle highway ripples (+-0.00014) and gentle highway curves (road_kappa=0.00040)
-    #     must NEVER false-fire the damper or starve LaneCentering (Drive 18 root cause fix).
+    # 4c. Subtle highway ripples (+-0.00009 at 29.5 m/s), city ripples (+-0.00014 at 17 m/s),
+    #     and gentle highway curves (road_kappa=0.00040) must NEVER false-fire the damper or starve LaneCentering.
+    damper.reset()
+    for step in range(2000):
+      t = step * 0.01
+      cmd = 0.00009 * math.sin(2.0 * math.pi * 0.20 * t)
+      out = damper.update(cmd, 29.5, road_kappa_max=0.00015, enabled=True)
+      self.assertEqual(out, cmd)
+    self.assertEqual(damper.hunt_intensity, 0.0)
     damper.reset()
     for step in range(2000):
       t = step * 0.01
       cmd = 0.00014 * math.sin(2.0 * math.pi * 0.20 * t)
-      out = damper.update(cmd, 29.5, road_kappa_max=0.00015, enabled=True)
+      out = damper.update(cmd, 17.0, road_kappa_max=0.00015, enabled=True)
       self.assertEqual(out, cmd)
     self.assertEqual(damper.hunt_intensity, 0.0)
     damper.reset()
@@ -187,6 +194,14 @@ class TestAviatorNextGenControl(unittest.TestCase):
       out = damper.update(cmd, 29.5, road_kappa_max=0.00040, enabled=True)
       self.assertEqual(out, cmd)
     self.assertEqual(damper.hunt_intensity, 0.0)
+
+    # 4d. Sustained highway 0.18 Hz weave (+-0.00014 rad/m = +-12 cm at 29.5 m/s) IS caught by speed-scheduled threshold.
+    damper.reset()
+    for step in range(2000):
+      t = step * 0.01
+      cmd = 0.00014 * math.sin(2.0 * math.pi * 0.18 * t)
+      damper.update(cmd, 29.5, road_kappa_max=0.00015, enabled=True)
+    self.assertGreater(damper.hunt_intensity, 0.80)
 
     # 5. Highway Smith relative authority tapers tighter at 70 mph while staying full in city turns
     sp_city = AviatorSmithPredictor(dt=0.01)

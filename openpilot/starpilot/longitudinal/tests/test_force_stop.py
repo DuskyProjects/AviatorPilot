@@ -632,6 +632,24 @@ class MovingPreviewTests(unittest.TestCase):
     self.assertTrue(plan.should_stop)
     self.assertLess(plan.tracked_distance_m, 6.0)
 
+  def test_ford_smooth_handoff_counts_down_odometry_on_hesitating_stop_sign(self):
+    # Reproduces Route 23 seg 10: Ford smooth_handoff must NOT reset tracked_distance_m back out
+    # to a hovering E2E horizon (moving_preview=True), while preserving bumper stop reserve and 4.5 m handoff.
+    owner = ForceStop()
+    tune = vehicle_tune('LINCOLN_AVIATOR_MK2')
+    self.assertTrue(tune.smooth_handoff)
+    self.assertFalse(tune.distance_control)
+    for tick in range(15):
+      plan = owner.step(preview_frame(tick, speed_mps=8.0, horizon_m=30.0, moving_preview=True), tune)
+    self.assertTrue(plan.forcing)
+    self.assertFalse(owner.preview_tracking)
+    # Even when model horizon floats back up to 50 m, odometry keeps counting down to should_stop!
+    for tick in range(15, 90):
+      plan = owner.step(preview_frame(tick, speed_mps=8.0, horizon_m=50.0, moving_preview=True), tune)
+    self.assertTrue(plan.forcing)
+    self.assertTrue(plan.should_stop)
+    self.assertLess(plan.tracked_distance_m, 4.5)
+
 
 class Ioniq5PreviewTests(unittest.TestCase):
   def test_only_pe_selects_the_distance_control_tune(self):

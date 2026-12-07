@@ -643,5 +643,22 @@ class AviatorAutoTuneTest(unittest.TestCase):
     self.assertEqual(tuner_lock.get_targets()[KEY_HIGH_SPEED], 1.0)
 
 
+  def test_curved_highway_transition_never_ratchets_straight_dampening_up(self):
+    # Reproduces Route 22 seg 16/32/34: gentle highway sweepers (road_straight=False or cmd > 0.00042)
+    # where M_plant transitions upward must NEVER push FordHighSpeedDampening_ang above 1.00.
+    tuner = AviatorAngleAutoTuner()
+    _feed(
+      tuner,
+      seconds=14.0,
+      v_ego=29.0,
+      delay_s=0.20,
+      cmd_fn=lambda t: 0.00035 * math.sin(2.0 * math.pi * 0.15 * t),
+      meas_fn=lambda t: 0.70 * 0.00035 * math.sin(2.0 * math.pi * 0.15 * max(0.0, t - 0.35)),
+      road_straight=False,
+    )
+    self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+    self.assertLessEqual(SPECS[KEY_HIGH_DAMPENING].auto_max, 1.05)
+
+
 if __name__ == "__main__":
   unittest.main()

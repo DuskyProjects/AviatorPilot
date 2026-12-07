@@ -90,16 +90,16 @@ class TestStratosphereController(unittest.TestCase):
 
   def test_cd6_lookahead_and_uniform_dampening_isolation(self):
     pm_cd6 = platform_model_for(CAR.LINCOLN_AVIATOR_MK2)
-    # Highway straight & curve decoded lookahead values
+    # Highway straight & curve decoded lookahead values (Route 22 calibrated)
     lk_str, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00025)
     lk_crv, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00150)
-    self.assertAlmostEqual(lk_str, 25.37, delta=0.15)
-    self.assertAlmostEqual(lk_crv, 32.29, delta=0.15)
+    self.assertAlmostEqual(lk_str, 23.33, delta=0.15)
+    self.assertAlmostEqual(lk_crv, 31.60, delta=0.15)
     # Autobahn continuity (> 32 m/s)
     lk_fast_str, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00020)
     lk_fast_crv, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00150)
-    self.assertAlmostEqual(lk_fast_str / 38.0, 0.850, places=3)
-    self.assertAlmostEqual(lk_fast_crv / 38.0, 1.085, places=3)
+    self.assertAlmostEqual(lk_fast_str / 38.0, 0.780, places=3)
+    self.assertAlmostEqual(lk_fast_crv / 38.0, 1.050, places=3)
     # Highway dampening strictly isolated above 18.5 m/s on BOTH CD6 and non-CD6!
     for fp in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_MK14, CAR.FORD_ESCAPE_MK4):
       pm = platform_model_for(fp)
@@ -177,9 +177,9 @@ class TestStratosphereController(unittest.TestCase):
     hi_35, _, _, _ = m_cd6.lookahead_m(15.5, 0.0030)
     hi_65, _, _, _ = m_cd6.lookahead_m(29.0, 0.0030)
     self.assertLessEqual(lo_35, 15.2)
-    self.assertLessEqual(lo_55, 22.0)
+    self.assertLessEqual(lo_55, 21.0)
     self.assertGreaterEqual(hi_35, 20.8)
-    self.assertGreaterEqual(hi_65, 31.5)
+    self.assertGreaterEqual(hi_65, 31.0)
 
     # 2. Dead-straight highway road: FOPDT inverse FF and Smith trim stay strictly 0.0 (no jitter injection)
     v = 28.0
@@ -209,6 +209,44 @@ class TestStratosphereController(unittest.TestCase):
       cc_lo = structs.CarControl.new_message(enabled=True, latActive=True)
       cc_lo.actuators.curvature = 0.0005 * math.sin(2.0 * math.pi * 0.25 * (step * 0.01))
       ctrl.update_angle_strategy(cc_lo.as_reader(), cs_lo, cc_lo.as_reader().actuators)
+    self.assertGreater(ctrl.last_hunt_intensity, 0.5)
+
+  def test_highway_curve_ff_is_lat_accel_bounded_and_straight_weave_never_misfires_ff(self):
+    v = 30.5  # 68 mph
+    # 1. Highway alternating weave (opposite near vs far horizon sign): FOPDT FF must stay strictly 0.0
+    ff_str = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    yr_weave = [
+      (0.00032 if tt < 0.5 else -0.00025) * v
+      for tt in MODEL_T_IDXS
+    ]
+    for _ in range(30):
+      ff_str.update(0.00030, v, yr_weave, 0.43, lane_centering_enabled=True)
+    self.assertEqual(ff_str.last_total_ff, 0.0)
+
+    # 2. Highway curve entry ramp: FOPDT FF stays smoothly bounded below 0.22 m/s^2 (~2.4 /10k @ 68 mph)
+    ff_crv = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    max_ff = 0.0
+    for step in range(80):
+      t = step * 0.01
+      k_now = 0.0014 * min(1.0, (t + 0.20) / 0.6)
+      yr = [0.0014 * min(1.0, (t + 0.20 + tt) / 0.6) * v for tt in MODEL_T_IDXS]
+      ff_crv.update(k_now, v, yr, 0.43, lane_centering_enabled=True)
+      max_ff = max(max_ff, abs(ff_crv.last_total_ff))
+    self.assertGreater(max_ff, 0.00005)
+    self.assertLessEqual(max_ff, 0.22 / (v * v) + 1e-6)
+
+    # 3. Highway 0.18 Hz +/-0.00013 rad/m weave engages speed-scheduled highway damper threshold (0.00011)
+    ctrl = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2, yaw_rates=[0.0] * len(MODEL_T_IDXS), measured_fn=lambda _cs: 0.0)
+    ctrl.autotuner = None
+    cs_hwy = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+    )
+    for step in range(1200):  # 12 s @ 100 Hz, 0.18 Hz +-0.00013 rad/m weave
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc.actuators.curvature = 0.00013 * math.sin(2.0 * math.pi * 0.18 * (step * 0.01))
+      ctrl.update_angle_strategy(cc.as_reader(), cs_hwy, cc.as_reader().actuators)
     self.assertGreater(ctrl.last_hunt_intensity, 0.5)
 
 

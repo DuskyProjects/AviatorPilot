@@ -25,6 +25,9 @@ FOLLOWUP_INFERENCE_INTERVAL_NS = 100_000_000
 FOLLOWUP_WINDOW_NS = 2_000_000_000
 # Retain a cooldown even when processing reaches the result-age budget.
 BUSY_INFERENCE_INTERVAL_NS = MAX_RESULT_AGE_NS * 3 // 2
+# When a STOP sign candidate is actively in view, cap cooldown inside STOP_MAX_AGE_NS (1.5 s)
+# so slower little-core passes (e.g. ~0.65 s on comma four, where 2.5x = 1.625 s) still confirm in time.
+STOP_FOLLOWUP_MAX_INTERVAL_NS = 1_250_000_000
 
 
 def _requested_tasks(params) -> tuple[bool, bool]:
@@ -434,7 +437,12 @@ def main() -> None:
         if processing_ns >= 0:
           # Original Dom processing-cost cooldown: keep slow CPU inference from
           # immediately starting another pass, including after stale rejection.
-          processing_interval_ns = min(BUSY_INFERENCE_INTERVAL_NS, processing_ns * 5 // 2)
+          # When a STOP sign candidate was just seen, cap cooldown inside STOP_MAX_AGE_NS
+          # so the second confirmation frame arrives before the first detection expires.
+          max_interval_ns = (STOP_FOLLOWUP_MAX_INTERVAL_NS
+                             if isinstance(core.stop_detections, (tuple, list)) and core.stop_detections
+                             else BUSY_INFERENCE_INTERVAL_NS)
+          processing_interval_ns = min(max_interval_ns, processing_ns * 5 // 2)
       if params.get_bool('IsMetric') != is_metric:
         continue
       if (observed_pair is None or

@@ -349,8 +349,8 @@ class TestWave2MultiVehicle(unittest.TestCase):
     from openpilot.starpilot.longitudinal.tests.test_force_stop_runtime import DRIVE, Frame as RuntimeFrame
 
     # 1. Smooth handoff on Ford uses camera-to-bumper stop_reserve_m (2.3 m = 1.8 m hood + 0.5 m line)
-    #    + moving preview tracking so front bumper stops cleanly before the stop bar (never inside crosswalk
-    #    and never 6 m early).
+    #    with fixed-world odometry countdown (NOT moving_preview reset) so a hesitating E2E stop-sign
+    #    horizon never pushes the committed stop line back out.
     from openpilot.starpilot.longitudinal.force_stop import SMOOTH_HANDOFF_BUMPER_BACKOFF_M, SMOOTH_HANDOFF_RESERVE_M
     ford_tune = vehicle_tune(str(FORD_CAR.LINCOLN_AVIATOR_MK2))
     self.assertTrue(ford_tune.distance_handoff and ford_tune.smooth_handoff)
@@ -360,9 +360,9 @@ class TestWave2MultiVehicle(unittest.TestCase):
     for tick in range(40):
       plan = fs.step(stop_frame(tick, speed_mps=8.0, horizon_m=27.0, moving_preview=True), ford_tune)
     self.assertTrue(plan.forcing)
-    self.assertAlmostEqual(plan.tracked_distance_m, 27.0)
-    self.assertAlmostEqual(plan.speed_ceiling_mps, math.sqrt(2 * MODEL_APPROACH_DECEL * (27.0 - SMOOTH_HANDOFF_RESERVE_M)), places=5)
-    self.assertAlmostEqual(plan.obstacle_m, 27.0 * 0.93 - SMOOTH_HANDOFF_BUMPER_BACKOFF_M, places=5)
+    self.assertAlmostEqual(plan.tracked_distance_m, 15.0, places=5)
+    self.assertAlmostEqual(plan.speed_ceiling_mps, math.sqrt(2 * MODEL_APPROACH_DECEL * (15.0 - SMOOTH_HANDOFF_RESERVE_M)), places=5)
+    self.assertAlmostEqual(plan.obstacle_m, 15.0 * 0.93 - SMOOTH_HANDOFF_BUMPER_BACKOFF_M, places=5)
     self.assertFalse(plan.should_stop)
 
     # 1b. Terminal smooth_handoff obstacle reaches STOP_RESERVE_M (~0.5 m) while camera is still
@@ -398,19 +398,22 @@ class TestWave2MultiVehicle(unittest.TestCase):
 
     # 2. Sustained close in-lane lead (>= 0.5 s, dRel <= d + 14 m) yields light-only ForceStop to MPC lead0,
     #    while brief flicker (< 0.5 s), distant lead across intersection, and confirmed stop sign do NOT yield.
-    # 2a. Distant lead across intersection (d=27 m, lead=50 m > 27+14=41 m): stays committed!
-    for tick in range(40, 60):
-      plan = fs.step(stop_frame(tick, speed_mps=8.0, horizon_m=27.0, moving_preview=True,
-                                lead_present=True, lead_distance_m=50.0, lead_speed_mps=0.0), ford_tune)
+    # 2a. Distant lead across intersection (d~25 m, lead=50 m > d+14): stays committed!
+    fs_lead = ForceStop()
+    for tick in range(15):
+      fs_lead.step(stop_frame(tick, speed_mps=4.0, horizon_m=27.0), ford_tune)
+    for tick in range(15, 35):
+      plan = fs_lead.step(stop_frame(tick, speed_mps=4.0, horizon_m=27.0,
+                                     lead_present=True, lead_distance_m=50.0, lead_speed_mps=0.0), ford_tune)
     self.assertTrue(plan.forcing)
-    # 2b. Confirmed close stopped lead (dRel=35 m <= 27+14=41 m) for 1 tick: stays committed (flicker safe)
-    plan_1tick = fs.step(stop_frame(60, speed_mps=8.0, horizon_m=27.0, moving_preview=True,
-                                    lead_present=True, lead_distance_m=35.0, lead_speed_mps=0.0), ford_tune)
+    # 2b. Confirmed close stopped lead (dRel=25 m <= d+14) for 1 tick: stays committed (flicker safe)
+    plan_1tick = fs_lead.step(stop_frame(35, speed_mps=4.0, horizon_m=27.0,
+                                         lead_present=True, lead_distance_m=25.0, lead_speed_mps=0.0), ford_tune)
     self.assertTrue(plan_1tick.forcing)
     # 2c. Sustained >= 0.5 s close stopped lead: yields cleanly to radar MPC!
-    for tick in range(61, 72):
-      plan = fs.step(stop_frame(tick, speed_mps=8.0, horizon_m=27.0, moving_preview=True,
-                                lead_present=True, lead_distance_m=35.0, lead_speed_mps=0.0), ford_tune)
+    for tick in range(36, 47):
+      plan = fs_lead.step(stop_frame(tick, speed_mps=4.0, horizon_m=27.0,
+                                     lead_present=True, lead_distance_m=25.0, lead_speed_mps=0.0), ford_tune)
     self.assertFalse(plan.forcing)
     # 2d. Confirmed stop sign NEVER yields to lead appearing!
     fs_sign = ForceStop()
