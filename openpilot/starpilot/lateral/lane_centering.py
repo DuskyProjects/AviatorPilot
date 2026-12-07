@@ -27,6 +27,8 @@ MIN_SPEED = 5.0
 MIN_LANE_PROB = 0.6
 MAX_LANE_STD = 0.3
 MIN_LANE_WIDTH = 2.6
+MIN_NARROW_LANE_WIDTH = 2.15
+NARROW_LANE_MAX_STD = 0.25
 MAX_LANE_WIDTH = 4.8
 MAX_OFFSET = 0.3
 MIN_CENTER_TO_LINE = 1.1
@@ -58,7 +60,7 @@ CURB_BOTH_LINE_ENCROACH_SAME_LINE_M = 1.45
 CURB_ESCAPE_MAX_CURV = 0.0010
 CURB_INWARD_ESCAPE_MAX_STD = 0.45
 CURB_INWARD_ESCAPE_CLEARANCE_M = 1.65
-CURB_SINGLE_OUTWARD_ESCAPE_MAX_STD = 0.35
+CURB_SINGLE_OUTWARD_ESCAPE_MAX_STD = 0.50
 CURB_SINGLE_OUTWARD_ESCAPE_CLEARANCE_M = 1.75
 CURB_SINGLE_OUTWARD_ESCAPE_MAX_CURV = 0.0040
 
@@ -269,9 +271,15 @@ def raw_correction(model: Any, speed_mps: float, offset_m: float, e2e_authority:
       if left is None or right is None:
         return None
       width = right - left
-      if not MIN_LANE_WIDTH <= width <= MAX_LANE_WIDTH:
+      if MIN_LANE_WIDTH <= width <= MAX_LANE_WIDTH:
+        safe_offset = min(MAX_OFFSET, max(0.0, width * 0.5 - MIN_CENTER_TO_LINE))
+      elif (MIN_NARROW_LANE_WIDTH <= width < MIN_LANE_WIDTH and
+            float(stds[1]) <= NARROW_LANE_MAX_STD and float(stds[2]) <= NARROW_LANE_MAX_STD):
+        # High-confidence narrow local lane/curve (Route 29 Seg 18/20): center cleanly with zero offset
+        # instead of dropping LaneCentering completely and drifting onto a painted boundary.
+        safe_offset = 0.0
+      else:
         return None
-      safe_offset = min(MAX_OFFSET, max(0.0, width * 0.5 - MIN_CENTER_TO_LINE))
       target_y = (left + right) * 0.5 + clip_scalar(offset, -safe_offset, safe_offset)
     else:
       std_path = _path_xy(model.position.x, model.position.yStd) if _paths is None else _paths[3]

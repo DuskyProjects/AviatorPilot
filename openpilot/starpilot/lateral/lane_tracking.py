@@ -85,20 +85,23 @@ class SingleLineTracker:
         if any(line is None for line in lines):
           raise ValueError
         valid_lines = [line for line in lines if line is not None]
+        narrow_ok = float(stds[1]) <= 0.25 and float(stds[2]) <= 0.25
+        min_w = 2.15 if narrow_ok else 2.6
         samples = (lookahead * 0.25, lookahead * 0.5, lookahead)
         widths = []
         for distance in samples:
           left, right = (self._at(line, distance) for line in lines)
-          if left is None or right is None or not 2.6 <= right - left <= 4.8:
+          if left is None or right is None or not min_w <= right - left <= 4.8:
             raise ValueError
           slope = sum(float(np.interp(distance, x, np.gradient(y, x))) for x, y in valid_lines) * 0.5
           widths.append((right - left) / math.hypot(1.0, slope))
         if not all(math.isfinite(value) for value in widths):
           raise ValueError
         width = sorted(widths)[1]
-        if not 2.6 <= width <= 4.8:
+        if not min_w <= width <= 4.8:
           raise ValueError
-        self.width, self.width_at, self.width_travel = width, self.clock, self.travel
+        if width >= 2.6:
+          self.width, self.width_at, self.width_travel = width, self.clock, self.travel
         self._clear_line()
         left, right = valid_lines
         shared = (left[0] >= right[0][0]) & (left[0] <= right[0][-1])

@@ -21,8 +21,10 @@ CRUISE_RELEASE_JERK = 1.05
 ROUGH_DC_TAU_S = 1.5
 ROUGH_EMA_TAU_S = 2.5
 ROUGH_SAMPLE_CLAMP = 1.20
-ROUGH_THRESH_LO = 0.38
-ROUGH_THRESH_HI = 0.85
+# Calibrated for Mean Absolute Deviation (MAD ~ 0.80 * az_std): ignores smooth roads (<0.32 std) &
+# single potholes/joints, while engaging smooth coasting & curve softening on sustained rough pavement (0.48-0.85 std).
+ROUGH_THRESH_LO = 0.26
+ROUGH_THRESH_HI = 0.62
 ROUGH_CURVE_REDUCTION_MAX = 0.18
 ROUGH_COAST_START_FRAC = 0.35
 ROUGH_COAST_MAX_DECEL = 0.30
@@ -75,10 +77,11 @@ class CurveSpeed:
 
   def update(self, model, roll):
     target = 0.0
+    eff_limit = self.max_lat_accel * (1.0 - ROUGH_CURVE_REDUCTION_MAX * self.roughness_fraction)
     for t, v, yaw_rate in zip(model.position.t, model.velocity.x, model.orientationRate.z, strict=False):
       # lat_accel = v * yaw_rate - ACCELERATION_DUE_TO_GRAVITY * (roll + predicted_roll)
       lat_accel = v * yaw_rate - ACCELERATION_DUE_TO_GRAVITY * roll
-      if t < LOOKAHEAD_TIME and abs(lat_accel) >= self.max_lat_accel:
+      if t < LOOKAHEAD_TIME and abs(lat_accel) >= eff_limit:
         target = -MAX_ACCEL_OFFSET
         break
     max_step = MAX_OFFSET_JERK * self.dt

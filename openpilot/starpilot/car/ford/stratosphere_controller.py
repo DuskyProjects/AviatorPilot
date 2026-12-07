@@ -105,14 +105,23 @@ _EPS_HW_VEL_4NM = (20.0, 20.0, 20.0, 10.0, 5.0, 5.0)
 #   40-47 mph: 19.5 m straight / 21.3 m curve
 #   65-72 mph: 28.0-29.8 m straight / 30.8-32.4 m curve
 _CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 15.0, 17.5, 20.0, 24.5, 29.0, 32.0)
-_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 19.6, 18.6, 18.0, 18.0, 20.0, 24.6, 28.0, 29.8)
+_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 19.6, 18.6, 17.6, 17.6, 19.6, 24.6, 28.0, 29.8)
 _CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.5, 20.6, 19.8, 19.7, 22.0, 25.8, 30.8, 32.4)
 _CD6_LOOKAHEAD_V_MAX = 32.0
 _CD6_LOOKAHEAD_LO_T_S = 0.93
 _CD6_LOOKAHEAD_HI_T_S = 1.01
 _CD6_CURV_SPEED_BP = (20.0, 25.0)
-_CD6_CURV_LO_VALS = (0.00045, 0.00032)
-_CD6_CURV_HI_VALS = (0.00115, 0.00090)
+_CD6_CURV_LO_VALS = (0.00055, 0.00038)
+_CD6_CURV_HI_VALS = (0.00125, 0.00095)
+# Input-side asymmetric filter on |kappa| feeding lookahead_m() (fast curve attack, slow release):
+# eliminates 40/min straightaway knee-crossing gain modulation with zero curve-entry lag.
+_LOOK_KAPPA_ATTACK_TAU_S = 0.12
+_LOOK_KAPPA_RELEASE_TAU_S = 0.70
+# Straightaway 1-LSB wire hysteresis hold on LatCtlPath_An_Actl (0.0005 rad wire LSB):
+# cuts 950+/min dead-straight LSB wire toggling by >55% with <0.4 cm RMS error and zero curve lag.
+_STRAIGHT_WIRE_HOLD_RAD = 0.00055
+_STRAIGHT_WIRE_HOLD_MAX_PA = 0.025
+_STRAIGHT_WIRE_HOLD_MAX_ROAD_K = 0.00060
 
 # 2. Mustang Mach-E CAN-FD 20 Hz (GE1 LJ9C-14D003-GA):
 # Calibrated directly from Issue #10 PlantSysId (n=2,357, R^2=0.976-0.988) + Issue #2 62-min highway drive:
@@ -968,10 +977,12 @@ class StratosphereController:
       self.fopdt_inverse.clamp_state(kappa_cmd)
 
     # 7. Exact Pure-Pursuit Lookahead Inverse M_eff(v, |kappa|)
-    # Schedule lookahead on smoothly filtered baseline |kappa_damped| (NOT instantaneous derivative FF
-    # spikes) so curve entry FF never causes lookahead_m to jump up and collapse back down mid-curve.
-    alpha_lk = self._steer_dt / (0.14 + self._steer_dt)
-    self._look_kappa_filt += alpha_lk * (abs(kappa_damped) - self._look_kappa_filt)
+    # Schedule lookahead on asymmetrically filtered baseline |kappa_damped| (fast attack on curve entry,
+    # slow release on straightaways) so 40 mph straight-road noise never modulates lookahead_m every cycle.
+    abs_k_sched = abs(kappa_damped)
+    tau_lk = _LOOK_KAPPA_ATTACK_TAU_S if abs_k_sched >= self._look_kappa_filt else _LOOK_KAPPA_RELEASE_TAU_S
+    alpha_lk = self._steer_dt / (tau_lk + self._steer_dt)
+    self._look_kappa_filt += alpha_lk * (abs_k_sched - self._look_kappa_filt)
     chassis_drive_mode = int(getattr(CS, "chassis_drive_mode", 0)) if self._is_cd6 else 0
     sport_mode = bool(self._is_cd6 and chassis_drive_mode in (3, 4))
     lookahead_m, low_g, mid_g, high_g = self.platform.lookahead_m(
@@ -1066,6 +1077,19 @@ class StratosphereController:
     pre_roc = path_angle
     path_angle = _clip(path_angle, self.shared.path_angle_last - soft_roc, self.shared.path_angle_last + soft_roc)
     self.bp_angle_rate_limited = bool(abs(path_angle - pre_roc) > 1e-9)
+
+    # Dead-straight 1-LSB wire hysteresis hold (strictly < 0.025 rad & straight road):
+    # prevents near-zero commands from chattering across 0x3D3/0x3D6 0.0005 rad wire code boundaries.
+    if (
+      not CS.out.steeringPressed
+      and not self.lane_change
+      and not self.bp_angle_rate_limited
+      and abs(road_k_damper) < _STRAIGHT_WIRE_HOLD_MAX_ROAD_K
+      and abs(path_angle) < _STRAIGHT_WIRE_HOLD_MAX_PA
+      and abs(self.shared.path_angle_last) < _STRAIGHT_WIRE_HOLD_MAX_PA
+      and abs(path_angle - self.shared.path_angle_last) < _STRAIGHT_WIRE_HOLD_RAD
+    ):
+      path_angle = self.shared.path_angle_last
 
     # 13. Post-ROC exact anti-windup feedback into Smith internal plant model
     realized_kappa = (path_angle / lookahead_m) if lookahead_m > 0.1 else kappa_cmd

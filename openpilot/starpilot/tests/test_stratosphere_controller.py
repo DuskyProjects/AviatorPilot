@@ -179,12 +179,12 @@ class TestStratosphereController(unittest.TestCase):
     hi_35, _, _, _ = m_cd6.lookahead_m(15.5, 0.0030)
     hi_65, _, _, _ = m_cd6.lookahead_m(29.0, 0.0030)
     self.assertGreaterEqual(lo_10, 19.5)
-    self.assertAlmostEqual(lo_35, 18.00, delta=0.25)
+    self.assertAlmostEqual(lo_35, 17.60, delta=0.25)
     self.assertAlmostEqual(lo_55, 24.60, delta=0.25)
     self.assertAlmostEqual(hi_35, 19.78, delta=0.25)
     self.assertAlmostEqual(hi_65, 30.80, delta=0.25)
     # Smooth straight->curve transition at suburban speed (matches measured M_plant curve/straight split)
-    self.assertLess(hi_35 - lo_35, 2.0)
+    self.assertLess(hi_35 - lo_35, 2.4)
 
     # 2. Dead-straight highway road: FOPDT inverse FF and Smith trim stay strictly 0.0 (no jitter injection)
     v = 28.0
@@ -453,6 +453,44 @@ class TestStratosphereController(unittest.TestCase):
     res_rel = ctrl.update_angle_strategy(cc_rel.as_reader(), cs_rel, cc_rel.as_reader().actuators)
     self.assertLessEqual(res_rel.path_angle, 0.0)
     self.assertGreater(ctrl._post_override_fade_s, 0.45)
+
+  def test_straightaway_asymmetric_schedule_and_wire_lsb_hold(self):
+    """Route 29 regression: fast curve-attack / slow release on |kappa| schedule + 1-LSB straight wire hold."""
+    v = 18.0  # 40 mph
+    ctrl = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2, yaw_rates=[0.0] * len(MODEL_T_IDXS), measured_fn=lambda _cs: 0.0)
+    ctrl.autotuner = None
+    cs = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+    )
+    # 1. Dead-straight tiny sub-1-LSB chatter (0.00002 /m -> ~0.00035 rad < 0.00055 rad) holds steady (zero LSB toggling)
+    cc0 = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc0.actuators.curvature = 0.0
+    ctrl.update_angle_strategy(cc0.as_reader(), cs, cc0.as_reader().actuators)
+    cc_tiny = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_tiny.actuators.curvature = 0.00002
+    res_tiny = ctrl.update_angle_strategy(cc_tiny.as_reader(), cs, cc_tiny.as_reader().actuators)
+    self.assertEqual(res_tiny.path_angle, 0.0)
+
+    # Genuine >= 1-LSB correction (0.00020 /m -> ~0.0035 rad) passes through immediately
+    cc_real = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_real.actuators.curvature = 0.00020
+    res_real = ctrl.update_angle_strategy(cc_real.as_reader(), cs, cc_real.as_reader().actuators)
+    self.assertGreater(res_real.path_angle, 0.002)
+
+    # 2. Asymmetric |kappa| schedule filter: fast attack (15 ticks @ 100 Hz = 0.15 s -> >65% of curve step)
+    #    vs slow release (15 ticks back to 0 -> retains >70% of schedule level, avoiding cycle-to-cycle gain bounce)
+    ctrl.reset_control_state()
+    cc_crv = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_crv.actuators.curvature = 0.0020
+    for _ in range(15):
+      ctrl.update_angle_strategy(cc_crv.as_reader(), cs, cc_crv.as_reader().actuators)
+    peak_sched = ctrl._look_kappa_filt
+    self.assertGreater(peak_sched, 0.0012)
+    for _ in range(15):
+      ctrl.update_angle_strategy(cc0.as_reader(), cs, cc0.as_reader().actuators)
+    self.assertGreater(ctrl._look_kappa_filt, peak_sched * 0.72)
 
 
 if __name__ == "__main__":

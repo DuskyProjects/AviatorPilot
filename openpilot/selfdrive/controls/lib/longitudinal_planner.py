@@ -607,10 +607,7 @@ class LongitudinalPlanner:
       cs.canValid and not cs.canTimeout and not cs.gasPressed and not cs.brakePressed and math.isfinite(roll) and
       all(fresh_service(sm, name, drive_id, sample_now_ns) for name in ('modelV2', 'vehicleParameters'))
     )
-    if curve_slowdown_eligible and e2e_active and curve.effective_mps is None:
-      curve_offset = self.curve_speed.update(sm['modelV2'], roll)
-      self.curve_speed.cruise_cap = None
-    elif curve_slowdown_eligible and not e2e_active and curve.effective_mps is None:
+    if curve_slowdown_eligible and curve.effective_mps is None:
       vert_accel = None
       if fresh_service(sm, 'deviceMotion', drive_id, sample_now_ns):
         try:
@@ -622,6 +619,10 @@ class LongitudinalPlanner:
         except (AttributeError, KeyError, TypeError, ValueError):
           vert_accel = None
       self.curve_speed.observe_vertical_accel(vert_accel)
+    if curve_slowdown_eligible and e2e_active and curve.effective_mps is None:
+      curve_offset = self.curve_speed.update(sm['modelV2'], roll)
+      self.curve_speed.cruise_cap = None
+    elif curve_slowdown_eligible and not e2e_active and curve.effective_mps is None:
       self.curve_speed.accel_offset = 0.0
       cruise_curve_cap = self.curve_speed.cruise_accel_cap(sm['modelV2'], roll, v_ego, self.a_cruise)
       if cruise_curve_cap is not None and cruise_curve_cap < self.a_cruise:
@@ -661,7 +662,12 @@ class LongitudinalPlanner:
       personality_model = output_a_target_e2e + scale * (boosted_model - output_a_target_e2e)
       encouraged_model = max(personality_model, encouraged_model)
     manual_model = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
-    output_a_target_e2e = output_a_target_e2e + curve_offset if curve_offset < 0.0 else max(manual_model, encouraged_model)
+    if curve_offset < 0.0:
+      # Taper E2E curve offset to 0 once E2E is already braking firmly (prevents double-stacking -0.5 on -1.5 m/s^2).
+      e2e_curve_scale = float(np.interp(output_a_target_e2e, [-1.2, -0.4], [0.0, 1.0]))
+      output_a_target_e2e = output_a_target_e2e + curve_offset * e2e_curve_scale
+    else:
+      output_a_target_e2e = max(manual_model, encouraged_model)
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]

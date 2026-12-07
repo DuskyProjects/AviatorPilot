@@ -1531,3 +1531,36 @@ class TestUniversalCurbGuard(unittest.TestCase):
       ctrl_nar.update(observation(m_n, base_curvature=0.0, measured_curvature=0.0,
                                   speed_mps=15.0, model_sample_id=tick + 1, elapsed_seconds=0.05))
     self.assertIsNone(ctrl_nar._edge_side)
+
+  def test_high_confidence_narrow_lane_centers_with_zero_offset_and_rejects_noisy_narrow(self):
+    # Route 29 Seg 18 & Seg 20 regression: high-confidence narrow lane (w=2.31 m, std<=0.25)
+    # must stay qualified and center cleanly with zero offset instead of dropping to unqualified_model!
+    m_nar = model(left=-1.01, right=1.30, prob=0.90, std=0.08)
+    ctrl_0 = LaneCenteringController()
+    ctrl_off = LaneCenteringController()
+    for tick in range(25):
+      r0 = ctrl_0.update(observation(m_nar, base_curvature=0.0014, measured_curvature=0.0014,
+                                     speed_mps=17.0, model_sample_id=tick + 1, elapsed_seconds=0.05))
+      roff = ctrl_off.update(observation(m_nar, base_curvature=0.0014, measured_curvature=0.0014,
+                                         speed_mps=17.0, model_sample_id=tick + 1, elapsed_seconds=0.05,
+                                         settings=LaneCenteringSettings(True, offset_m=-0.25, e2e_authority=0.0)))
+    self.assertEqual(r0.reason, "qualified")
+    self.assertGreater(r0.correction, 0.0)
+    self.assertAlmostEqual(roff.correction, r0.correction, places=9)
+    self.assertIsNone(ctrl_0._tracker.width)  # narrow lane never shrinks cached single-line width
+
+    # Noisy narrow lane (std=0.28 > 0.25) or ultra-narrow (<2.15 m) still refused cleanly
+    self.assertIsNone(raw_correction(model(left=-1.01, right=1.30, prob=0.90, std=0.28), 17.0, 0.0, 0.0))
+    self.assertIsNone(raw_correction(model(left=-0.95, right=1.00, prob=0.95, std=0.05), 17.0, 0.0, 0.0))
+
+    # Route 29 Seg 7: single-line gentle left bend (-1.4/km) with ly=-1.04 and re=+2.38 (std=0.47, margin=1.91 m >= 1.75 m)
+    ctrl_s7 = LaneCenteringController()
+    for tick in range(15):
+      ms7 = single(missing_right=True, line=-1.04, edge=2.38)
+      ms7.roadEdgeStds = [0.60, 0.47]
+      rs7 = ctrl_s7.update(observation(
+        ms7.as_reader(), base_curvature=-0.0014, measured_curvature=-0.0012,
+        speed_mps=14.0, lateral_delay_s=0.38,
+        model_sample_id=1_000_000_000 + tick * 50_000_000, elapsed_seconds=0.05,
+      ))
+    self.assertGreater(rs7.correction, 0.0)

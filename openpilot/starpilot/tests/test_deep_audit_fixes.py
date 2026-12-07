@@ -134,9 +134,9 @@ class TestDeepAuditBatchA(unittest.TestCase):
     self.assertEqual(cs_r.roughness_fraction, 0.0)
     self.assertIsNone(cs_r.cruise_accel_cap(make_m(18.0, 0.0002), 0.0, 18.0, 0.0))
 
-    # Sustained severe washboard/broken pavement (0.85 m/s^2 alternating vertical accel for 8 s)
+    # Sustained rough pavement (0.50 m/s^2 MAD, matching Route 29 p95 az_std ~ 0.62 m/s^2)
     for i in range(160):
-      cs_r.observe_vertical_accel(9.81 + (0.90 if i % 2 == 0 else -0.90))
+      cs_r.observe_vertical_accel(9.81 + (0.50 if i % 2 == 0 else -0.50))
     self.assertGreater(cs_r.roughness_fraction, 0.45)
     cap_rough_str = None
     for _ in range(15):
@@ -144,10 +144,12 @@ class TestDeepAuditBatchA(unittest.TestCase):
     assert cap_rough_str is not None
     self.assertLess(cap_rough_str, -0.05)
     self.assertGreaterEqual(cap_rough_str, -0.31)
+    # E2E CurveSpeed.update() also responds earlier to rough curves
+    self.assertLess(cs_r.update(make_m(18.0, 0.0055), 0.0), 0.0)
     # Low speed (< 11 m/s) straight rough road never coasts/stalls
     cs_r_lo = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
     for i in range(160):
-      cs_r_lo.observe_vertical_accel(9.81 + (0.90 if i % 2 == 0 else -0.90))
+      cs_r_lo.observe_vertical_accel(9.81 + (0.50 if i % 2 == 0 else -0.50))
     self.assertIsNone(cs_r_lo.cruise_accel_cap(make_m(9.0, 0.0002), 0.0, 9.0, 0.0))
 
   def test_ford_ice_second_gear_takeoff_unblocked_and_non_ford_unchanged(self):
