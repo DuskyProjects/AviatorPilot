@@ -131,7 +131,7 @@ SPECS: dict[str, ParamSpec] = {
     ui_min=0.5,
     ui_max=3.0,
     auto_min=1.20,        # 80% floor (never starve highway/curve centering into right-drift or corner cutting)
-    auto_max=1.95,        # 130% ceiling
+    auto_max=1.725,       # 115% ceiling (prevents Issue #10 130% post-curve curb pull on fast CAN-FD racks)
     step=0.015,           # exact 1% step grid anchored at 0.0 (feature_settings_owner.py)
     max_update=0.075,     # max 5% step per event
     min_duration_s=6.0,
@@ -198,6 +198,7 @@ OSC_MIN_MEAS_RATIO = 0.96          # require AC RMS(meas) >= 0.96 * AC RMS(cmd) 
 OSC_MIN_ERR_RMS = 0.00010          # require sustained oscillatory residual energy (>= 0.10/km), not calm 0.07/km tracking
 OSC_MIN_ERR_RATIO = 0.48           # require AC residual >= 48% of AC measured motion (r <= ~0.88); never fire on r=0.92-0.96 tracking
 _LEGACY_HIGH_DAMPENING_MIN = 0.50  # allow smooth upward recovery for devices stranded at old 0.50x auto_min
+_LEGACY_LANE_STRENGTH_MAX = 1.95   # allow smooth downward recovery for devices auto-pushed up to old 130% auto_max
 
 # Lateral lane-position ping-pong & persistent drift detector (LaneCenteringStrength)
 LANE_MIN_VEGO_MPS = 13.5           # ~30 mph minimum for clean lane-position tuning
@@ -530,9 +531,15 @@ class AviatorAngleAutoTuner:
       and delta < 0.0
       and (eff_max + 1e-6) < current <= (spec.auto_max + 1e-6)
     )
+    # Allow devices previously auto-boosted into (115%, 130%] to step smoothly back down on lane ping-pong.
+    recovering_legacy_lane_hi = (
+      key == KEY_LANE_STRENGTH
+      and delta < 0.0
+      and (eff_max + 1e-6) < current <= (_LEGACY_LANE_STRENGTH_MAX + 1e-6)
+    )
     if (
       (current < spec.auto_min - 1e-6 and not recovering_legacy_damp)
-      or (current > eff_max + 1e-6 and not recovering_legacy_low_hi)
+      or (current > eff_max + 1e-6 and not recovering_legacy_low_hi and not recovering_legacy_lane_hi)
     ):
       # User manually pushed slider outside the conservative auto-tune envelope; respect it.
       return False
@@ -541,7 +548,7 @@ class AviatorAngleAutoTuner:
     if recovering_legacy_damp:
       # Walk smoothly upward (+0.01..0.03/step) back into [0.75, 1.15] instead of staying stranded at 0.50x.
       candidate = snap_to_step(min(spec.auto_min, current + bounded_delta), spec, clamp_auto=False)
-    elif recovering_legacy_low_hi:
+    elif recovering_legacy_low_hi or recovering_legacy_lane_hi:
       candidate = snap_to_step(max(eff_max, current + bounded_delta), spec, clamp_auto=False)
     else:
       candidate = snap_to_step(min(eff_max, current + bounded_delta), spec, clamp_auto=True)
@@ -835,7 +842,7 @@ class AviatorAngleAutoTuner:
       self._lane_drift_side = 0
       return
 
-    if not self._lane_osc_reversals and abs(lane_error_m) >= LANE_DRIFT_ERR_M:
+    if not self._lane_osc_reversals and self._t >= self._osc_up_block_until and abs(lane_error_m) >= LANE_DRIFT_ERR_M:
       side = 1 if lane_error_m > 0.0 else -1
       if self._lane_drift_side == side:
         self._lane_drift_s += dt

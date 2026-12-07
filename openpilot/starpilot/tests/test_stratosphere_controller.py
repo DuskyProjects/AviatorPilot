@@ -169,8 +169,9 @@ class TestStratosphereController(unittest.TestCase):
     self.assertAlmostEqual(seen[-1], 0.15, places=3)
 
   def test_straightaway_pingpong_calming_preserves_curve_authority(self):
-    # 1. CD6 lookahead closely matches physical ~20 m slow-speed floor and smooth straight-to-curve
-    #    progression (no 35% gain cliff at curve entry and no slow-speed understeer).
+    # 1. CD6 lookahead closely matches physical ~19.5-20 m low-speed floor, Route 27 calibrated
+    #    18.5-19.6 m 30-45 mph straightaway plant (eliminating +16% 40 mph ping-pong overgain),
+    #    and smooth straight-to-curve progression into 28.0-30.8 m highway speed.
     m_cd6 = platform_model_for(CAR.LINCOLN_AVIATOR_MK2)
     lo_10, _, _, _ = m_cd6.lookahead_m(4.5, 0.0010)
     lo_35, _, _, _ = m_cd6.lookahead_m(15.5, 0.0001)
@@ -178,12 +179,12 @@ class TestStratosphereController(unittest.TestCase):
     hi_35, _, _, _ = m_cd6.lookahead_m(15.5, 0.0030)
     hi_65, _, _, _ = m_cd6.lookahead_m(29.0, 0.0030)
     self.assertGreaterEqual(lo_10, 19.5)
-    self.assertAlmostEqual(lo_35, 20.68, delta=0.25)
-    self.assertAlmostEqual(lo_55, 25.00, delta=0.25)
-    self.assertGreaterEqual(hi_35, 20.8)
+    self.assertAlmostEqual(lo_35, 18.56, delta=0.25)
+    self.assertAlmostEqual(lo_55, 24.60, delta=0.25)
+    self.assertAlmostEqual(hi_35, 20.10, delta=0.25)
     self.assertAlmostEqual(hi_65, 30.80, delta=0.25)
-    # No sharp straight->curve cliff at suburban speed (prevents oversteer -> LC ping-pong)
-    self.assertLess(hi_35 - lo_35, 1.0)
+    # Smooth straight->curve transition at suburban speed (matches measured M_plant curve/straight split)
+    self.assertLess(hi_35 - lo_35, 1.8)
 
     # 2. Dead-straight highway road: FOPDT inverse FF and Smith trim stay strictly 0.0 (no jitter injection)
     v = 28.0
@@ -371,6 +372,69 @@ class TestStratosphereController(unittest.TestCase):
         fired = True
         break
     self.assertTrue(fired, "CAN-FD straightaway attenuation backstop failed to pulse Mode 0")
+
+  def test_mache_curve_exit_never_pulls_opposite_and_override_release_fades_ff(self):
+    """Issues #9 & #10 regression: fast CAN-FD Mach-E rack never kicks opposite on curve exit or release."""
+    from openpilot.starpilot.car.ford.aviator_nextgen_control import CANFD_SUV_PLANT_CONFIG
+    from openpilot.starpilot.car.ford.stratosphere_controller import MODEL_CANFD_MACHE_20HZ
+
+    # 1. Mach-E LJ9C-14D003-GA PlantSysId calibrated rack & inverse bounds
+    self.assertLessEqual(CANFD_SUV_PLANT_CONFIG.dead_time_s[0], 0.14)
+    self.assertLessEqual(CANFD_SUV_PLANT_CONFIG.tau_s[0], 0.11)
+    self.assertLessEqual(MODEL_CANFD_MACHE_20HZ.inv_entry_scale, 0.50)
+    self.assertLessEqual(MODEL_CANFD_MACHE_20HZ.inv_exit_scale, 0.25)
+
+    # 2. Curve exit (both left & right curves unwinding toward straight at 25 mph):
+    #    kappa_ref + FF MUST NEVER cross zero into the opposite direction (no pull into curb)!
+    v = 11.2  # 25 mph
+    for sign in (-1.0, 1.0):
+      ff = ExactFopdtInverseFF(dt=0.05, model=MODEL_CANFD_MACHE_20HZ)
+      # Steady mid-curve at sign * 0.0060 /m
+      yr_hold = [sign * 0.0060 * v] * len(MODEL_T_IDXS)
+      for _ in range(10):
+        ff.update(sign * 0.0060, v, yr_hold, 0.29, lane_centering_enabled=True)
+      # Abrupt curve exit where horizon decays to 0.0001 -> 0.0 while k_now is still sign * 0.0030..0.0006
+      for step in range(12):
+        k_now = sign * max(0.0004, 0.0060 - 0.0005 * step)
+        yr_exit = [sign * max(0.0, abs(k_now) - 0.015 * tt) * v for tt in MODEL_T_IDXS]
+        out = ff.update(k_now, v, yr_exit, 0.29, lane_centering_enabled=True)
+        # Never crosses zero opposite to k_now!
+        self.assertGreaterEqual(sign * out, -1e-9, f"Opposite pull on curve exit sign={sign} step={step}: out={out}")
+
+    # 3. Mid-curve manual assist & release (Issue #10 exact scenario):
+    #    Driver helps car through left curve (steeringPressed=True) then releases near exit ->
+    #    post-override FF soft-fade prevents instant opposite-sign curb pull!
+    ctrl = _make_ctrl(CAR.FORD_MUSTANG_MACH_E_MK1, delay=0.29, pinion=True, measured_fn=lambda _cs: -0.0040)
+    ctrl.autotuner = None
+    ctrl.inputs.model.orientationRate.z = [-0.0055 * v] * len(MODEL_T_IDXS)
+    for _ in range(10):  # 0.5 s helping left curve
+      cs_help = SimpleNamespace(
+        out=structs.CarState.new_message(
+          vEgo=v, vEgoRaw=v, yawRate=0.0050 * v, steeringAngleDeg=55.0,
+          steeringTorque=2.5, steeringPressed=True, canValid=True,
+        ).as_reader(),
+        eps_current_amps=10.0, eps_module_stat=2, eps_voltage_v=14.1,
+        lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=3, chassis_drive_mode=0,
+      )
+      cc_help = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc_help.actuators.curvature = -0.0055
+      ctrl.update_angle_strategy(cc_help.as_reader(), cs_help, cc_help.as_reader().actuators)
+
+    # Driver releases wheel as curve begins to unwind: path_angle must stay <= 0.0 (never yank right into curb!)
+    ctrl.inputs.model.orientationRate.z = [max(-0.0040, -0.0040 + 0.012 * tt) * v if (-0.0040 + 0.012 * tt) < 0.0 else 0.0 for tt in MODEL_T_IDXS]
+    cs_rel = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=v, vEgoRaw=v, yawRate=0.0040 * v, steeringAngleDeg=40.0,
+        steeringTorque=0.1, steeringPressed=False, canValid=True,
+      ).as_reader(),
+      eps_current_amps=6.0, eps_module_stat=2, eps_voltage_v=14.1,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    cc_rel = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_rel.actuators.curvature = -0.0035
+    res_rel = ctrl.update_angle_strategy(cc_rel.as_reader(), cs_rel, cc_rel.as_reader().actuators)
+    self.assertLessEqual(res_rel.path_angle, 0.0)
+    self.assertGreater(ctrl._post_override_fade_s, 0.45)
 
 
 if __name__ == "__main__":

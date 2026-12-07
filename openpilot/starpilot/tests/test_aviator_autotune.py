@@ -659,6 +659,50 @@ class AviatorAutoTuneTest(unittest.TestCase):
     self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 1.0)
     self.assertLessEqual(SPECS[KEY_HIGH_DAMPENING].auto_max, 1.05)
 
+  def test_lane_strength_115_cap_legacy_130_walkdown_and_osc_up_block(self):
+    # Issue #10 regression: auto-tune caps LaneCenteringStrength at 115% (1.725), walks legacy
+    # 130% (1.95) devices smoothly down on ping-pong, and blocks upward drift during osc cooldown.
+    self.assertAlmostEqual(SPECS[KEY_LANE_STRENGTH].auto_max, 1.725, places=4)
+
+    # 1. At 115% (1.725), persistent drift cannot push LaneCenteringStrength any higher
+    tuner_cap = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.725})
+    for _ in range(900):
+      tuner_cap.observe(
+        dt=0.01, lat_active=True, v_ego=25.0, a_ego=0.0, kappa_cmd=0.0002, measured_curvature=0.0002,
+        lateral_delay_s=0.35, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=0.22,
+      )
+    self.assertEqual(tuner_cap.get_targets()[KEY_LANE_STRENGTH], 1.725)
+
+    # 2. Legacy device stranded at 130% (1.95) walks smoothly downward on lane ping-pong
+    tuner_leg = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.95})
+    for i in range(900):
+      t = i * 0.01
+      tuner_leg.observe(
+        dt=0.01, lat_active=True, v_ego=24.0, a_ego=0.0, kappa_cmd=0.0002, measured_curvature=0.0002,
+        lateral_delay_s=0.35, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=0.18 * math.sin(2.0 * math.pi * 0.35 * t),
+      )
+    self.assertEqual(tuner_leg.get_targets()[KEY_LANE_STRENGTH], 1.875)
+    self.assertEqual(tuner_leg.get_last_reason(KEY_LANE_STRENGTH), "lane_pingpong")
+
+    # 3. During post-oscillation cooldown (_osc_up_block_until), persistent drift does NOT push strength up
+    tuner_blk = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.50})
+    tuner_blk._osc_up_block_until = 100.0
+    for _ in range(900):
+      tuner_blk.observe(
+        dt=0.01, lat_active=True, v_ego=25.0, a_ego=0.0, kappa_cmd=0.0002, measured_curvature=0.0002,
+        lateral_delay_s=0.35, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=0.22,
+      )
+    self.assertEqual(tuner_blk.get_targets()[KEY_LANE_STRENGTH], 1.50)
+
 
 if __name__ == "__main__":
   unittest.main()

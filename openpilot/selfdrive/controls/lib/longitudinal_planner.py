@@ -78,9 +78,9 @@ _A_TOTAL_MAX_BP = [20., 40.]
 _TAKEOFF_TOTAL_BP = [0., 5., 10., 20., 40.]
 _TAKEOFF_TOTAL_MAX = [3.5, 3.5, 3.5, 1.7, 3.2]
 
-def get_max_accel(v_ego, faster_takeoffs=False, takeoff_max=TAKEOFF_ACCEL_MAX):
+def get_max_accel(v_ego, faster_takeoffs=False, takeoff_max=TAKEOFF_ACCEL_MAX, *, takeoff_bp=(5., 10.)):
   max_accel = np.interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS)
-  return np.interp(v_ego, [5., 10.], [takeoff_max, max_accel]) if faster_takeoffs else max_accel
+  return np.interp(v_ego, takeoff_bp, [takeoff_max, max_accel]) if faster_takeoffs else max_accel
 
 def get_coast_accel(pitch):
   return np.sin(pitch) * -5.65 - 0.3  # fitted from data using xx/projects/allow_throttle/compute_coast_accel.py
@@ -90,9 +90,9 @@ def get_cruise_accel(e2e, v_cruise, v_ego, a_cruise_prev, angle_steers, CP, dt, 
                      base_brake_floor: float = A_CRUISE_MIN, selected_acceleration_max: float | None = None, faster_takeoffs: bool = False,
                      *, a_target_prev: float | None = None, ease_slc_braking: bool = False,
                      speed_step: bool = False, downhill_error: float | None = None, gentle_settle: bool = False,
-                     takeoff_max: float = TAKEOFF_ACCEL_MAX):
+                     takeoff_max: float = TAKEOFF_ACCEL_MAX, takeoff_bp: tuple[float, float] = (5., 10.)):
   ceiling = takeoff_max if faster_takeoffs else min(ACCEL_MAX, takeoff_max)
-  max_accel = ceiling if e2e else min(ceiling, get_max_accel(v_ego, faster_takeoffs, takeoff_max=takeoff_max))
+  max_accel = ceiling if e2e else min(ceiling, get_max_accel(v_ego, faster_takeoffs, takeoff_max=takeoff_max, takeoff_bp=takeoff_bp))
   if selected_acceleration_max is not None and not e2e:
     max_accel = selected_acceleration_max
   if profile is not None:
@@ -230,10 +230,12 @@ class LongitudinalPlanner:
     faster_takeoffs = bool(faster_lead_takeoff and not model_y_no_lead_takeoff and not model_y_turn_takeoff)
     v_ego = sm['carState'].vEgo
     accel_ceiling = (ACCEL_MAX if self.ford_ice_accel_cap else TAKEOFF_ACCEL_MAX) if faster_takeoffs else ACCEL_MAX
-    if self.ford_ice_accel_cap and v_ego < 12.0:
-      # Progressive 1st/2nd-gear launch ceiling for Ford ICE transmissions: eliminates violent
-      # +2.0-2.4 m/s^2 0-10 mph takeoff surges while keeping brisk suburban/highway acceleration.
-      ford_launch_cap = float(np.interp(max(0.0, v_ego), [0.0, 2.5, 5.0, 9.0, 12.0], [1.05, 1.25, 1.45, 1.70, ACCEL_MAX]))
+    ford_takeoff_bp = (8.0, 11.5) if (self.ford_ice_accel_cap and faster_takeoffs) else (5., 10.)
+    if self.ford_ice_accel_cap and v_ego < 6.2:
+      # Progressive 1st-gear launch ceiling for Ford ICE transmissions: eliminates violent
+      # +2.0-2.4 m/s^2 0-10 mph takeoff surges while releasing full ACCEL_MAX (2.0 m/s^2) as
+      # 2nd gear engages (~13.5 mph) so launches keep up cleanly with traffic.
+      ford_launch_cap = float(np.interp(max(0.0, v_ego), [0.0, 2.5, 4.5, 6.2], [1.08, 1.32, 1.75, ACCEL_MAX]))
       accel_ceiling = min(accel_ceiling, ford_launch_cap)
     if self.max_accel_override is not None:
       accel_ceiling = min(accel_ceiling, self.max_accel_override)
@@ -578,7 +580,7 @@ class LongitudinalPlanner:
                                      a_target_prev=self.output_a_target,
                                      ease_slc_braking=v_cruise == ceiling.effective_mps and not relevant_lead, speed_step=speed_step,
                                      downhill_error=downhill_error, gentle_settle=gentle_settle,
-                                     takeoff_max=accel_ceiling)
+                                     takeoff_max=accel_ceiling, takeoff_bp=ford_takeoff_bp)
     if self.button_cruise is not None:
       button_target = self.button_cruise.sample(
         sm, now_ns=sample_now_ns, drive_id=drive_id, target_speed=v_cruise,
@@ -609,6 +611,17 @@ class LongitudinalPlanner:
       curve_offset = self.curve_speed.update(sm['modelV2'], roll)
       self.curve_speed.cruise_cap = None
     elif curve_slowdown_eligible and not e2e_active and curve.effective_mps is None:
+      vert_accel = None
+      if fresh_service(sm, 'deviceMotion', drive_id, sample_now_ns):
+        try:
+          acc_dev = sm['deviceMotion'].accelerationDevice
+          if getattr(acc_dev, 'valid', False):
+            z_val = float(acc_dev.z)
+            if math.isfinite(z_val):
+              vert_accel = z_val
+        except (AttributeError, KeyError, TypeError, ValueError):
+          vert_accel = None
+      self.curve_speed.observe_vertical_accel(vert_accel)
       self.curve_speed.accel_offset = 0.0
       cruise_curve_cap = self.curve_speed.cruise_accel_cap(sm['modelV2'], roll, v_ego, self.a_cruise)
       if cruise_curve_cap is not None and cruise_curve_cap < self.a_cruise:
@@ -749,7 +762,8 @@ class LongitudinalPlanner:
       stopped_gap_trim_m=stopped_gap_trim_m)
     if faster_lead_takeoff:
       # Dom takeoff bypasses the standstill cruise slew, never its final bounds.
-      takeoff_max = accel_ceiling if sm['selfdriveState'].experimentalMode else get_max_accel(v_ego, faster_takeoffs, takeoff_max=accel_ceiling)
+      takeoff_max = accel_ceiling if sm['selfdriveState'].experimentalMode else get_max_accel(
+        v_ego, faster_takeoffs, takeoff_max=accel_ceiling, takeoff_bp=ford_takeoff_bp)
       if selected_acceleration is not None and not sm['selfdriveState'].experimentalMode:
         takeoff_max = selected_acceleration
       if cruise_profile is not None:

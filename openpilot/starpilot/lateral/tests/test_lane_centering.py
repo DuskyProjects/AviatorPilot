@@ -1415,3 +1415,119 @@ class TestUniversalCurbGuard(unittest.TestCase):
       )
       ctrl.update(obs)
     self.assertGreater(ctrl._pingpong_intensity, 0.70)
+
+  def test_single_line_curve_escapes_prevent_line_crossing_and_preserve_sharp_curb_veto(self):
+    # 1. Route 27 Seg 34: 39 mph right bend (+1.4/km), car drifting over left yellow line (-0.95 m)
+    #    with clear right edge (+2.27 m, std=0.25 m). Rightward correction HELPS the curve (inward) -> MUST apply!
+    ctrl_in = LaneCenteringController()
+    for tick in range(15):
+      m = single(missing_right=True, line=-0.95, edge=2.27)
+      m.roadEdgeStds = [0.60, 0.25]
+      res_in = ctrl_in.update(observation(
+        m.as_reader(), base_curvature=0.0014, measured_curvature=0.0012,
+        speed_mps=17.5, lateral_delay_s=0.38,
+        model_sample_id=1_000_000_000 + tick * 50_000_000, elapsed_seconds=0.05,
+      ))
+    self.assertGreater(res_in.correction, 0.0)
+
+    # 2. Route 27 Seg 38: 37 mph left bend (-3.0/km), car cutting inside left yellow line (-0.91 m)
+    #    with high-confidence clear right edge (+2.15 m, std=0.22 m -> 1.93 m margin >= 1.75 m) -> MUST apply!
+    ctrl_out = LaneCenteringController()
+    for tick in range(15):
+      m = single(missing_right=True, line=-0.91, edge=2.15)
+      m.roadEdgeStds = [0.60, 0.22]
+      res_out = ctrl_out.update(observation(
+        m.as_reader(), base_curvature=-0.0030, measured_curvature=-0.0026,
+        speed_mps=16.5, lateral_delay_s=0.38,
+        model_sample_id=1_000_000_000 + tick * 50_000_000, elapsed_seconds=0.05,
+      ))
+    self.assertGreater(res_out.correction, 0.0)
+
+  def test_pingpong_damper_survives_brief_single_line_flickers_at_40mph(self):
+    # Route 27 Seg 45: 40 mph (17.9 m/s) 0.24 Hz ping-pong where worn/dashed right line drops out
+    # for 0.6 s every 2.0 s (~30% single-line frames). Damper must hold reversals and ramp above 0.60!
+    ctrl = LaneCenteringController(highway_center_damping=0.45)
+    for step in range(1600):  # 16 s @ 100 Hz
+      t = step * 0.01
+      off = 0.14 * math.sin(2.0 * math.pi * 0.24 * t)
+      base_k = 0.0005 * math.sin(2.0 * math.pi * 0.24 * t)
+      m = model(left=-1.80 + off, right=1.80 + off)
+      if (t % 2.0) < 0.6:
+        m.laneLineProbs = [0.0, 0.90, 0.20, 0.0]
+        m.init('roadEdges', 2)
+        for edge, y in zip(m.roadEdges, (-4.5, 3.0), strict=True):
+          edge.x = XS
+          edge.y = [y] * len(XS)
+        m.roadEdgeStds = [0.15, 0.15]
+      obs = observation(
+        m, model_sample_id=step // 5,
+        base_curvature=base_k, measured_curvature=base_k,
+        speed_mps=17.9, lateral_delay_s=0.40,
+      )
+      ctrl.update(obs)
+    self.assertGreater(ctrl._pingpong_intensity, 0.60)
+
+  def test_missing_lane_lines_road_edge_side_hold_lhd_rhd_and_safety_vetoes(self):
+    def make_edges_model(*, left_e, right_e, probs=(0.0, 0.9, 0.9, 0.0), edge_stds=(0.25, 0.25)):
+      m = model(left=-1.8, right=1.8)
+      m.laneLineProbs = list(probs)
+      m.init('roadEdges', 2)
+      for edge, y in zip(m.roadEdges, (left_e, right_e), strict=True):
+        edge.x = XS
+        edge.y = [y] * len(XS)
+      m.roadEdgeStds = list(edge_stds)
+      return m
+
+    # 1. LHD (right road edge at +1.85 m) AND RHD / multi-lane left lane (left road edge at -1.85 m):
+    #    memorize side while markings visible, gently nudge back to memorized side when markings vanish!
+    for side, near_l, near_r, drift_l, drift_r, exp_sign in (
+      ("LHD_right", -5.2, 1.85, -4.6, 2.50, +1.0),
+      ("RHD_left", -1.85, 5.2, -2.50, 4.6, -1.0),
+    ):
+      with self.subTest(side=side):
+        ctrl = LaneCenteringController()
+        for tick in range(20):
+          m_vis = make_edges_model(left_e=near_l, right_e=near_r)
+          ctrl.update(observation(m_vis, base_curvature=0.0, measured_curvature=0.0,
+                                  speed_mps=17.0, model_sample_id=tick + 1, elapsed_seconds=0.05))
+        # Markings disappear and car drifts toward center of road
+        res_drift = None
+        for tick in range(20, 40):
+          m_miss = make_edges_model(left_e=drift_l, right_e=drift_r, probs=(0.0, 0.05, 0.05, 0.0))
+          res_drift = ctrl.update(observation(m_miss, base_curvature=0.0, measured_curvature=0.0,
+                                              speed_mps=17.0, model_sample_id=tick + 1, elapsed_seconds=0.05))
+        assert res_drift is not None
+        self.assertEqual(res_drift.reason, "qualified")
+        self.assertGreater(exp_sign * res_drift.correction, 0.00005)
+        self.assertLessEqual(abs(res_drift.correction), 0.00050 + 1e-9)
+
+        # Turn signal clears edge memory immediately (driver intentionally changing lane / turning)
+        res_sig = ctrl.update(observation(
+          make_edges_model(left_e=drift_l, right_e=drift_r, probs=(0.0, 0.05, 0.05, 0.0)),
+          base_curvature=0.0, measured_curvature=0.0, speed_mps=17.0,
+          turn_signal_active=True, model_sample_id=41, elapsed_seconds=0.05,
+        ))
+        self.assertEqual(res_sig.reason, "signal_release")
+        self.assertIsNone(ctrl._edge_side)
+
+    # 2. Unmarked 2-lane road cold acquisition: holds steady side after 1.5 s, rejects narrow < 4.6 m roads & jumps
+    ctrl_unm = LaneCenteringController()
+    for tick in range(40):  # 2.0 s steady on right side of 7.0 m unmarked road
+      m_u = make_edges_model(left_e=-5.2, right_e=1.85, probs=(0.0, 0.05, 0.05, 0.0))
+      ctrl_unm.update(observation(m_u, base_curvature=0.0, measured_curvature=0.0,
+                                  speed_mps=16.0, model_sample_id=tick + 1, elapsed_seconds=0.05))
+    self.assertEqual(ctrl_unm._edge_side, 1)
+    # Sudden 1.6 m road-edge jump (intersection/driveway) clears memory cleanly!
+    m_jump = make_edges_model(left_e=-5.2, right_e=3.50, probs=(0.0, 0.05, 0.05, 0.0))
+    res_jump = ctrl_unm.update(observation(m_jump, base_curvature=0.0, measured_curvature=0.0,
+                                           speed_mps=16.0, model_sample_id=41, elapsed_seconds=0.05))
+    self.assertEqual(res_jump.reason, "unqualified_model")
+    self.assertIsNone(ctrl_unm._edge_side)
+
+    # Narrow 3.8 m single-track road never acquires road-edge side-hold
+    ctrl_nar = LaneCenteringController()
+    for tick in range(50):
+      m_n = make_edges_model(left_e=-2.0, right_e=1.80, probs=(0.0, 0.05, 0.05, 0.0))
+      ctrl_nar.update(observation(m_n, base_curvature=0.0, measured_curvature=0.0,
+                                  speed_mps=15.0, model_sample_id=tick + 1, elapsed_seconds=0.05))
+    self.assertIsNone(ctrl_nar._edge_side)

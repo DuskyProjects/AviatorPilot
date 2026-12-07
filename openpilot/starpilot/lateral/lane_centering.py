@@ -56,6 +56,28 @@ CURB_VISIBLE_LINE_SAFE_M = 1.25
 CURB_BOTH_LINE_ENCROACH_MIN_EDGE_M = 2.25
 CURB_BOTH_LINE_ENCROACH_SAME_LINE_M = 1.45
 CURB_ESCAPE_MAX_CURV = 0.0010
+CURB_INWARD_ESCAPE_MAX_STD = 0.45
+CURB_INWARD_ESCAPE_CLEARANCE_M = 1.65
+CURB_SINGLE_OUTWARD_ESCAPE_MAX_STD = 0.35
+CURB_SINGLE_OUTWARD_ESCAPE_CLEARANCE_M = 1.75
+CURB_SINGLE_OUTWARD_ESCAPE_MAX_CURV = 0.0040
+
+# Memorized road-edge side-hold when painted lane markings disappear (LHD + RHD universal).
+# Memorizes whichever road edge the car was riding alongside while lane markings were visible
+# (or during steady positioning on one side of a 2-lane unmarked road) and applies a gentle,
+# bounded bias only if the car drifts toward the middle/oncoming side after markings vanish.
+EDGE_HOLD_MEM_MAX_STD = 0.55
+EDGE_HOLD_ACTIVE_MAX_STD = 0.85
+EDGE_HOLD_MIN_SPACING_M = 1.35
+EDGE_HOLD_MAX_MEM_SPACING_M = 2.65
+EDGE_HOLD_MAX_AGE_S = 30.0
+EDGE_HOLD_MAX_DIST_M = 500.0
+EDGE_HOLD_DEADBAND_M = 0.25
+EDGE_HOLD_MAX_CORRECTION = 0.00050
+EDGE_HOLD_MAX_BASE_CURV = 0.0045
+EDGE_HOLD_MIN_ROAD_WIDTH_M = 4.6
+EDGE_HOLD_MAX_JUMP_M = 1.20
+EDGE_HOLD_UNMARKED_ACQUIRE_S = 1.5
 
 # Reversal-gated straightaway 0.20 Hz ping-pong damper (universal across all brands).
 # Zero effect on curves or one-sided steady road-crown/drift recoveries (0 reversals -> 0 damping);
@@ -67,6 +89,7 @@ PINGPONG_CLEAR_CURV = 0.00042
 PINGPONG_INSTANT_CLEAR_CURV = 0.00095
 PINGPONG_BASE_DC_TAU_S = 2.5
 PINGPONG_CURVE_CLEAR_S = 0.35
+PINGPONG_SINGLE_LINE_GRACE_S = 1.5
 PINGPONG_ERR_THRESH_M = 0.08
 PINGPONG_DC_TAU_S = 8.0
 PINGPONG_WINDOW_S = 14.0
@@ -347,6 +370,13 @@ def _limit_curb_push(model: Any, base: float, correction: float, speed: float, s
           if opp_near is not None and (-sign) * opp_near < CURB_VISIBLE_LINE_SAFE_M:
             if abs(base) < CURB_ESCAPE_MAX_CURV:
               return correction
+            if (correction * base > 0.0 and edge_std <= CURB_INWARD_ESCAPE_MAX_STD and
+                (min_edge_gap - edge_std) >= CURB_INWARD_ESCAPE_CLEARANCE_M):
+              return correction
+            if (single_side is not None and edge_std <= CURB_SINGLE_OUTWARD_ESCAPE_MAX_STD and
+                (min_edge_gap - edge_std) >= CURB_SINGLE_OUTWARD_ESCAPE_CLEARANCE_M and
+                abs(base) <= CURB_SINGLE_OUTWARD_ESCAPE_MAX_CURV):
+              return correction
             if single_side is None and min_edge_gap >= CURB_BOTH_LINE_ENCROACH_MIN_EDGE_M:
               same_prob = _finite_number(model.laneLineProbs[same_idx])
               same_path = _path(model.laneLines[same_idx]) if (same_prob is not None and same_prob >= MIN_LANE_PROB) else None
@@ -408,7 +438,27 @@ class LaneCenteringController:
     self._pingpong_last_flip_t = -1e9
     self._pingpong_reversals: deque[float] = deque(maxlen=16)
     self._pingpong_curve_s = 0.0
+    self._pingpong_single_s = 0.0
     self._pingpong_intensity = 0.0
+    self._edge_side: int | None = None
+    self._edge_spacing = 0.0
+    self._edge_last_dist: float | None = None
+    self._edge_mem_clock = 0.0
+    self._edge_mem_travel = 0.0
+    self._edge_travel = 0.0
+    self._edge_unmarked_side: int | None = None
+    self._edge_unmarked_s = 0.0
+    self._edge_unmarked_spacing = 0.0
+
+  def _clear_edge_memory(self) -> None:
+    self._edge_side = None
+    self._edge_spacing = 0.0
+    self._edge_last_dist = None
+    self._edge_mem_clock = 0.0
+    self._edge_mem_travel = 0.0
+    self._edge_unmarked_side = None
+    self._edge_unmarked_s = 0.0
+    self._edge_unmarked_spacing = 0.0
 
   def reset(self) -> None:
     self._correction = 0.0
@@ -424,7 +474,154 @@ class LaneCenteringController:
     self._pingpong_last_flip_t = -1e9
     self._pingpong_reversals.clear()
     self._pingpong_curve_s = 0.0
+    self._pingpong_single_s = 0.0
     self._pingpong_intensity = 0.0
+    self._edge_travel = 0.0
+    self._clear_edge_memory()
+
+  @staticmethod
+  def _sample_road_edges(model: Any, lookahead: float) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
+    """Return ((near_dist, look_dist, std) or None) for left (0) and right (1) road edges."""
+    out: list[tuple[float, float, float] | None] = [None, None]
+    try:
+      edges = model.roadEdges
+      stds = model.roadEdgeStds
+      if len(edges) < 2 or len(stds) < 2:
+        return None, None
+      model_path = _path(model.position)
+      for idx in (0, 1):
+        estd = _finite_number(stds[idx])
+        if estd is None or estd < 0.0 or estd > EDGE_HOLD_ACTIVE_MAX_STD:
+          continue
+        epath = _path(edges[idx])
+        if epath is None:
+          continue
+        near_x = max(0.0, float(epath[0][0]))
+        ey_near = _at(epath, near_x)
+        ey_mid = _at(epath, lookahead * 0.5)
+        ey_look = _at(epath, lookahead)
+        if ey_near is None or ey_mid is None or ey_look is None:
+          continue
+        py_near = (_at(model_path, near_x) if model_path is not None else 0.0) or 0.0
+        py_look = (_at(model_path, lookahead) if model_path is not None else 0.0) or 0.0
+        sign = -1.0 if idx == 0 else 1.0
+        d_near = sign * (ey_near - py_near)
+        d_look = sign * (ey_look - py_look)
+        if d_near > 0.2 and d_look > 0.2:
+          out[idx] = (d_near, d_look, estd)
+    except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+      return None, None
+    return out[0], out[1]
+
+  @staticmethod
+  def _both_lines_missing(model: Any) -> bool:
+    """True only when model carries valid laneLineProbs/Stds and NEITHER painted line qualifies."""
+    try:
+      probs = model.laneLineProbs
+      stds = model.laneLineStds
+      if len(probs) < 3 or len(stds) < 3:
+        return False
+      for i in (1, 2):
+        prob = _finite_number(probs[i])
+        std = _finite_number(stds[i])
+        if prob is None or std is None or not 0.0 <= prob <= 1.0 or std < 0.0:
+          return False
+        if prob >= MIN_LANE_PROB and std <= MAX_LANE_STD:
+          return False
+      return True
+    except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+      return False
+
+  def _observe_road_edge_memory(self, model: Any, base: float, speed: float, dt: float, *, has_lines: bool) -> None:
+    if abs(base) >= EDGE_HOLD_MAX_BASE_CURV:
+      self._edge_unmarked_s = 0.0
+      return
+    lookahead = clip_scalar(speed, 8.0, 35.0)
+    left_e, right_e = self._sample_road_edges(model, lookahead)
+    if left_e is not None and right_e is not None and (left_e[0] + right_e[0]) < EDGE_HOLD_MIN_ROAD_WIDTH_M:
+      if not has_lines:
+        self._edge_unmarked_s = 0.0
+      return
+
+    candidates = []
+    for side, info in ((0, left_e), (1, right_e)):
+      if info is not None and info[2] <= EDGE_HOLD_MEM_MAX_STD and EDGE_HOLD_MIN_SPACING_M <= info[0] <= EDGE_HOLD_MAX_MEM_SPACING_M:
+        candidates.append((info[0], side, info[1]))
+    if not candidates:
+      if not has_lines:
+        self._edge_unmarked_s = 0.0
+      return
+    candidates.sort(key=lambda item: item[0])
+    d_near, side, _ = candidates[0]
+    other = right_e if side == 0 else left_e
+
+    if has_lines:
+      self._edge_unmarked_s = 0.0
+      clamped = clip_scalar(d_near, 1.45, 2.50)
+      if self._edge_side == side:
+        alpha = dt / (1.5 + dt)
+        self._edge_spacing += alpha * (clamped - self._edge_spacing)
+      else:
+        self._edge_side = side
+        self._edge_spacing = clamped
+      self._edge_last_dist = d_near
+      self._edge_mem_clock = self._position_clock
+      self._edge_mem_travel = self._edge_travel
+    elif (self._edge_side is None and abs(base) < 0.0020 and d_near <= 2.45 and
+          other is not None and other[0] >= 3.2 and 5.0 <= (d_near + other[0]) <= 11.0):
+      # Unmarked 2-lane road: acquire whichever side the car is steadily positioned on (LHD + RHD safe).
+      if self._edge_unmarked_side == side:
+        self._edge_unmarked_s += dt
+        alpha = dt / (1.0 + dt)
+        self._edge_unmarked_spacing += alpha * (clip_scalar(d_near, 1.45, 2.40) - self._edge_unmarked_spacing)
+      else:
+        self._edge_unmarked_side = side
+        self._edge_unmarked_s = dt
+        self._edge_unmarked_spacing = clip_scalar(d_near, 1.45, 2.40)
+      if self._edge_unmarked_s >= EDGE_HOLD_UNMARKED_ACQUIRE_S:
+        self._edge_side = side
+        self._edge_spacing = self._edge_unmarked_spacing
+        self._edge_last_dist = d_near
+        self._edge_mem_clock = self._position_clock
+        self._edge_mem_travel = self._edge_travel
+
+  def _road_edge_side_hold_target(self, model: Any, base: float, speed: float, authority: float) -> float | None:
+    if self._edge_side is None or abs(base) >= EDGE_HOLD_MAX_BASE_CURV:
+      return None
+    if ((self._position_clock - self._edge_mem_clock) > EDGE_HOLD_MAX_AGE_S or
+        (self._edge_travel - self._edge_mem_travel) > EDGE_HOLD_MAX_DIST_M):
+      self._clear_edge_memory()
+      return None
+    lookahead = clip_scalar(speed, 8.0, 35.0)
+    left_e, right_e = self._sample_road_edges(model, lookahead)
+    info = left_e if self._edge_side == 0 else right_e
+    other = right_e if self._edge_side == 0 else left_e
+    if info is None:
+      return None
+    d_near, d_look, _ = info
+    if other is not None and (d_near + other[0]) < EDGE_HOLD_MIN_ROAD_WIDTH_M:
+      return None
+    if self._edge_last_dist is not None and abs(d_near - self._edge_last_dist) > EDGE_HOLD_MAX_JUMP_M:
+      self._clear_edge_memory()
+      return None
+    self._edge_last_dist = d_near
+
+    # Positive sign = push toward right edge (idx=1); negative = push toward left edge (idx=0).
+    toward_edge_sign = 1.0 if self._edge_side == 1 else -1.0
+    drift_center = d_look - self._edge_spacing
+    too_close = max(EDGE_HOLD_MIN_SPACING_M, self._edge_spacing - 0.35) - d_look
+    if drift_center > EDGE_HOLD_DEADBAND_M:
+      err = toward_edge_sign * (drift_center - EDGE_HOLD_DEADBAND_M)
+    elif too_close > 0.0:
+      err = -toward_edge_sign * too_close
+    else:
+      return 0.0
+    break_in = clip_scalar((abs(err) - E2E_BREAK_IN_START) / (E2E_BREAK_IN_FULL - E2E_BREAK_IN_START), 0.0, 1.0)
+    err *= 1.0 - clip_scalar(authority, 0.0, 1.0) * break_in
+    curv = 2.0 * err / (lookahead * lookahead)
+    if not math.isfinite(curv):
+      return None
+    return clip_scalar(curv * 0.30, -EDGE_HOLD_MAX_CORRECTION, EDGE_HOLD_MAX_CORRECTION)
 
   def _update_pingpong_intensity(self, position_error: float, speed: float, base: float, dt: float) -> float:
     """Track genuine multi-reversal straightaway sway; 0.0 on curves & one-sided drift."""
@@ -581,8 +778,10 @@ class LaneCenteringController:
       return self._result(base, "invalid_model")
     if settings.pause_on_signal and observation.turn_signal_active:
       self._tracker.reset()
+      self._clear_edge_memory()
       return self._fade(base, dt, "signal_release")
     self._position_clock += dt
+    self._edge_travel += speed * dt
     # Filtering runs per control tick, including repeated model samples.
     geometry = _reader_geometry_key(observation.model)
     cache_key = (observation.model_sample_id, geometry)
@@ -601,7 +800,26 @@ class LaneCenteringController:
     raw = None if tracked.blocked else raw_correction(observation.model, speed, offset, authority,
                                                      _paths=paths, _single_target=tracked.y)
     if raw is None or not math.isfinite(raw):
+      if self._both_lines_missing(observation.model) and not observation.turn_signal_active:
+        self._observe_road_edge_memory(observation.model, base, speed, dt, has_lines=False)
+        edge_target = self._road_edge_side_hold_target(observation.model, base, speed, authority)
+        if edge_target is not None:
+          self._position_trim = 0.0
+          self._position_age = 0.0
+          self._pingpong_side = 0
+          self._pingpong_reversals.clear()
+          self._pingpong_single_s = 0.0
+          self._pingpong_intensity = 0.0
+          curb_allowed = _limit_curb_push(observation.model, base, edge_target, speed, None)
+          curb_limited = curb_allowed != edge_target and edge_target != 0.0
+          edge_target = curb_allowed
+          step = (edge_target - self._correction) * (1.0 - math.exp(-dt / ACQUIRE_TAU))
+          max_step = MAX_CORRECTION_JERK * dt / speed / speed
+          self._correction += clip_scalar(step, -max_step, max_step)
+          self._correction = clip_scalar(self._correction, -EDGE_HOLD_MAX_CORRECTION, EDGE_HOLD_MAX_CORRECTION)
+          return self._result(base, "clearance_limited" if curb_limited else "qualified")
       return self._fade(base, dt, "unqualified_model")
+    self._observe_road_edge_memory(observation.model, base, speed, dt, has_lines=True)
     target = clip_scalar(raw, -0.004, 0.004) * 0.30
     if strength != 1.0:
       target = clip_scalar(target * strength, -MAX_CORRECTION, MAX_CORRECTION)
@@ -631,15 +849,24 @@ class LaneCenteringController:
           tracking_error = ((clip_scalar(measured, min(delayed), max(delayed)) - measured) * speed * speed
                             if delayed is not None else None)
           if self._tracker.side is None:
+            self._pingpong_single_s = 0.0
             hunt = self._update_pingpong_intensity(position_error, speed, base, dt)
           else:
+            # Hold straightaway ping-pong history across brief (<1.5 s) single-line flickers (Route 27 Seg 45)
+            # so dashed/worn local markings never reset the 40 mph oscillation damper mid-weave.
+            self._pingpong_single_s += dt
+            while self._pingpong_reversals and (self._position_clock - self._pingpong_reversals[0]) > PINGPONG_WINDOW_S:
+              self._pingpong_reversals.popleft()
             if self._pingpong_intensity > 0.0:
               self._pingpong_intensity *= math.exp(-dt / max(PINGPONG_DECAY_TAU_S, 1e-3))
               if self._pingpong_intensity < 1e-4:
                 self._pingpong_intensity = 0.0
-            self._pingpong_side = 0
-            self._pingpong_reversals.clear()
-            hunt = 0.0
+            if self._pingpong_single_s > PINGPONG_SINGLE_LINE_GRACE_S:
+              self._pingpong_side = 0
+              self._pingpong_reversals.clear()
+              hunt = 0.0
+            else:
+              hunt = self._pingpong_intensity
           if (hunt <= 0.2 and self._position_age >= POSITION_ACQUIRE_SECONDS and tracking_error is not None and
               (error * tracking_error <= 0. or abs(tracking_error) <= POSITION_TRACKING_ERROR)):
             limit = MAX_CORRECTION * speed * speed

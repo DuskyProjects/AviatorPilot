@@ -12,12 +12,21 @@ MAX_OFFSET_JERK = 0.5
 LOOKAHEAD_TIME = 6.0
 CRUISE_LOOKAHEAD_TIME = 5.0
 CRUISE_MAX_CURVATURE = 0.08
-CRUISE_MIN_SPEED = 7.5
-CRUISE_MIN_DIST_M = 24.0
-CRUISE_COAST_MAX = 0.42
-CRUISE_MAX_BRAKE = 1.05
-CRUISE_BRAKE_JERK = 0.65
-CRUISE_RELEASE_JERK = 0.85
+CRUISE_MIN_SPEED = 5.5
+CRUISE_MIN_DIST_M = 14.0
+CRUISE_COAST_MAX = 0.50
+CRUISE_MAX_BRAKE = 1.45
+CRUISE_BRAKE_JERK = 1.05
+CRUISE_RELEASE_JERK = 1.05
+ROUGH_DC_TAU_S = 1.5
+ROUGH_EMA_TAU_S = 2.5
+ROUGH_SAMPLE_CLAMP = 1.20
+ROUGH_THRESH_LO = 0.38
+ROUGH_THRESH_HI = 0.85
+ROUGH_CURVE_REDUCTION_MAX = 0.18
+ROUGH_COAST_START_FRAC = 0.35
+ROUGH_COAST_MAX_DECEL = 0.30
+ROUGH_COAST_MIN_SPEED = 11.0
 
 
 def lat_accel_limit_for_mass(mass_kg: float) -> float:
@@ -33,10 +42,36 @@ class CurveSpeed:
     self.max_lat_accel = float(max_lat_accel) if np.isfinite(max_lat_accel) and max_lat_accel > 0.5 else MAX_LAT_ACCEL
     self.accel_offset = 0.0
     self.cruise_cap: float | None = None
+    self._az_dc: float | None = None
+    self.roughness_ema = 0.0
 
   def reset(self):
     self.accel_offset = 0.0
     self.cruise_cap = None
+    self._az_dc = None
+    self.roughness_ema = 0.0
+
+  def observe_vertical_accel(self, az_mps2: float | None) -> float:
+    """Track sustained road roughness via high-pass vertical accel EMA (rejects single joints & grade)."""
+    if az_mps2 is None or not np.isfinite(az_mps2):
+      self.roughness_ema *= math.exp(-self.dt / max(ROUGH_EMA_TAU_S, 1e-3))
+      if self.roughness_ema < 1e-4:
+        self.roughness_ema = 0.0
+      return self.roughness_ema
+    val = float(az_mps2)
+    if self._az_dc is None:
+      self._az_dc = val
+      return self.roughness_ema
+    alpha_dc = self.dt / (ROUGH_DC_TAU_S + self.dt)
+    self._az_dc += alpha_dc * (val - self._az_dc)
+    dev = min(abs(val - self._az_dc), ROUGH_SAMPLE_CLAMP)
+    alpha_ema = self.dt / (ROUGH_EMA_TAU_S + self.dt)
+    self.roughness_ema += alpha_ema * (dev - self.roughness_ema)
+    return self.roughness_ema
+
+  @property
+  def roughness_fraction(self) -> float:
+    return float(np.clip((self.roughness_ema - ROUGH_THRESH_LO) / (ROUGH_THRESH_HI - ROUGH_THRESH_LO), 0.0, 1.0))
 
   def update(self, model, roll):
     target = 0.0
@@ -64,6 +99,8 @@ class CurveSpeed:
       return None
 
     limit = self.max_lat_accel
+    rough_frac = self.roughness_fraction
+    eff_limit = limit * (1.0 - ROUGH_CURVE_REDUCTION_MAX * rough_frac)
     raw_cap: float | None = None
     consec_lift = 0
     consec_coast = 0
@@ -89,13 +126,13 @@ class CurveSpeed:
       lat_mod = abs(v * yaw_rate - g_roll)
       lat_demand = max(lat_ego, lat_mod)
 
-      # Twisty suburban/backroad curves (>= 3.8 /km) feel sharper than banked highway sweepers (<= 2.0 /km):
-      # scale comfort thresholds gently tighter on high-curvature roads while keeping normal bends coast-only
-      # and highway sweepers completely untouched.
-      tight_blend = float(np.clip((curv - 0.0020) / (0.0038 - 0.0020), 0.0, 1.0))
-      lift_lat = (0.76 - 0.06 * tight_blend) * limit    # 1.48 hwy -> 1.37 tight on 2300 kg SUV
-      coast_lat = (0.88 - 0.08 * tight_blend) * limit   # 1.72 hwy -> 1.56 tight on 2300 kg SUV
-      brake_lat = (1.18 - 0.10 * tight_blend) * limit   # 2.30 hwy -> 2.11 tight on 2300 kg SUV
+      # Twisty suburban/backroad curves (>= 2.8 /km) feel sharper than banked highway sweepers (<= 1.6 /km):
+      # midpoint calibration (Route 25 + Route 27 Seg 43) gives noticeable smooth slowdown on curves and
+      # rough pavement while remaining 2-5 mph gentler than the earlier aggressive profile.
+      tight_blend = float(np.clip((curv - 0.0016) / (0.0028 - 0.0016), 0.0, 1.0))
+      lift_lat = (0.69 - 0.09 * tight_blend) * eff_limit    # 1.35 hwy -> 1.17 tight on 2300 kg SUV
+      coast_lat = (0.80 - 0.12 * tight_blend) * eff_limit   # 1.56 hwy -> 1.33 tight on 2300 kg SUV
+      brake_lat = (1.02 - 0.14 * tight_blend) * eff_limit   # 1.99 hwy -> 1.72 tight on 2300 kg SUV
 
       if lat_demand >= lift_lat:
         consec_lift += 1
@@ -118,9 +155,9 @@ class CurveSpeed:
       if lat_demand >= brake_lat and curv > 1e-4:
         consec_brake += 1
         if consec_brake >= 2:
-          # Target comfortable cornering speed (0.92 * brake_lat) over >= 24 m horizon so braking
+          # Target comfortable cornering speed (0.84 * brake_lat) over >= 14 m horizon so braking
           # shaves excess overspeed smoothly without stabbing mid-corner brakes.
-          v_safe = math.sqrt((0.92 * brake_lat) / curv)
+          v_safe = math.sqrt((0.84 * brake_lat) / curv)
           if v_ego > v_safe:
             need = (v_safe * v_safe - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
             best_brake_need = min(best_brake_need, need)
@@ -128,14 +165,22 @@ class CurveSpeed:
         consec_brake = 0
 
     if best_brake_need < -CRUISE_COAST_MAX:
-      # Extreme / sharp curve: smooth progressive braking up to -CRUISE_MAX_BRAKE (-1.05 m/s^2)
+      # Extreme / sharp curve: smooth progressive braking up to -CRUISE_MAX_BRAKE (-1.45 m/s^2)
       raw_cap = float(np.clip(best_brake_need, -CRUISE_MAX_BRAKE, -CRUISE_COAST_MAX))
     elif best_coast_need < -0.05 or best_brake_need < -0.05:
-      # Harsher curve: lift throttle and coast smoothly (down to -CRUISE_COAST_MAX = -0.42 m/s^2)
+      # Harsher curve: lift throttle and coast smoothly (down to -CRUISE_COAST_MAX = -0.50 m/s^2)
       raw_cap = float(np.clip(min(best_coast_need, best_brake_need), -CRUISE_COAST_MAX, 0.0))
     elif best_lift_excess > 0.0:
       # Moderate curve approaching comfort limit: taper positive acceleration smoothly down to 0.0 (coast)
       raw_cap = float(0.25 * (1.0 - best_lift_excess))
+
+    # Sustained severe road roughness (> 0.54 m/s^2 vertical EMA, single joints/potholes rejected):
+    # apply gentle coast-only cap (<= -0.30 m/s^2 above 25 mph) so rough surfaces ease off smoothly
+    # across passive, CCD, and air suspensions without ever applying friction brakes on straights.
+    if rough_frac > ROUGH_COAST_START_FRAC and v_ego >= ROUGH_COAST_MIN_SPEED:
+      rough_coast_f = float(np.clip((rough_frac - ROUGH_COAST_START_FRAC) / (1.0 - ROUGH_COAST_START_FRAC), 0.0, 1.0))
+      rough_cap = -ROUGH_COAST_MAX_DECEL * rough_coast_f
+      raw_cap = rough_cap if raw_cap is None else min(raw_cap, rough_cap)
 
     if raw_cap is None:
       if self.cruise_cap is None:

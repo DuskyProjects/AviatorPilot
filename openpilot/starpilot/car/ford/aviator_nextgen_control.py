@@ -217,24 +217,26 @@ CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
 )
 
 # 20 Hz CAN-FD unibody SUVs (Mustang Mach-E, Escape MK4.5):
-# Quicker unibody rack dynamics with robust Smith Predictor curve tracking, differential curve preview,
-# dead-straight 0.20 Hz anti-hunt damping, and c3 strictly disabled for CAN-FD 0x3D6 Panda compliance.
+# Issue #10 Mach-E LJ9C-14D003-GA PlantSysId (n=1105, R^2=0.9691) proved CAN-FD SUV REPS has a
+# fast rack (bestL=80 ms, bestTau=60 ms, effectiveDelay ~0.05 s vs lagd 0.29 s); calibrate crisp
+# FOPDT dynamics and calm Smith/preview gains to eliminate sharp-turn oversteer (120% -> ~100%)
+# and straightaway weave while keeping c3 strictly disabled for CAN-FD 0x3D6 Panda compliance.
 CANFD_SUV_PLANT_CONFIG = AviatorPlantConfig(
   speed_bp_mps=(6.0, 10.0, 15.0, 22.0, 30.0),
-  dead_time_s=(0.21, 0.20, 0.19, 0.19, 0.18),
-  tau_s=(0.17, 0.16, 0.16, 0.17, 0.18),
-  lagd_blend=0.45,
-  lagd_max_dev_s=0.10,
-  smith_kp=0.18,
-  smith_ki=0.60,
-  smith_tau_r=0.56,
-  smith_max_rel_corr=0.18,
-  smith_max_rel_corr_hwy=0.10,
-  mpc_compensated_delay_s=0.22,
-  preview_max_look_s=0.32,
-  preview_entry_gain=0.58,
-  preview_exit_gain=0.38,
-  preview_max_abs=0.00058,
+  dead_time_s=(0.14, 0.13, 0.12, 0.12, 0.12),
+  tau_s=(0.11, 0.10, 0.10, 0.11, 0.12),
+  lagd_blend=0.35,
+  lagd_max_dev_s=0.07,
+  smith_kp=0.14,
+  smith_ki=0.45,
+  smith_tau_r=0.65,
+  smith_max_rel_corr=0.16,
+  smith_max_rel_corr_hwy=0.09,
+  mpc_compensated_delay_s=0.14,
+  preview_max_look_s=0.26,
+  preview_entry_gain=0.48,
+  preview_exit_gain=0.28,
+  preview_max_abs=0.00048,
   preview_lpf_tau_s=0.06,
   preview_lpf_hwy_tau_s=0.065,
   enable_c3_clothoid_ff=False,

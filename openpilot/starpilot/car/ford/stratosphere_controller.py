@@ -96,13 +96,14 @@ _EPS_HW_VEL_2NM = (30.0, 20.0, 20.0, 15.0, 10.0, 10.0)
 _EPS_HW_VEL_4NM = (20.0, 20.0, 20.0, 10.0, 5.0, 5.0)
 
 # Decoded Ford CD6 Pure-Pursuit Lookahead half-distance M_eff(v, |kappa|) (meters)
-# Multi-drive 100 Hz system-ID across Drive 18, Drive 19, and Route 24 (n > 850k frames, R^2 = 0.97-0.99):
-# Ford CD6 PSCM holds a ~20 m floor across 4-15 m/s (eliminating slow-speed understeer & lane-keep
-# compensation), ~21-22.3 m across 15-20 m/s with minimal straight/curve cliff, and rises smoothly to
-# ~28.0-29.8 m (on-center highway) / ~30.8-32.4 m (highway curves) at 29-32 m/s (eliminating curve oversteer).
+# Multi-drive 100 Hz system-ID across Drive 18, Drive 19, Route 24, and Route 27 (n > 900k frames, R^2 = 0.97-0.99):
+# Ford CD6 PSCM holds a ~19.5-20 m floor at <= 9 m/s, dips to ~18.5-19.6 m on 30-45 mph straightaways
+# (Route 27 Bode/OLS M_emp = 17.8-18.7 m straight vs 19.8-22.8 m curves -> eliminating +16% straightaway
+# overgain that caused 0.20-0.25 Hz 40 mph ping-pong), and rises smoothly to ~28.0-29.8 m (on-center highway)
+# / ~30.8-32.4 m (highway curves) at 29-32 m/s.
 _CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 15.0, 17.5, 20.0, 24.5, 29.0, 32.0)
-_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 20.0, 20.8, 20.6, 21.0, 22.0, 25.0, 28.0, 29.8)
-_CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.2, 21.2, 21.0, 21.4, 22.3, 25.8, 30.8, 32.4)
+_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 19.5, 19.2, 18.5, 18.8, 19.6, 24.6, 28.0, 29.8)
+_CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.0, 20.6, 20.0, 20.5, 22.0, 25.8, 30.8, 32.4)
 _CD6_LOOKAHEAD_V_MAX = 32.0
 _CD6_LOOKAHEAD_LO_T_S = 0.93
 _CD6_LOOKAHEAD_HI_T_S = 1.01
@@ -310,10 +311,10 @@ MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
   gain_low_c_high_v=ANGLE_GAIN_MACH_E[0],
   gain_high_c_high_v=ANGLE_GAIN_MACH_E[1],
   use_decoded_lookahead_table=False,
-  inv_entry_scale=0.85,
-  inv_exit_scale=0.50,
-  inv_deadtime_scale=0.85,
-  inv_max_abs_kappa=0.00060,
+  inv_entry_scale=0.50,
+  inv_exit_scale=0.25,
+  inv_deadtime_scale=0.50,
+  inv_max_abs_kappa=0.00048,
   inv_deadzone_city=0.00012,
   inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
@@ -441,6 +442,7 @@ class ExactFopdtInverseFF:
     bypass: bool = False,
     hunt_intensity: float = 0.0,
     lane_centering_enabled: bool = False,
+    ff_scale: float = 1.0,
   ) -> float:
     cfg = self.cfg
     m = self.model
@@ -485,13 +487,17 @@ class ExactFopdtInverseFF:
       dk_dt = (k_hi - k_lo) / max(t_hi - t_lo, 1e-3)
 
       # Speed-scheduled dead-time shift + rack-pole cancellation:
-      # crisp turn-in on city corners, smooth zero-overshoot turn-in on highway sweepers.
-      dead_scale = _interp_1d(v_ego, (19.0, 26.0), (m.inv_deadtime_scale, m.inv_deadtime_scale_hwy))
-      entry_scale = _interp_1d(v_ego, (19.0, 26.0), (m.inv_entry_scale, m.inv_entry_scale_hwy))
-      exit_scale = _interp_1d(v_ego, (19.0, 26.0), (m.inv_exit_scale, m.inv_exit_scale_hwy))
+      # crisp turn-in on low-speed city corners (<= 29 mph), progressive taper across 29-54 mph so
+      # 40 mph local roads avoid 0.30-0.45 Hz overgain, and smooth zero-overshoot highway turn-in.
+      dead_scale = _interp_1d(v_ego, (13.0, 24.0), (m.inv_deadtime_scale, m.inv_deadtime_scale_hwy))
+      entry_scale = _interp_1d(v_ego, (13.0, 24.0), (m.inv_entry_scale, m.inv_entry_scale_hwy))
+      exit_scale = _interp_1d(v_ego, (13.0, 24.0), (m.inv_exit_scale, m.inv_exit_scale_hwy))
       dead_raw = (k_adv - k_now) * dead_scale
-      # Asymmetric entry vs exit shaping on rack-pole cancellation (prevents curve-exit overshoot)
-      entering = (k_adv * dk_dt > 0.0) or (abs(k_adv) < 0.0005)
+      # Asymmetric entry vs exit shaping on rack-pole cancellation: explicitly detect curve unwind
+      # (k_now != 0 returning toward 0) before the entry check so exiting a curve near k_adv ~ 0
+      # never falsely triggers full entry_scale and kicks opposite into the curb (Issues #9 & #10).
+      unwinding = abs(k_now) >= 0.0004 and (k_now * dk_dt < 0.0)
+      entering = (not unwinding) and ((k_adv * dk_dt > 0.0) or (abs(k_now) < 0.0004 and abs(k_adv) > abs(k_now)))
       pole_scale = entry_scale if entering else exit_scale
       pole_raw = tau_plant * dk_dt * pole_scale
       # Exit dead-time attenuation matches pole exit shaping for clean apex-to-straight transition
@@ -531,8 +537,16 @@ class ExactFopdtInverseFF:
       # Lateral-accel bounded FF ceiling: unclipped on city turns, smooth jerk-free ceiling at 65+ mph
       ff_cap = min(m.inv_max_abs_kappa, m.inv_max_lat_accel / max(v_ego * v_ego, 1.0))
       raw_ff = _clip(combined, -ff_cap, ff_cap)
-      dead_ff = dead_raw
-      pole_ff = pole_raw
+      # Hard zero-crossing guard on curve exit: unwinding FF may straighten toward 0, never pull opposite.
+      if unwinding:
+        if k_now < 0.0 and (kappa_ref + raw_ff) > 0.0:
+          raw_ff = max(0.0, -kappa_ref)
+        elif k_now > 0.0 and (kappa_ref + raw_ff) < 0.0:
+          raw_ff = min(0.0, -kappa_ref)
+      scale_ff = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
+      raw_ff *= scale_ff
+      dead_ff = dead_raw * scale_ff
+      pole_ff = pole_raw * scale_ff
 
     # Light speed-scheduled LPF on FOPDT inverse FF for smooth 100 Hz / 20 Hz actuation
     lpf_tau = _interp_1d(v_ego, (16.0, 24.0), (m.inv_lpf_city_s, m.inv_lpf_hwy_s))
@@ -565,8 +579,9 @@ class ExactFopdtInverseFF:
     net_lead_tau = (base_lead + min(cfg.damper_extra_lead_s, 0.03) * h) * straight_gate
     # Exact pole-cancelled lead: kappa_ref passes through with ZERO lag on large steps/evasive maneuvers,
     # while ONLY the extra straightaway derivative lead bonus is bounded by lateral accel & max_abs.
+    scale_lead = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
     lead_cap = min(m.straight_lead_max_abs, 0.10 / max(v_ego * v_ego, 1.0))
-    lead_bonus = _clip(net_lead_tau * df_dt, -lead_cap, lead_cap)
+    lead_bonus = _clip(net_lead_tau * df_dt, -lead_cap, lead_cap) * scale_lead
     straight_out = float(kappa_ref) + lead_bonus
 
     self.last_dead_ff = dead_ff
@@ -644,6 +659,7 @@ class StratosphereController:
     self.stall_prev_measured_curv = 0.0
     self.press_timer_s = 0.0
     self._canfd_atten_hold_s = 0.0
+    self._post_override_fade_s = 0.0
     self.angle_stall_blip_active = False
     self.recovery_ramp_frames_left = 0
 
@@ -660,6 +676,7 @@ class StratosphereController:
     self.last_fopdt_ff = 0.0
     self.last_smith_trim = 0.0
     self.last_hunt_intensity = 0.0
+    self._post_override_fade_s = 0.0
     self._autotune_accum_dt = 0.0
     self._autotune_dirty = False
     self._autotune_damper_active = False
@@ -865,6 +882,10 @@ class StratosphereController:
     ff_bypass = bool(CS.out.steeringPressed or self.lane_change or in_hard_sat or pscm_lim >= 1)
     if CS.out.steeringPressed:
       self.smith.reset(current_curvature)
+      self._post_override_fade_s = 0.60
+    elif self._post_override_fade_s > 0.0:
+      self._post_override_fade_s = max(0.0, self._post_override_fade_s - self._steer_dt)
+    ff_release_scale = 1.0 - (self._post_override_fade_s / 0.60)
     road_k_damper = self.fopdt_inverse.road_curvature_for_damper(v_ego, yaw_rates)
     kappa_damped = self.damper.update(kappa_ref, v_ego, road_k_damper, enabled=(not ff_bypass))
     hunt_intensity = self.damper.hunt_intensity
@@ -876,6 +897,7 @@ class StratosphereController:
       bypass=ff_bypass,
       hunt_intensity=hunt_intensity,
       lane_centering_enabled=self._lane_centering_enabled,
+      ff_scale=ff_release_scale,
     )
     self.last_fopdt_ff = self.fopdt_inverse.last_total_ff
 
