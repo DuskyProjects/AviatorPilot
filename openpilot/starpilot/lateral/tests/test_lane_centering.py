@@ -1396,3 +1396,22 @@ class TestUniversalCurbGuard(unittest.TestCase):
     curve_hwy = TestCurvePositionFeedback.run_fresh(LaneCenteringController(highway_center_damping=0.45), curve_src, 150, following=False)
     self.assertGreater(curve_base.correction, 0.)
     self.assertAlmostEqual(curve_hwy.correction / curve_base.correction, 1.0, places=4)
+
+  def test_pingpong_damper_stays_active_with_highway_center_damping_at_suburban_speeds(self):
+    # Route 26 Seg 9 regression: 32 mph (14.5 m/s) 0.25 Hz straightaway weave must engage the
+    # reversal-gated ping-pong damper even when highway_center_damping=0.45 is enabled on Ford angle cars.
+    ctrl = LaneCenteringController(highway_center_damping=0.45)
+    for step in range(1600):  # 16 s @ 100 Hz (4 full cycles @ 0.25 Hz)
+      t = step * 0.01
+      off = 0.12 + 0.12 * math.sin(2.0 * math.pi * 0.25 * t)
+      base_k = 0.0006 * math.sin(2.0 * math.pi * 0.25 * t)
+      obs = observation(
+        model(left=-1.80 + off, right=1.80 + off),
+        model_sample_id=step // 5,
+        base_curvature=base_k,
+        measured_curvature=base_k,
+        speed_mps=14.5,
+        lateral_delay_s=0.40,
+      )
+      ctrl.update(obs)
+    self.assertGreater(ctrl._pingpong_intensity, 0.70)

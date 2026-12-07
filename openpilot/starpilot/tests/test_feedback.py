@@ -544,6 +544,12 @@ class TestStratosphereFeedback(unittest.TestCase):
         ]
         if num == 3:
           evs.append(_Ev("userBookmark", t_seg + 150_000_000, SimpleNamespace()))
+          evs.append(_Ev("modelV2", t_seg + 250_000_000, SimpleNamespace(
+            laneLineProbs=[0.0, 0.9, 0.9, 0.0],
+            laneLines=[SimpleNamespace(y=[0.0]), SimpleNamespace(y=[-1.0]), SimpleNamespace(y=[2.6]), SimpleNamespace(y=[0.0])],
+            position=SimpleNamespace(x=[0.0, 40.0]),
+            action=SimpleNamespace(shouldStop=False),
+          )))
         return evs
 
       params = _FakeParams({
@@ -596,6 +602,7 @@ class TestStratosphereFeedback(unittest.TestCase):
         self.assertIn('"steerFaultsWhileActive": 0', prev["markdown"])
         self.assertIn('"blueCruiseClusterUi": true', prev["markdown"])
         self.assertIn('"kind": "user_bookmark"', prev["markdown"])
+        self.assertIn('"kind": "lane_drift"', prev["markdown"])
       finally:
         mgr.close()
 

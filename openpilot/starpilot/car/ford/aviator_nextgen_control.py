@@ -165,7 +165,7 @@ class AviatorPlantConfig:
   damper_peak_thresh_hwy: float = 0.00011  # catches +-10 cm 0.15-0.20 Hz highway weave (>= 26 m/s)
   damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
-  damper_max_atten: float = 0.12      # gentle 12% AC calm without starving straights into 500 ms PSCM deadband lag
+  damper_max_atten: float = 0.12      # optimal 12% AC calm without reducing inner-loop phase margin (outer loop damped in LaneCentering)
   damper_extra_lead_s: float = 0.08   # mild phase-lead boost during active straightaway hunting
   damper_decay_tau_s: float = 3.5
   damper_curve_clear_s: float = 0.35  # ignore brief <350 ms horizon ripples before clearing reversal history
@@ -192,25 +192,25 @@ class AviatorPlantConfig:
 DEFAULT_AVIATOR_PLANT_CONFIG = AviatorPlantConfig()
 
 # 20 Hz CAN-FD Body-on-Frame Ford/Lincoln trucks & SUVs (F-150, F-150 Lightning, Expedition, Navigator, Ranger):
-# Same Nexteer T3T6 REPS architecture as CD6 running at 20 Hz (0x3D6 LateralMotionControl2), with c3 clothoid FF
-# strictly disabled (Panda ford.h enforces desired_curvature_rate == 0 on CAN-FD) and slightly stronger lagd fusion
-# to adapt automatically across wheelbase variants (e.g. 145" vs 157" F-150) and heavy EV/truck tire dynamics.
+# Issue #8 F-150 Lightning RL38-14D003-AA PlantSysId (R^2=0.9948) proved CAN-FD BOF REPS reacts much faster
+# than CD6 Classic CAN (effectiveDelay ~0.18 s vs lagd 0.42 s); calibrate tighter FOPDT dynamics and calm Smith
+# observer so phase mismatch never fights straightaway lane recovery. c3 clothoid FF stays strictly disabled.
 CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
   speed_bp_mps=(6.0, 10.0, 15.0, 22.0, 30.0),
-  dead_time_s=(0.24, 0.23, 0.22, 0.22, 0.21),
-  tau_s=(0.20, 0.19, 0.19, 0.20, 0.21),
-  lagd_blend=0.45,
-  lagd_max_dev_s=0.10,
-  smith_kp=0.18,
-  smith_ki=0.60,
-  smith_tau_r=0.58,
-  smith_max_rel_corr=0.18,
-  smith_max_rel_corr_hwy=0.10,
-  mpc_compensated_delay_s=0.22,
-  preview_max_look_s=0.32,
-  preview_entry_gain=0.58,
-  preview_exit_gain=0.38,
-  preview_max_abs=0.00058,
+  dead_time_s=(0.16, 0.15, 0.14, 0.14, 0.13),
+  tau_s=(0.13, 0.12, 0.12, 0.13, 0.14),
+  lagd_blend=0.35,
+  lagd_max_dev_s=0.07,
+  smith_kp=0.14,
+  smith_ki=0.45,
+  smith_tau_r=0.65,
+  smith_max_rel_corr=0.16,
+  smith_max_rel_corr_hwy=0.09,
+  mpc_compensated_delay_s=0.15,
+  preview_max_look_s=0.28,
+  preview_entry_gain=0.48,
+  preview_exit_gain=0.32,
+  preview_max_abs=0.00050,
   preview_lpf_tau_s=0.06,
   preview_lpf_hwy_tau_s=0.065,
   enable_c3_clothoid_ff=False,

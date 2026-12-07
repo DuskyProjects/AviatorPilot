@@ -88,7 +88,8 @@ class TestDeepAuditBatchA(unittest.TestCase):
     )
     self.assertAlmostEqual(g_ev, 2.0, places=4)
 
-    # 2. CurveSpeed Chill Mode cruise_accel_cap: untouched on 70 mph sweeper, coasts on harsh 43 mph curve, brakes on sharp bend
+    # 2. CurveSpeed Chill Mode cruise_accel_cap: untouched on 70 mph sweeper & 12 mph turns,
+    #    lifts throttle on moderate 35 mph bend, coasts on harsh 43 mph curve, gently brakes on extreme bend
     cs = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
     t_idx = [0.0, 0.5, 1.0, 1.5, 2.0]
     def make_m(v, curv):
@@ -99,19 +100,31 @@ class TestDeepAuditBatchA(unittest.TestCase):
       )
     # Gentle 70 mph highway sweeper (1.1 /km -> 1.07 m/s^2): None (untouched!)
     self.assertIsNone(cs.cruise_accel_cap(make_m(31.2, 0.0011), 0.0, 31.2, 0.2))
-    # Harsh 43 mph curve (3.8 /km -> 1.41 m/s^2): lifts throttle & coasts (<= 0.0)
-    cap_harsh = None
+    # Low-speed 12 mph street/parking turn (below CRUISE_MIN_SPEED = 7.5 m/s): None (zero panic brake!)
+    self.assertIsNone(cs.cruise_accel_cap(make_m(5.4, 0.080), 0.0, 5.4, 0.2))
+    # Route 25 Seg 6 moderate 35 mph bend (5.9 /km -> 1.44 m/s^2): throttle lift ONLY (never slams brakes!)
+    cap_mod = None
     for _ in range(10):
-      cap_harsh = cs.cruise_accel_cap(make_m(19.3, 0.0038), 0.0, 19.3, 0.4)
+      cap_mod = cs.cruise_accel_cap(make_m(15.6, 0.0059), 0.0, 15.6, 0.3)
+    assert cap_mod is not None
+    self.assertGreaterEqual(cap_mod, -0.05)
+    self.assertLessEqual(cap_mod, 0.25)
+    # Harsh 43 mph curve (4.5 /km -> 1.68 m/s^2): lifts throttle & coasts smoothly (-0.42..0.0)
+    cs.reset()
+    cap_harsh = None
+    for _ in range(15):
+      cap_harsh = cs.cruise_accel_cap(make_m(19.3, 0.0045), 0.0, 19.3, 0.4)
     assert cap_harsh is not None
     self.assertLessEqual(cap_harsh, 0.0)
-    # Extreme curve (9.0 /km @ 30 mph -> 1.62 m/s^2 -> v_safe ~ 26 mph, strong decel needed): progressive braking < -0.5!
+    self.assertGreaterEqual(cap_harsh, -0.45)
+    # Extreme sharp curve (14.0 /km @ 30 mph -> 2.55 m/s^2): smooth bounded braking (-1.05..-0.50, never -1.8!)
     cs.reset()
     cap_ext = None
-    for _ in range(30):
-      cap_ext = cs.cruise_accel_cap(make_m(13.5, 0.012), 0.0, 13.5, 0.2)
+    for _ in range(40):
+      cap_ext = cs.cruise_accel_cap(make_m(13.5, 0.014), 0.0, 13.5, 0.2)
     assert cap_ext is not None
-    self.assertLess(cap_ext, -0.8)
+    self.assertLess(cap_ext, -0.50)
+    self.assertGreaterEqual(cap_ext, -1.06)
 
   def test_ford_rpm_shift_guard_ignores_fault_sentinel_and_non_10speed(self):
     from opendbc.car.ford.carcontroller import apply_ford_ice_rpm_shift_guard

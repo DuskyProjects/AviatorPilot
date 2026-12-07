@@ -61,10 +61,10 @@ CURB_ESCAPE_MAX_CURV = 0.0010
 # Zero effect on curves or one-sided steady road-crown/drift recoveries (0 reversals -> 0 damping);
 # gates straightness on signed DC base curvature (tau=4.5 s) plus an instantaneous curve ceiling so
 # alternating straightaway weaving never blinds the damper while real curves clear immediately.
-PINGPONG_MIN_SPEED = 13.0
+PINGPONG_MIN_SPEED = 11.5
 PINGPONG_MAX_BASE_CURV = 0.00035
 PINGPONG_CLEAR_CURV = 0.00042
-PINGPONG_INSTANT_CLEAR_CURV = 0.00085
+PINGPONG_INSTANT_CLEAR_CURV = 0.00095
 PINGPONG_BASE_DC_TAU_S = 2.5
 PINGPONG_CURVE_CLEAR_S = 0.35
 PINGPONG_ERR_THRESH_M = 0.08
@@ -630,7 +630,7 @@ class LaneCenteringController:
                           if stamp <= self._position_clock - delay), None)
           tracking_error = ((clip_scalar(measured, min(delayed), max(delayed)) - measured) * speed * speed
                             if delayed is not None else None)
-          if self._highway_center_damping <= 0.0 and self._tracker.side is None:
+          if self._tracker.side is None:
             hunt = self._update_pingpong_intensity(position_error, speed, base, dt)
           else:
             if self._pingpong_intensity > 0.0:
@@ -650,7 +650,7 @@ class LaneCenteringController:
             centered = clip_scalar((0.22 - abs(position_error)) / 0.08, 0.0, 1.0)
             straight = clip_scalar((0.0009 - abs(base)) / 0.0004, 0.0, 1.0)
             target *= 1.0 - self._highway_center_damping * highway * centered * straight
-          elif hunt > 0.0:
+          if hunt > 0.0:
             target *= 1.0 - PINGPONG_MAX_ATTEN * hunt
             self._position_trim *= math.exp(-dt * PINGPONG_TRIM_BLEED_RATE * hunt)
           target = clip_scalar(target + self._position_trim / speed / speed, -MAX_CORRECTION, MAX_CORRECTION)

@@ -509,6 +509,9 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
     summary["bookmarks"] = bookmarks
   if "longitudinalEvents" in raw:
     summary["longitudinalEvents"] = long_events
+  lat_events = [e for e in (raw.get("lateralEvents") or []) if isinstance(e, dict)][:20]
+  if lat_events:
+    summary["lateralEvents"] = lat_events
   if isinstance(raw.get("plantSystemId"), dict):
     summary["plantSystemId"] = raw["plantSystemId"]
   return summary
@@ -981,8 +984,9 @@ def _render_issue_markdown(
   if form["includeDriveSummary"] and latest_drive:
     bookmarks = latest_drive.get("bookmarks") or []
     long_events = latest_drive.get("longitudinalEvents") or []
+    lat_events = latest_drive.get("lateralEvents") or []
     plant_sysid = latest_drive.get("plantSystemId") if isinstance(latest_drive.get("plantSystemId"), dict) else None
-    drive_meta = {k: v for k, v in latest_drive.items() if k not in ("bookmarks", "longitudinalEvents", "plantSystemId")}
+    drive_meta = {k: v for k, v in latest_drive.items() if k not in ("bookmarks", "longitudinalEvents", "lateralEvents", "plantSystemId")}
     lines.extend([
       "<details>",
       "<summary><strong>Latest Drive Telemetry Summary (no GPS)</strong></summary>",
@@ -1004,11 +1008,13 @@ def _render_issue_markdown(
         "</details>",
         "",
       ])
-    if bookmarks or long_events:
-      timeline = {"bookmarks": bookmarks, "longitudinalEvents": long_events}
+    if bookmarks or long_events or lat_events:
+      timeline: dict[str, Any] = {"bookmarks": bookmarks, "longitudinalEvents": long_events}
+      if lat_events:
+        timeline["lateralEvents"] = lat_events
       lines.extend([
         "<details>",
-        f"<summary><strong>Drive Bookmarks &amp; Braking / ForceStop Timeline ({len(bookmarks)} bookmarks, {len(long_events)} events)</strong></summary>",
+        f"<summary><strong>Drive Bookmarks &amp; Braking / ForceStop Timeline ({len(bookmarks)} bookmarks, {len(long_events)} long, {len(lat_events)} lat)</strong></summary>",
         "",
         "```json",
         json.dumps(timeline, indent=2),

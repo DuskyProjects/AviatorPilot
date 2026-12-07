@@ -74,6 +74,10 @@ _STALL_HOLD_S = 0.5
 _STALL_COOLDOWN_S = 2.0
 _STALL_MAX_BLIPS = 3
 _STALL_PROGRESS_EPS = 0.00002
+_PRESS_BLIP_MIN_S = 0.5
+_CANFD_ATTEN_HOLD_S = 0.70
+_CANFD_ATTEN_MIN_DES = 0.0008
+_CANFD_ATTEN_MIN_GAP = 0.0006
 _BLIP_MAX_PATH_ANGLE = 0.10
 
 # Shared speed schedules (uniform across all platforms: highway dampening strictly isolated > 41 mph)
@@ -288,10 +292,10 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   gain_low_c_high_v=ANGLE_GAIN_CANFD_BOF[0],
   gain_high_c_high_v=ANGLE_GAIN_CANFD_BOF[1],
   use_decoded_lookahead_table=False,
-  inv_entry_scale=0.82,
-  inv_exit_scale=0.48,
-  inv_deadtime_scale=0.85,
-  inv_max_abs_kappa=0.00060,
+  inv_entry_scale=0.58,
+  inv_exit_scale=0.34,
+  inv_deadtime_scale=0.58,
+  inv_max_abs_kappa=0.00050,
   inv_deadzone_city=0.00012,
   inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
@@ -638,6 +642,8 @@ class StratosphereController:
     self.stall_blip_cooldown_s = 0.0
     self.stall_blip_count = 0
     self.stall_prev_measured_curv = 0.0
+    self.press_timer_s = 0.0
+    self._canfd_atten_hold_s = 0.0
     self.angle_stall_blip_active = False
     self.recovery_ramp_frames_left = 0
 
@@ -745,6 +751,8 @@ class StratosphereController:
       self.stall_blip_frames_left = 0
       self.stall_blip_cooldown_s = 0.0
       self.stall_blip_count = 0
+      self.press_timer_s = 0.0
+      self._canfd_atten_hold_s = 0.0
       self.angle_stall_blip_active = False
       self.recovery_ramp_frames_left = 0
       self.reset_control_state(current_curvature)
@@ -767,10 +775,33 @@ class StratosphereController:
       self.stall_blip_frames_left = 0
       self.stall_blip_cooldown_s = 0.0
       self.stall_blip_count = 0
+      self.press_timer_s = 0.0
+      self._canfd_atten_hold_s = 0.0
       self.angle_stall_blip_active = False
       self.recovery_ramp_frames_left = 0
       self.reset_control_state(current_curvature)
       return LateralResult(0.0, 0.0, 0.0, 0.0, 0, 1, 0.0, 0)
+
+    # Proactive CAN-FD hand-off blip (mirrors BluePilot LateralAngleExt):
+    # Sustaining a sub-45-deg press or LimitWithDriverActive (pscm_lim == 3) puts CAN-FD PSCMs
+    # (e.g. F-150 Lightning RL38, Mach-E) into silent post-override attenuation where LatCtlSte_D_Stat
+    # remains Active (2) while honoring ~0-0.5x of path_angle. Sending one 300 ms Mode-0 pulse on
+    # release while straight resets PSCM authority before straightaway lane drift can develop.
+    pscm_lim_pre = int(getattr(CS, "lat_ctl_lim_stat", 0))
+    canfd_driver_hold = bool(
+      CS.out.steeringPressed or (self._is_canfd and pscm_lim_pre == 3 and abs(float(CS.out.steeringTorque)) > 0.35)
+    )
+    if self._is_canfd:
+      if canfd_driver_hold:
+        self.press_timer_s += self._steer_dt
+      else:
+        if (self.press_timer_s >= _PRESS_BLIP_MIN_S and self.stall_blip_cooldown_s <= 0.0
+            and self.stall_blip_frames_left <= 0
+            and abs(self.shared.path_angle_last) < _BLIP_MAX_PATH_ANGLE):
+          self.stall_blip_frames_left = self._stall_blip_frames
+        self.press_timer_s = 0.0
+    else:
+      self.press_timer_s = 0.0
 
     # Active closed-loop stall / RampOut recovery blip (300 ms mode-0 reset -> ramp_type=3 re-entry)
     if self.stall_blip_frames_left > 0:
@@ -1005,6 +1036,26 @@ class StratosphereController:
       self.stall_blip_hold_s = 0.0
       if CS.out.steeringPressed or abs(stall_gap) < 0.5 * _STALL_GAP_MIN:
         self.stall_blip_count = 0
+
+    # Straightaway CAN-FD silent-attenuation backstop: if hands-free recovery curvature >= 0.8 /km
+    # is ignored (< 35% delivered or wrong sign) with zero progress toward target for >= 0.70 s while
+    # straight, pulse Mode 0 to wake the PSCM before the vehicle drifts across a lane boundary.
+    canfd_atten = (
+      self._is_canfd and not CS.out.steeringPressed and not self.lane_change and v_ego > 9.0
+      and abs(desired_curvature) >= _CANFD_ATTEN_MIN_DES
+      and abs(stall_gap) >= _CANFD_ATTEN_MIN_GAP
+      and (current_curvature * desired_curvature <= 0.0 or abs(current_curvature) < 0.35 * abs(desired_curvature))
+      and not steering_responding
+    )
+    if canfd_atten and self.stall_blip_cooldown_s <= 0.0 and self.stall_blip_frames_left <= 0:
+      self._canfd_atten_hold_s += self._steer_dt
+      if (self._canfd_atten_hold_s >= _CANFD_ATTEN_HOLD_S and self.stall_blip_count < _STALL_MAX_BLIPS
+          and abs(self.shared.path_angle_last) < _BLIP_MAX_PATH_ANGLE):
+        self.stall_blip_frames_left = self._stall_blip_frames
+        self._canfd_atten_hold_s = 0.0
+        self.stall_blip_count += 1
+    else:
+      self._canfd_atten_hold_s = 0.0
 
     range_max = int(_clip(round(v_ego) * 2, 12, 60)) if self._is_cd6 else 0
     if self._is_nexteer_eps and self.recovery_ramp_frames_left > 0:

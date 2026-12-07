@@ -729,6 +729,7 @@ def analyze_route_segments(
   autotune_events: list[dict[str, Any]] = []
   bookmarks: list[dict[str, Any]] = []
   longitudinal_events: list[dict[str, Any]] = []
+  lateral_events: list[dict[str, Any]] = []
   from openpilot.starpilot.galaxy.plant_sysid import PlantSysIdAccumulator
   sysid = PlantSysIdAccumulator()
   segments_scanned = 0
@@ -779,6 +780,8 @@ def analyze_route_segments(
     lat_active = False
     long_active = False
     desired_curv = 0.0
+    actual_curv_last = 0.0
+    last_lat_drift_t = -1e9
     live_delay_s = DEFAULT_DELAY_S
     a_target = 0.0
     plan_should_stop = False
@@ -1056,6 +1059,7 @@ def analyze_route_segments(
           actual_curv = float(ctrl.curvature)
           if not (math.isfinite(desired_curv) and math.isfinite(actual_curv)):
             continue
+          actual_curv_last = actual_curv
 
           # Track continuous clean hands-free steering (mirroring AviatorAngleAutoTuner settle gate
           # so driver takeovers & post-override exits on tight turns never pollute tracking stats).
@@ -1264,6 +1268,27 @@ def analyze_route_segments(
                 "at": int(round((t_s - seg_first_t) * 1000.0)),
                 "offsetCm": round(center_m * 100.0, 2),
                 "zero": 0.0,
+              })
+
+          # Hands-free lane-drift event logger (|offset| >= 55 cm with valid both lines, 4 s debounce, max 20)
+          if (lat_active and not steering_pressed and v_ego >= 11.0 and valid_center
+              and float(probs[1]) >= 0.50 and float(probs[2]) >= 0.50 and seg_first_t is not None
+              and abs(center_m) >= 0.55 and (t_s - last_lat_drift_t) >= 4.0 and len(lateral_events) < 20):
+            ly = float(lines[1].y[0])
+            ry = float(lines[2].y[0])
+            if 2.4 <= (ry - ly) <= 5.2:
+              last_lat_drift_t = t_s
+              lateral_events.append({
+                "kind": "lane_drift",
+                "seg": seg_num,
+                "atS": round(max(0.0, t_s - seg_first_t), 1),
+                "speedMph": round(v_ego * 2.23693629, 1),
+                "offCm": round(center_m * 100.0, 1),
+                "leftM": round(ly, 2),
+                "rightM": round(ry, 2),
+                "desCurvMrad": round(desired_curv * 1000.0, 2),
+                "actCurvMrad": round(actual_curv_last * 1000.0, 2),
+                "steerTorque": round(steering_torque, 2),
               })
 
           if not (lat_active and not steering_pressed and v_ego >= LANE_MIN_VEGO_MPS and abs(desired_curv) <= LANE_MAX_CURV):
@@ -1545,6 +1570,7 @@ def analyze_route_segments(
 
   bookmarks.sort(key=lambda b: (int(b.get("seg", 0)), float(b.get("atS", 0.0))))
   longitudinal_events.sort(key=lambda e: (int(e.get("seg", 0)), float(e.get("atS", 0.0))))
+  lateral_events.sort(key=lambda e: (int(e.get("seg", 0)), float(e.get("atS", 0.0))))
 
   return {
     "schemaVersion": CACHE_SCHEMA_VERSION,
@@ -1619,6 +1645,7 @@ def analyze_route_segments(
     "routeAdaptations": autotune_events,
     "bookmarks": bookmarks,
     "longitudinalEvents": longitudinal_events,
+    "lateralEvents": lateral_events,
     "plantSystemId": sysid.finalize(),
   }
 

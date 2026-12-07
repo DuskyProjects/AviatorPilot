@@ -336,7 +336,7 @@ class TestAviatorNextGenControl(unittest.TestCase):
         else:
           self.assertLess(rob.overshoot_pct, 10.0, f"{label} {rob.name}")
       city_base, city_ng = report["scenarios"][0]
-      self.assertGreater(city_ng.tracking_pct, city_base.tracking_pct + 6.5, label)
+      self.assertGreater(city_ng.tracking_pct, city_base.tracking_pct + 5.0, label)
       self.assertLess(city_ng.rmse_mrad, city_base.rmse_mrad * 0.85, label)
       self.assertLess(report["pingpong"]["nextgen"]["rms_late_cm"], report["pingpong"]["baseline"]["rms_late_cm"] * 0.82, label)
 

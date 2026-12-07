@@ -316,6 +316,62 @@ class TestStratosphereController(unittest.TestCase):
     res_exit = ctrl.update_angle_strategy(cc_exit.as_reader(), cs_sat, cc_exit.as_reader().actuators)
     self.assertAlmostEqual(res_exit.path_angle, 0.28, delta=0.002)
 
+  def test_canfd_proactive_handoff_blip_and_straightaway_attenuation_recovery(self):
+    """Issue #8 regression: CAN-FD Lightning emits 300 ms Mode-0 hand-off blip after >=0.5 s press or silent stall."""
+    ctrl = _make_ctrl(CAR.FORD_F_150_LIGHTNING_MK1)
+    ctrl.autotuner = None
+    v_ego = 17.0  # 38 mph
+
+    # 1. Sustained sub-45-deg press (0.6 s = 12 frames @ 20 Hz) -> release while straight fires Mode-0 reset blip
+    for _ in range(12):
+      cs = SimpleNamespace(
+        out=structs.CarState.new_message(
+          vEgo=v_ego, vEgoRaw=v_ego, yawRate=0.0, steeringAngleDeg=5.0,
+          steeringTorque=1.4, steeringPressed=True, canValid=True,
+        ).as_reader(),
+        eps_current_amps=8.0, eps_module_stat=2, eps_voltage_v=14.1,
+        lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=3, chassis_drive_mode=0,
+      )
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc.actuators.curvature = 0.0005
+      ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+      self.assertFalse(ctrl.angle_stall_blip_active)
+
+    # Falling edge (driver releases wheel while straight): Mode-0 blip MUST fire for 6 frames (300 ms)
+    cs_rel = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=v_ego, vEgoRaw=v_ego, yawRate=0.0, steeringAngleDeg=2.0,
+        steeringTorque=0.0, steeringPressed=False, canValid=True,
+      ).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.1,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    cc_rel = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_rel.actuators.curvature = 0.0005
+    res_blip = ctrl.update_angle_strategy(cc_rel.as_reader(), cs_rel, cc_rel.as_reader().actuators)
+    self.assertTrue(ctrl.angle_stall_blip_active)
+    self.assertEqual(res_blip.path_angle, 0.0)
+    for _ in range(5):
+      ctrl.update_angle_strategy(cc_rel.as_reader(), cs_rel, cc_rel.as_reader().actuators)
+    # Next frame after 300 ms blip completes: active steering resumes smoothly
+    res_resume = ctrl.update_angle_strategy(cc_rel.as_reader(), cs_rel, cc_rel.as_reader().actuators)
+    self.assertFalse(ctrl.angle_stall_blip_active)
+    self.assertGreater(res_resume.path_angle, 0.0)
+
+    # 2. Straightaway silent PSCM attenuation (desired=+0.0012 /m ignored at actual=0.0 for >=0.70 s hands-free):
+    #    fires Mode-0 wake-up blip before truck drifts across the dotted line.
+    ctrl2 = _make_ctrl(CAR.FORD_F_150_LIGHTNING_MK1)
+    ctrl2.autotuner = None
+    fired = False
+    for _ in range(20):  # 1.0 s @ 20 Hz
+      cc_rec = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc_rec.actuators.curvature = 0.0012
+      ctrl2.update_angle_strategy(cc_rec.as_reader(), cs_rel, cc_rec.as_reader().actuators)
+      if ctrl2.angle_stall_blip_active:
+        fired = True
+        break
+    self.assertTrue(fired, "CAN-FD straightaway attenuation backstop failed to pulse Mode 0")
+
 
 if __name__ == "__main__":
   unittest.main()

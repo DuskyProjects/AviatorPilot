@@ -470,9 +470,9 @@ class LongitudinalPlanner:
     if sm['controlsState'].forceDecel:
       cruise_profile = None
     elif curve.effective_mps is not None:
-      # Mild curve overspeed coasts smoothly (-0.5 m/s^2); harsher curve overspeed ramps braking up to -2.0 m/s^2.
+      # Mild curve overspeed coasts smoothly (-0.5 m/s^2); harsher curve overspeed ramps braking up to -1.35 m/s^2.
       curve_overspeed = max(0.0, v_ego - curve.effective_mps)
-      curve_brake_mag = float(np.interp(curve_overspeed, [1.5, 4.0, 7.5], [abs(A_CRUISE_MIN), 1.2, 2.0]))
+      curve_brake_mag = float(np.interp(curve_overspeed, [1.5, 4.5, 8.5], [abs(A_CRUISE_MIN), 0.95, 1.35]))
       global_floor = min(global_floor, -curve_brake_mag)
       if cruise_profile is not None:
         cruise_profile = replace(cruise_profile, cruise_brake_magnitude=max(cruise_profile.cruise_brake_magnitude,
@@ -608,7 +608,7 @@ class LongitudinalPlanner:
     if curve_slowdown_eligible and e2e_active and curve.effective_mps is None:
       curve_offset = self.curve_speed.update(sm['modelV2'], roll)
       self.curve_speed.cruise_cap = None
-    elif curve_slowdown_eligible and not e2e_active:
+    elif curve_slowdown_eligible and not e2e_active and curve.effective_mps is None:
       self.curve_speed.accel_offset = 0.0
       cruise_curve_cap = self.curve_speed.cruise_accel_cap(sm['modelV2'], roll, v_ego, self.a_cruise)
       if cruise_curve_cap is not None and cruise_curve_cap < self.a_cruise:
