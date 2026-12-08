@@ -68,6 +68,17 @@ class CarInterface(CarInterfaceBase):
       # System-ID on CD6 (Lincoln Aviator MK2 / Ford Explorer MK6, shared Nexteer T3T6 PSCM):
       # 0.40s highway / 0.46s city total delay (lagd adds +0.20s -> 0.44s)
       ret.steerActuatorDelay = 0.24
+    elif candidate in (
+      CAR.FORD_F_150_LIGHTNING_MK1,
+      CAR.FORD_F_150_MK14,
+      CAR.FORD_EXPEDITION_MK4,
+      CAR.LINCOLN_NAVIGATOR_MK4,
+      CAR.FORD_RANGER_MK2,
+    ):
+      # System-ID on CAN-FD BOF REPS (F-150 Lightning RL38-14D003-AA, Issues #8 & #12, n=2,691, R^2=0.9968):
+      # 0.18-0.22s curve delay / 0.34s sub-highway straight delay (lagd adds +0.20s -> 0.28s midpoint,
+      # preventing +200-240 ms early curve turn-in below lagd's 50 mph estimation threshold)
+      ret.steerActuatorDelay = 0.08
     else:
       ret.steerActuatorDelay = 0.22
     ret.steerLimitTimer = 1.0

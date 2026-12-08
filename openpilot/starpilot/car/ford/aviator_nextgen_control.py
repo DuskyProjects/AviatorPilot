@@ -192,13 +192,13 @@ class AviatorPlantConfig:
 DEFAULT_AVIATOR_PLANT_CONFIG = AviatorPlantConfig()
 
 # 20 Hz CAN-FD Body-on-Frame Ford/Lincoln trucks & SUVs (F-150, F-150 Lightning, Expedition, Navigator, Ranger):
-# Issue #8 F-150 Lightning RL38-14D003-AA PlantSysId (n=531, R^2=0.9929) proved CAN-FD BOF REPS reacts much faster
-# than CD6 Classic CAN (bestL=40 ms, bestTau=60 ms open-loop + tire relaxation -> ~120-140 ms yaw delay); calibrate
-# crisp FOPDT dynamics and calm Smith observer so phase mismatch never fights straightaway lane recovery.
+# Issues #8 & #12 F-150 Lightning RL38-14D003-AA PlantSysId (n=2,691, R^2=0.9968) proved CAN-FD BOF REPS has a
+# fast 60 ms rack pole on BOTH curves and straightaways (curve bestL=160 ms, bestTau=60 ms -> 0.22 s total lag;
+# effectiveDelay=0.18 s). Calibrate FOPDT dynamics to the measured 160/60 ms plant so Smith, FF, and AutoTune align.
 CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
   speed_bp_mps=(6.0, 10.0, 15.0, 22.0, 30.0),
-  dead_time_s=(0.14, 0.13, 0.12, 0.12, 0.12),
-  tau_s=(0.10, 0.09, 0.09, 0.10, 0.11),
+  dead_time_s=(0.16, 0.16, 0.16, 0.15, 0.15),
+  tau_s=(0.07, 0.06, 0.06, 0.07, 0.08),
   lagd_blend=0.35,
   lagd_max_dev_s=0.07,
   smith_kp=0.14,
@@ -206,15 +206,15 @@ CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
   smith_tau_r=0.65,
   smith_max_rel_corr=0.16,
   smith_max_rel_corr_hwy=0.09,
-  mpc_compensated_delay_s=0.14,
+  mpc_compensated_delay_s=0.18,
   preview_max_look_s=0.28,
-  preview_entry_gain=0.48,
-  preview_exit_gain=0.32,
-  preview_max_abs=0.00050,
+  preview_entry_gain=0.40,
+  preview_exit_gain=0.26,
+  preview_max_abs=0.00045,
   preview_lpf_tau_s=0.06,
   preview_lpf_hwy_tau_s=0.065,
   damper_max_atten=0.12,
-  damper_extra_lead_s=0.08,
+  damper_extra_lead_s=0.06,
   enable_c3_clothoid_ff=False,
 )
 
@@ -327,7 +327,7 @@ class AviatorPlantModel:
     sensor_shift = cfg.pinion_sensor_offset_s if pinion_feedback else 0.0
     nom_l = max(0.08, _interp_1d(v_ego, cfg.speed_bp_mps, cfg.dead_time_s) - sensor_shift)
     tau = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.tau_s)
-    if math.isfinite(lateral_delay_s) and 0.20 <= lateral_delay_s <= 0.60:
+    if math.isfinite(lateral_delay_s) and 0.15 <= lateral_delay_s <= 0.60:
       # lagd measures total yaw delay; subtract sensor_shift (pinion mode) and tau to isolate transport L.
       est_l = _clip(lateral_delay_s - sensor_shift - tau, nom_l - cfg.lagd_max_dev_s, nom_l + cfg.lagd_max_dev_s)
       dead_time = (1.0 - cfg.lagd_blend) * nom_l + cfg.lagd_blend * est_l

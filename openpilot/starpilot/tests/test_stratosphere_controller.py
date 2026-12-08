@@ -165,8 +165,10 @@ class TestStratosphereController(unittest.TestCase):
     )
     ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
     self.assertTrue(seen)
-    # 0.21 s raw_lat_delay -> max(0.15, 0.21 - 0.15) = 0.15 (accepted, not rejected to 0.28 fallback!)
-    self.assertAlmostEqual(seen[-1], 0.15, places=3)
+    # 0.21 s raw_lat_delay on Mach-E -> FOPDT dead-time ~0.112 s (paired with tau ~0.11 s -> ~0.22 s total,
+    # accepted and never rejected to CD6's 0.28 s fallback!)
+    self.assertGreaterEqual(seen[-1], 0.08)
+    self.assertLessEqual(seen[-1], 0.15)
 
   def test_straightaway_pingpong_calming_preserves_curve_authority(self):
     # 1. CD6 lookahead closely matches physical ~19.5-20 m low-speed floor, Route 27 calibrated
@@ -394,13 +396,18 @@ class TestStratosphereController(unittest.TestCase):
     self.assertAlmostEqual(me_hwy_lo / 29.0, 0.92, delta=0.01)
     self.assertAlmostEqual(me_hwy_hi / 29.0, 1.10, delta=0.01)
 
-    # F-150 / Lightning CAN-FD BOF decoded lookahead matches Issue #8 PlantSysId (17.2 m str / 17.8 m curve @ 34 mph)
+    # F-150 / Lightning CAN-FD BOF decoded lookahead matches Issues #8 & #12 PlantSysId
+    # (9.8/10.6 m @ 22 mph neighborhood + 15.8/17.6 m @ 34 mph)
     pm_bof = platform_model_for(CAR.FORD_F_150_LIGHTNING_MK1)
     self.assertTrue(pm_bof.use_decoded_lookahead_table)
+    bof_lo22, _, _, _ = pm_bof.lookahead_m(10.0, 0.0003)
+    bof_hi22, _, _, _ = pm_bof.lookahead_m(10.0, 0.0035)
     bof_lo34, _, _, _ = pm_bof.lookahead_m(15.0, 0.0003)
     bof_hi34, _, _, _ = pm_bof.lookahead_m(15.0, 0.0035)
-    self.assertAlmostEqual(bof_lo34, 17.2, delta=0.25)
-    self.assertAlmostEqual(bof_hi34, 17.8, delta=0.25)
+    self.assertAlmostEqual(bof_lo22, 9.8, delta=0.25)
+    self.assertAlmostEqual(bof_hi22, 10.6, delta=0.25)
+    self.assertAlmostEqual(bof_lo34, 15.8, delta=0.25)
+    self.assertAlmostEqual(bof_hi34, 17.6, delta=0.25)
 
     # 2. Curve exit (both left & right curves unwinding toward straight at 25 mph):
     #    kappa_ref + FF MUST NEVER cross zero into the opposite direction (no pull into curb)!
@@ -689,14 +696,82 @@ class TestStratosphereController(unittest.TestCase):
           peak = max(peak, abs(ff.last_straight_lead))
       peaks[name] = peak
     self.assertGreater(peaks["cd6"], peaks["c2"])
-    self.assertGreater(peaks["c2"], peaks["bof"])
-    self.assertGreater(peaks["bof"], peaks["mache"])
-    self.assertGreater(peaks["mache"], 0.000015)
+    self.assertGreater(peaks["c2"], peaks["mache"])
+    self.assertGreater(peaks["mache"], peaks["bof"])
+    self.assertGreater(peaks["bof"], 0.000008)
 
     # 3. Generalized sub-highway delay boost registry preserves CD6 + returns 0.0 for uncalibrated models
     self.assertIn(CAR.LINCOLN_AVIATOR_MK2, FORD_SUBHWY_DELAY_BOOST_S)
     self.assertAlmostEqual(ford_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 16.0, 0.0002), 0.08, places=6)
     self.assertAlmostEqual(ford_subhighway_delay_boost(CAR.FORD_ESCAPE_MK4, 16.0, 0.0002), 0.0, places=6)
+
+  def test_issue12_lightning_delay_overcomp_guard_and_autotune_alignment(self):
+    """Issue #12 regression: CAN-FD BOF initial delay=0.08s, over-compensated FF guard, and 60ms AutoTune alignment."""
+    from opendbc.car import gen_empty_fingerprint
+    from opendbc.car.ford.interface import CarInterface
+    from openpilot.starpilot.car.ford.stratosphere_controller import MODEL_CANFD_BOF_20HZ
+
+    # 1. CAN-FD BOF initial steerActuatorDelay is 0.08 s (lagd initial = 0.28 s vs old 0.42 s),
+    #    while CD6 stays 0.24 s and Mach-E / C2 stay 0.22 s.
+    fp = gen_empty_fingerprint()
+    fp[0][0x5A] = 8
+    fp[2][0x3D6] = 8
+    fp[2][0x186] = 8
+    cp_light = CarInterface.get_params(CAR.FORD_F_150_LIGHTNING_MK1, fp, [], False, False, False)
+    cp_avi = CarInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp, [], False, False, False)
+    cp_me = CarInterface.get_params(CAR.FORD_MUSTANG_MACH_E_MK1, fp, [], False, False, False)
+    self.assertAlmostEqual(cp_light.steerActuatorDelay, 0.08, places=4)
+    self.assertAlmostEqual(cp_avi.steerActuatorDelay, 0.24, places=4)
+    self.assertAlmostEqual(cp_me.steerActuatorDelay, 0.22, places=4)
+
+    # 2. Over-compensation guard: when lagd=0.42 s already exceeds BOF plant lag (0.22 s), FOPDT curve FF
+    #    must attenuate to 0.0 (no extra early inside-line cutting), while staying active at 0.24 s.
+    v = 15.0
+    ff_over = ExactFopdtInverseFF(dt=0.05, model=MODEL_CANFD_BOF_20HZ)
+    ff_nom = ExactFopdtInverseFF(dt=0.05, model=MODEL_CANFD_BOF_20HZ)
+    peak_over = 0.0
+    peak_nom = 0.0
+    for step in range(24):
+      t = step * 0.05
+      k_now = 0.0045 * min(1.0, (t + 0.10) / 0.5)
+      yr = [0.0045 * min(1.0, (t + 0.10 + tt) / 0.5) * v for tt in MODEL_T_IDXS]
+      ff_over.update(k_now, v, yr, 0.42, lane_centering_enabled=True)
+      ff_nom.update(k_now, v, yr, 0.24, lane_centering_enabled=True)
+      peak_over = max(peak_over, abs(ff_over.last_total_ff))
+      peak_nom = max(peak_nom, abs(ff_nom.last_total_ff))
+    self.assertEqual(peak_over, 0.0)
+    self.assertGreater(peak_nom, 0.00005)
+
+    # 3. AutoTune on Lightning uses its 60 ms rack LPF & FOPDT dead-time (NOT CD6's 180 ms + lagd=0.42 s):
+    #    on a +3% oversteering 160/60 ms plant with lagd=0.42 s, FordLowSpeedFactor_ang MUST NOT increase!
+    ctrl = _make_ctrl(CAR.FORD_F_150_LIGHTNING_MK1)
+    self.assertIsNotNone(ctrl.autotuner)
+    self.assertAlmostEqual(ctrl.autotuner._rack_lpf_tau_s, 0.06, places=3)
+    ctrl.inputs.lateral_delay = 0.42
+    dt = 0.05
+    cmd_hist: list[tuple[float, float]] = []
+    k_meas = 0.0
+    ctrl.inputs.get_current_curvature = lambda _cs: k_meas
+    for step in range(260):  # 13 s @ 20 Hz (> 2 full low-speed curve windows)
+      t = step * dt
+      k_des = 0.0035 * math.sin(2.0 * math.pi * 0.18 * t)
+      # Simulate real Lightning RL38 plant (L=160 ms, tau=60 ms) oversteering by +3%
+      u_del = next((val for tt, val in reversed(cmd_hist) if tt <= t - 0.16 + 1e-6), 0.0)
+      k_meas += (1.0 - math.exp(-dt / 0.06)) * (1.03 * u_del - k_meas)
+      cs = SimpleNamespace(
+        out=structs.CarState.new_message(
+          vEgo=v, vEgoRaw=v, yawRate=-k_meas * v, steeringAngleDeg=-math.degrees(k_meas * 77.0),
+          steeringTorque=0.1, steeringPressed=False, canValid=True, aEgo=0.0,
+        ).as_reader(),
+        eps_current_amps=10.0, eps_module_stat=2, eps_voltage_v=14.6,
+        lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+      )
+      cc = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc.actuators.curvature = k_des
+      res = ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+      realized = res.path_angle / max(ctrl.last_lookahead_m, 0.1)
+      cmd_hist.append((t, realized))
+    self.assertLessEqual(ctrl.autotuner.get_targets()["FordLowSpeedFactor_ang"], 1.00)
 
 
 if __name__ == "__main__":

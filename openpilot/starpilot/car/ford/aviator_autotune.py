@@ -292,9 +292,16 @@ class _BucketStats:
 class AviatorAngleAutoTuner:
   """Continuous closed-loop online auto-tuner for Lincoln Aviator angle control."""
 
-  def __init__(self, initial_values: dict[str, float] | None = None, *, is_cd6: bool = True) -> None:
+  def __init__(
+    self,
+    initial_values: dict[str, float] | None = None,
+    *,
+    is_cd6: bool = True,
+    rack_lpf_tau_s: float = RACK_LPF_TAU_S,
+  ) -> None:
     self._lock = threading.Lock()
     self._is_cd6: bool = bool(is_cd6)
+    self._rack_lpf_tau_s: float = max(0.03, min(0.30, float(rack_lpf_tau_s)))
     self._low_speed_min_curv: float = CD6_LOW_SPEED_MIN_CURV if self._is_cd6 else NON_CD6_LOW_SPEED_MIN_CURV
     self._high_speed_min_curv: float = CD6_HIGH_SPEED_MIN_CURV if self._is_cd6 else NON_CD6_HIGH_SPEED_MIN_CURV
     self._t: float = 0.0
@@ -718,12 +725,12 @@ class AviatorAngleAutoTuner:
       if delayed is None:
         return
       cmd_d, v_d, lc_d = delayed
-      # Filter delayed command through the physical 1st-order EPS rack bandwidth (tau=0.18 s)
-      # so high-frequency phase-lead/preview spikes never bias gain_ratio downward.
+      # Filter delayed command through this platform's physical 1st-order EPS rack bandwidth
+      # so high-frequency phase-lead/preview spikes never bias gain_ratio without over-filtering fast CAN-FD racks.
       if self._cmd_filt is None:
         self._cmd_filt = cmd_d
       else:
-        alpha_rack = 1.0 - math.exp(-dt / RACK_LPF_TAU_S)
+        alpha_rack = 1.0 - math.exp(-dt / self._rack_lpf_tau_s)
         self._cmd_filt += alpha_rack * (cmd_d - self._cmd_filt)
       cmd_f = self._cmd_filt
       abs_cmd = abs(cmd_f)

@@ -130,13 +130,14 @@ _MACHE_LOOKAHEAD_LO_T_S = 0.92
 _MACHE_LOOKAHEAD_HI_T_S = 1.10
 
 # 3. CAN-FD Body-on-Frame Trucks & SUVs 20 Hz (F-150 / Lightning RL38-14D003-AA, Expedition, Navigator, Ranger):
-# Calibrated directly from Issue #8 PlantSysId (R^2=0.975-0.989) + ANGLE_GAIN_CANFD_BOF (0.95/0.95):
-#   34 mph (15.2 m/s): 17.2 m gentle / 17.8 m sharp (fixes -14% straight undergain & +15% sharp oversteer)
-#   39 mph (17.5 m/s): 18.2 m gentle / 18.5 m sharp
+# Calibrated directly from Issues #8 & #12 PlantSysId (n=4,347 combined, R^2=0.991):
+#   23 mph (10.4 m/s): 9.8 m gentle / 10.6 m sharp (measured 9.42/10.54 m; fixes +38-54% neighborhood oversteer!)
+#   34 mph (15.0 m/s): 15.8 m gentle / 17.6 m sharp (measured 15.82 m low [n=1,160] / 17.88-18.17 m mid-high)
+#   40 mph (18.0 m/s): 17.6 m gentle / 18.4 m sharp (matches Issue #8 17.42 m high)
 #   65-72 mph (29-32 m/s): 0.95*v straight & curve
 _CANFD_BOF_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 10.0, 15.0, 18.0, 21.5, 24.5, 29.0, 32.0)
-_CANFD_BOF_LOOKAHEAD_LO_M = (0.0, 4.0, 8.0, 11.5, 14.5, 17.2, 18.2, 20.6, 23.3, 27.55, 30.40)
-_CANFD_BOF_LOOKAHEAD_HI_M = (0.0, 4.0, 8.0, 11.5, 14.5, 17.8, 18.5, 20.8, 23.3, 27.55, 30.40)
+_CANFD_BOF_LOOKAHEAD_LO_M = (0.0, 2.4, 4.6, 6.5, 9.8, 15.8, 17.6, 20.4, 23.3, 27.55, 30.40)
+_CANFD_BOF_LOOKAHEAD_HI_M = (0.0, 2.4, 4.8, 6.8, 10.6, 17.6, 18.4, 20.8, 23.3, 27.55, 30.40)
 _CANFD_BOF_LOOKAHEAD_LO_T_S = 0.95
 _CANFD_BOF_LOOKAHEAD_HI_T_S = 0.95
 
@@ -356,22 +357,23 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   lookahead_hi_m=_CANFD_BOF_LOOKAHEAD_HI_M,
   lookahead_lo_t_s=_CANFD_BOF_LOOKAHEAD_LO_T_S,
   lookahead_hi_t_s=_CANFD_BOF_LOOKAHEAD_HI_T_S,
-  inv_entry_scale=0.58,
-  inv_exit_scale=0.34,
-  inv_deadtime_scale=0.58,
-  inv_max_abs_kappa=0.00050,
+  inv_entry_scale=0.35,
+  inv_exit_scale=0.22,
+  inv_deadtime_scale=0.35,
+  inv_max_abs_kappa=0.00042,
   inv_deadzone_city=0.00012,
   inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
-  # Physics-scaled continuous straightaway pole-zero lead for fast CAN-FD BOF racks (tau~90-110 ms)
-  straight_lead_tau_s=0.065,
-  straight_lead_tau_hwy_s=0.055,
-  straight_pole_city_s=0.09,
-  straight_pole_hwy_s=0.12,
-  straight_lead_max_abs=0.00024,
-  straight_lead_e2e_cap_s=0.050,
-  straight_lead_accel_cap=0.12,
+  # Issue #12 PlantSysId v2 proved CAN-FD BOF RL38 keeps a fast 60 ms rack pole on BOTH curves and
+  # straightaways (no slow 240 ms CD6 straightaway pole), so keep straightaway lead gentle to avoid weave.
+  straight_lead_tau_s=0.025,
+  straight_lead_tau_hwy_s=0.030,
+  straight_pole_city_s=0.07,
+  straight_pole_hwy_s=0.11,
+  straight_lead_max_abs=0.00016,
+  straight_lead_e2e_cap_s=0.020,
+  straight_lead_accel_cap=0.09,
 )
 
 MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
@@ -558,7 +560,7 @@ class ExactFopdtInverseFF:
     # 1. Exact speed-scheduled plant dynamics (full yaw frame)
     nom_l = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.dead_time_s)
     tau_plant = _interp_1d(v_ego, cfg.speed_bp_mps, cfg.tau_s)
-    if math.isfinite(lateral_delay_s) and 0.18 <= lateral_delay_s <= 0.60:
+    if math.isfinite(lateral_delay_s) and 0.15 <= lateral_delay_s <= 0.60:
       est_l = _clip(lateral_delay_s - tau_plant, nom_l - cfg.lagd_max_dev_s, nom_l + cfg.lagd_max_dev_s)
       l_plant = (1.0 - cfg.lagd_blend) * nom_l + cfg.lagd_blend * est_l
     else:
@@ -604,6 +606,17 @@ class ExactFopdtInverseFF:
       # Exit dead-time attenuation matches pole exit shaping for clean apex-to-straight transition
       if not entering:
         dead_raw *= (exit_scale / max(entry_scale, 1e-3))
+
+      # Over-compensation guard for fast non-CD6 racks (e.g. CAN-FD Lightning / Mach-E):
+      # when modeld's live lateralDelay already exceeds the physical plant lag (l_plant + tau_plant),
+      # taper extra FOPDT curve advance smoothly to 0 so we never stack early turn-in onto an already
+      # over-led model horizon and cut inside lane lines (Issue #12).
+      if not m.is_cd6 and math.isfinite(lateral_delay_s) and lateral_delay_s > 0.0:
+        overcomp_s = max(0.0, lateral_delay_s - (l_plant + tau_plant))
+        if overcomp_s > 0.0:
+          overcomp_scale = _clip(1.0 - overcomp_s / 0.10, 0.0, 1.0)
+          dead_raw *= overcomp_scale
+          pole_raw *= overcomp_scale
 
       # Smoothly gate FOPDT inverse FF by upcoming road curve magnitude. On highways (>= 23 m/s),
       # require sustained same-sign horizon curvature so alternating straightaway weaves never misfire FF.
@@ -719,8 +732,11 @@ class StratosphereController:
     self.fopdt_inverse = ExactFopdtInverseFF(dt=self._steer_dt, model=self.platform)
     self.smith = AviatorSmithPredictor(dt=self._steer_dt, config=self.platform.plant_config)
 
-    # Online self-calibration
-    self.autotuner = AviatorAngleAutoTuner(is_cd6=self._is_cd6) if self._supports_autotune else None
+    # Online self-calibration (aligned to each platform's own FOPDT rack pole tau)
+    self.autotuner = (
+      AviatorAngleAutoTuner(is_cd6=self._is_cd6, rack_lpf_tau_s=self.platform.plant_config.tau_s[2])
+      if self._supports_autotune else None
+    )
     self._external_saved_sync: bool = False
     self._lane_centering_enabled: bool = False
     self._lane_center_offset_m: float = 0.0
@@ -1243,10 +1259,7 @@ class StratosphereController:
             right_y = float(md.laneLines[2].y[0])
             if 2.6 <= (right_y - left_y) <= 4.8:
               lane_error_m = (left_y + right_y) * 0.5 + self._lane_center_offset_m
-        if pinion_fb:
-          sensor_delay = max(0.12, lat_delay - 0.27) if (math.isfinite(lat_delay) and 0.18 <= lat_delay <= 0.60) else 0.16
-        else:
-          sensor_delay = max(0.15, lat_delay - 0.15) if (math.isfinite(lat_delay) and 0.18 <= lat_delay <= 0.60) else 0.28
+        sensor_delay, _ = self.smith.plant.dynamics(v_ego, lat_delay, pinion_feedback=pinion_fb)
         self.autotuner.observe(
           dt=obs_dt,
           lat_active=True,
