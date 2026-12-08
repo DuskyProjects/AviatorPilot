@@ -16,6 +16,7 @@ import requests
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.prefix import OpenpilotPrefix
+from openpilot.selfdrive.navigation.helpers import VALHALLA_COMMAND_COUNT, navigation_input, valhalla_type
 from openpilot.selfdrive.navigation.mapsd import MapsD
 from openpilot.selfdrive.navigation.navd import REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine, set_banner
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
@@ -489,6 +490,95 @@ class TestRouteTracking(unittest.TestCase):
     self.assertAlmostEqual(tracker.snap(9 * m, 150 * m)[2], 0, places=3)
     self.assertAlmostEqual(tracker.progress, 150, delta=0.5)
     self.assertAlmostEqual(RouteTracker(route).snap(9 * m, 150 * m)[2], 180, places=3)
+
+
+class TestNavModelIntegration(unittest.TestCase):
+  def test_valhalla_type_and_navigation_input(self):
+    self.assertIsNone(valhalla_type('merge', 'right'))
+    self.assertEqual(valhalla_type('depart', 'left'), 3)
+    self.assertEqual(valhalla_type('arrive', 'right'), 5)
+    self.assertEqual(valhalla_type('off ramp', 'left'), 21)
+    self.assertEqual(valhalla_type('off ramp', 'right'), 20)
+    self.assertEqual(valhalla_type('fork', 'slight left'), 24)
+    self.assertEqual(valhalla_type('roundabout', 'right'), 26)
+    self.assertEqual(valhalla_type('turn', 'left'), 15)
+    self.assertEqual(valhalla_type('turn', 'sharp right'), 11)
+    self.assertEqual(valhalla_type('continue', ''), 8)
+
+    # Skips depart (<= 6), merge (None), and passed maneuvers (< 0), picking first active maneuver > 6
+    maneuvers = [
+      SimpleNamespace(type='depart', modifier='straight', distance=10.0),
+      SimpleNamespace(type='merge', modifier='right', distance=40.0),
+      SimpleNamespace(type='turn', modifier='left', distance=20.0),   # already passed once traveled=30
+      SimpleNamespace(type='turn', modifier='right', distance=180.0),  # remaining = 150 m -> 1.5
+    ]
+    vec = navigation_input(maneuvers, traveled=30.0)
+    self.assertEqual(vec.shape, (VALHALLA_COMMAND_COUNT + 1,))
+    self.assertEqual(vec.dtype, np.float32)
+    self.assertEqual(vec[10], 1.0)
+    self.assertAlmostEqual(float(vec[-1]), 1.5, places=5)
+    self.assertEqual(float(vec[:-1].sum()), 1.0)
+
+    # All passed -> zero vector
+    self.assertTrue(np.all(navigation_input(maneuvers, traveled=500.0) == 0.0))
+
+  def test_navd_populates_all_maneuvers(self):
+    pm = MagicMock()
+    values = {'NavDestination': {'latitude': 0, 'longitude': 0.002}, 'LanguageSetting': 'main_en'}
+    sm = MagicMock()
+    sm.valid = dict.fromkeys(('gpsLocation', 'gpsLocationExternal'), True)
+    sm.logMonoTime = dict.fromkeys(sm.valid, time.monotonic_ns())
+    sm.recv_time = dict.fromkeys(sm.valid, time.monotonic())
+    sm.__getitem__.return_value = SimpleNamespace(hasFix=True, latitude=0, longitude=0, bearingDeg=90)
+    engine = route_engine(sm, pm, values)
+    engine.last_position, engine.last_bearing = (0, 0), 90
+    distance = 111.195
+    resp = mapbox_response([
+      {'geometry': {'coordinates': [[0, 0], [0.001, 0]]}, 'distance': distance, 'duration': 10,
+       'maneuver': {'type': 'depart', 'modifier': 'straight'}, 'bannerInstructions': []},
+      {'geometry': {'coordinates': [[0.001, 0], [0.002, 0]]}, 'distance': distance, 'duration': 10,
+       'maneuver': {'type': 'turn', 'modifier': 'right'}, 'bannerInstructions': []},
+    ])
+    with patch('requests.get', return_value=resp):
+      engine.calculate_route((0.002, 0))
+    engine.send_instruction()
+    msg = next(call.args[1] for call in reversed(pm.send.call_args_list) if call.args[0] == 'navInstruction')
+    maneuvers = list(msg.navInstruction.allManeuvers)
+    self.assertEqual(len(maneuvers), 2)
+    self.assertEqual((maneuvers[0].type, maneuvers[1].type, maneuvers[1].modifier), ('depart', 'turn', 'right'))
+    self.assertAlmostEqual(maneuvers[1].distance, distance, delta=1.0)
+    # Move past the first maneuver so only the remaining turn is emitted
+    engine.last_position = (0.0005, 0)
+    engine.send_instruction()
+    msg2 = next(call.args[1] for call in reversed(pm.send.call_args_list) if call.args[0] == 'navInstruction')
+    maneuvers2 = list(msg2.navInstruction.allManeuvers)
+    self.assertEqual(len(maneuvers2), 1)
+    self.assertEqual((maneuvers2[0].type, maneuvers2[0].modifier), ('turn', 'right'))
+    self.assertAlmostEqual(maneuvers2[0].distance, distance / 2, delta=1.0)
+
+  def test_mapsd_extrapolates_along_route_by_speed(self):
+    mapsd = MapsD()
+    route = np.array([[0.0, 0.0], [0.0, 0.01]], dtype=np.float64)
+    mapsd.route = route
+    mapsd.tracker = RouteTracker(route)
+    mapsd.prefetched = True
+    captured = []
+    mapsd.renderer = MagicMock()
+    mapsd.renderer.render.side_effect = lambda lon, lat, bearing, r: (captured.append((lon, lat, bearing)) or (np.ones((SIZE, SIZE), dtype=np.uint8), True))
+    now = 1000.0
+    sm = MagicMock()
+    sm.updated = {'navRoute': False}
+    sm.valid = {'gpsLocation': False, 'gpsLocationExternal': True}
+    sm.recv_time = {'gpsLocationExternal': now - 0.5}
+    sm.logMonoTime = {'gpsLocationExternal': 12345}
+    sm.__getitem__.side_effect = lambda k: SimpleNamespace(hasFix=True, longitude=0.0, latitude=0.0, speed=20.0)
+    with patch('openpilot.selfdrive.navigation.mapsd.time.monotonic', return_value=now), \
+         patch('openpilot.selfdrive.navigation.helpers.time.monotonic', return_value=now):
+      image, ts = mapsd.update(sm)
+    self.assertEqual(ts, 12345)
+    self.assertEqual(len(captured), 1)
+    # 20 m/s * 0.5 s = 10 m ahead north along the route
+    self.assertAlmostEqual(captured[0][1], 10.0 * METER, delta=0.5 * METER)
 
 
 if __name__ == '__main__':

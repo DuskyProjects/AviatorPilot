@@ -118,8 +118,10 @@ class DeveloperLayoutMici(NavScroller):
     self._navigation_toggle = BigParamControl("navigation (alpha)", "NavigationEnabled",
                                               description="Turn-by-turn navigation with a route map. Set a destination from comma connect.")
     self._debug_mode_toggle = BigParamControl("ui debug mode", "ShowDebugInfo",
-                                              toggle_callback=lambda checked: (gui_app.set_show_touches(checked), gui_app.set_show_fps(checked)),
-                                              description="Show touch locations and the UI frame rate.")
+                                              toggle_callback=lambda checked: (gui_app.set_show_touches(checked),
+                                                                               gui_app.set_show_fps(checked),
+                                                                               setattr(ui_state, "show_debug_info", checked)),
+                                              description="Show touch locations, UI frame rate, and onroad GPS / USB3 debug info.")
     self._cellular_off_toggle = BigParamControl("disable cellular", "CellularDisabled",
                                                 description="Hang up cellular data and don't redial. The modem stays registered and the " +
                                                             "SIM is untouched. Remote access over cellular data is unavailable while this is enabled.")

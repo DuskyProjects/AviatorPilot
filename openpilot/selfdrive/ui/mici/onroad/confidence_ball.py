@@ -26,7 +26,12 @@ class ConfidenceBall(Widget):
     super().__init__()
     self._demo = demo
     self._confidence_filter = FirstOrderFilter(-0.5, 0.5, 1 / gui_app.target_fps)
+    self._alpha_filter = FirstOrderFilter(1.0, 0.05, 1 / gui_app.target_fps)
+    self._hidden = False
     self._render_lateral_active = False
+
+  def set_hidden(self, hidden: bool) -> None:
+    self._hidden = hidden
 
   def update_filter(self, value: float):
     self._confidence_filter.update(value)
@@ -53,6 +58,12 @@ class ConfidenceBall(Widget):
                                                         (1 - max(ui_state.sm['modelV2'].meta.disengagePredictions.steerOverrideProbs or [1])))
 
   def _render(self, _):
+    alpha_filter = getattr(self, "_alpha_filter", None)
+    hidden = getattr(self, "_hidden", False)
+    alpha = alpha_filter.update(0.0 if hidden else 1.0) if alpha_filter is not None else (0.0 if hidden else 1.0)
+    if alpha < 1e-2:
+      return
+
     content_rect = rl.Rectangle(
       self.rect.x + self.rect.width - SIDE_PANEL_WIDTH,
       self.rect.y,
@@ -68,6 +79,9 @@ class ConfidenceBall(Widget):
       ui_state.status == UIStatus.DISENGAGED and self._render_lateral_active)
     top_dot_color, bottom_dot_color = confidence_colors(
       self._confidence_filter.x, engaged=engaged, overriding=not engaged and ui_state.status == UIStatus.OVERRIDE)
+    if alpha < 1.0:
+      top_dot_color = rl.Color(top_dot_color.r, top_dot_color.g, top_dot_color.b, round(top_dot_color.a * alpha))
+      bottom_dot_color = rl.Color(bottom_dot_color.r, bottom_dot_color.g, bottom_dot_color.b, round(bottom_dot_color.a * alpha))
 
     draw_circle_gradient(content_rect.x + content_rect.width - status_dot_radius,
                          dot_height, status_dot_radius,

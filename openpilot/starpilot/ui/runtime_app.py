@@ -201,7 +201,11 @@ class StarShellSession(TeslaSpeedActions):
       if profile == Profile.COMPACT:
         self.view.onroad.stock_confidence_layer = lambda rect, state: render_stock_confidence(camera_owner, rect, state)
         self.view.onroad.stock_confidence_reset = camera_owner.reset_stock_confidence_layer
-        self.view.onroad.extra_overlays = lambda rect, state: camera_owner.render_model_source_layer(rect, show_long_indicator=None)
+        def compact_extra_overlays(rect, state):
+          camera_owner.render_model_source_layer(rect, show_long_indicator=None)
+          if hasattr(camera_owner, "render_gps_debug_overlay"):
+            camera_owner.render_gps_debug_overlay(rect)
+        self.view.onroad.extra_overlays = compact_extra_overlays
       else:
         self.view.onroad.extra_overlays = lambda rect, state: camera_owner.render_model_source_layer(rect)
     except Exception:

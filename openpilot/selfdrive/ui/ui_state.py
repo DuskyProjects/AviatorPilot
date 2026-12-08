@@ -177,6 +177,7 @@ class UIState:
     self.experimental_mode: bool = self.params.get_bool("ExperimentalMode")
     self.navigation_enabled = self.params.get_bool("NavigationEnabled")
     self.nav_destination_set = self.params.get("NavDestination") is not None
+    self.show_debug_info: bool = self.params.get_bool("ShowDebugInfo")
     self.jetlink_status_feed = None if self.replay_clock is not None else JetlinkStatusFeed()
     if self.jetlink_status_feed is not None:
       self.jetlink_status_feed.set_enabled(True)
@@ -500,6 +501,7 @@ class UIState:
     self.experimental_mode = self.params.get_bool("ExperimentalMode")
     self.navigation_enabled = self.params.get_bool("NavigationEnabled")
     self.nav_destination_set = self.params.get("NavDestination") is not None
+    self.show_debug_info = self.params.get_bool("ShowDebugInfo")
     raw_chestnut = self.params.get("ChestnutActive")
     self.chestnut_active = raw_chestnut if type(raw_chestnut) is bool else (
       True if raw_chestnut in (b"1", "1") else False if raw_chestnut in (b"0", "0") else None)

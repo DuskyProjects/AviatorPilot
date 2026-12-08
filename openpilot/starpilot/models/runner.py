@@ -324,8 +324,11 @@ class CatalogModelState:
     self.npy["desire"][:] = np.where(desire - self.prev_desire > 0.99, desire, 0)
     self.prev_desire[:] = desire
     for name, value in self.npy.items():
-      if name not in ("desire", "tfm", "big_tfm", "prev_feat") and name in inputs:
-        value[:] = inputs[name]
+      if name not in ("desire", "tfm", "big_tfm", "prev_feat"):
+        if name in inputs:
+          value[:] = inputs[name]
+        elif name in ("nav_map", "navigation"):
+          value[:] = 0
     if shared_warp is None:
       warped = self.warp_frames(pointers, transforms["img"], transforms["big_img"])
     else:

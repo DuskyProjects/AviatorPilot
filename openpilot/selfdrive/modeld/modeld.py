@@ -11,7 +11,7 @@ os.environ.setdefault('AM_POWER_LIMIT', '100')
 from openpilot.starpilot.models.runtime_bridge.runtime import prepare as prepare_model_runtime, selected_legacy
 prepare_model_runtime('driving')
 from tinygrad.device import Buffer, Device
-from tinygrad.dtype import DType, dtypes
+from tinygrad.dtype import DType, dtypes, _from_np_dtype
 if selected_legacy():
   if TYPE_CHECKING:
     from tinygrad_model_runtime.legacy9d.tinygrad_repo.tinygrad.engine.realize import lower_and_compile
@@ -46,6 +46,7 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.navigation.helpers import navigation_input
 from openpilot.starpilot.lateral.lane_change_preferences import LiveLaneChangePolicy
 from openpilot.starpilot.lateral.auto_lane_change import (
   ClockEpochGuard, auto_evidence, auto_trigger_engaged, paired_clocks_ns, session_policy, steering_capable,
@@ -233,9 +234,9 @@ class ModelState:
     # Pack host inputs into one upload to reduce USB transfer overhead for the eGPU.
     self.input_queues = {name: Tensor(np.zeros(shape, dtype=dtype), device=self.model_device).realize()
                          for name, (shape, dtype) in self.input_shapes.items() if name in self.state_pairs}
-    shapes = {'tfm': (2, 3, 3)} | {name: shape for name, (shape, _) in self.input_shapes.items()
-                                   if name not in self.state_pairs and name != 'new_img'}
-    npy_size = sum(round_up(math.prod(shape) * 4, 128) for shape in shapes.values())
+    shapes = {'tfm': ((2, 3, 3), np.dtype(np.float32))} | {name: spec for name, spec in self.input_shapes.items()
+                                                          if name not in self.state_pairs and name != 'new_img'}
+    npy_size = sum(round_up(math.prod(shape) * dtype.itemsize, 128) for shape, dtype in shapes.values())
     self.packed_input = np.zeros(npy_size + 2 * self.frame_copy_size, dtype=np.uint8)
     if selected_legacy():
       self.input_host = Tensor(self.packed_input, device='NPY')._buffer()
@@ -248,9 +249,9 @@ class ModelState:
       self.input_host, self.input_device = host._buffer(), device._buffer()
     self.npy = {}
     offset = 0
-    for name, shape in shapes.items():
-      self.npy[name] = np.ndarray(shape, dtype=np.float32, buffer=self.packed_input, offset=offset)
-      self.input_queues[name] = input_view(self.input_device, shape, dtypes.float32, offset)
+    for name, (shape, dtype) in shapes.items():
+      self.npy[name] = np.ndarray(shape, dtype=dtype, buffer=self.packed_input, offset=offset)
+      self.input_queues[name] = input_view(self.input_device, shape, _from_np_dtype(dtype), offset)
       offset += round_up(self.npy[name].nbytes, 128)
     self.frames = self.packed_input[npy_size:].reshape(2, self.frame_copy_size)
     self.warp_inputs = {'input_frame': input_view(self.input_device, self.frames.shape, dtypes.uint8, npy_size), 'M_inv': self.input_queues.pop('tfm')}
@@ -270,6 +271,9 @@ class ModelState:
     self.prev_desire[:] = inputs['desire_pulse']
     self.npy['traffic_convention'][:] = inputs['traffic_convention']
     self.npy['action_t'][:] = inputs['action_t']
+    for name in ('nav_map', 'navigation'):  # only map models take these
+      if name in self.npy:
+        self.npy[name][:] = inputs.get(name, 0)
 
     if selected_legacy():
       self.input_device.copy_from(self.input_host)
@@ -370,6 +374,7 @@ def main(demo=False):
   vipc_client_main_stream = VisionStreamType.VISION_STREAM_WIDE_ROAD if main_wide_camera else VisionStreamType.VISION_STREAM_NARROW_ROAD
   vipc_client_main = VisionIpcClient("camerad", vipc_client_main_stream, True)
   vipc_client_extra = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, False)
+  vipc_client_map = VisionIpcClient("mapsd", VisionStreamType.VISION_STREAM_MAP, True)
   cloudlog.warning(f"vision stream set up, main_wide_camera: {main_wide_camera}, use_extra_client: {use_extra_client}")
 
   while not vipc_client_main.connect(False):
@@ -504,7 +509,7 @@ def main(demo=False):
   pub_socks = ["modelIdentity", "modelV2", "drivingModelData", "cameraOdometry", "laneChangeAssistWire"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay", "starpilotNavigation", "longitudinalPlan"])
+                  "carControl", "controlsState", "lateralDelay", "starpilotNavigation", "longitudinalPlan", "navInstruction"])
 
   publish_state = PublishState()
   params = Params()
@@ -536,8 +541,13 @@ def main(demo=False):
   lane_clock_guard = ClockEpochGuard(initial_mono_ns, initial_boot_ns, initial_skew_ns)
   DH = DesireHelper(runtime_lane_policy)
   navigation_turn = TurnIntent(params, CP)
+  nav_map, nav_map_time = None, 0.
   lane_status_session = uuid.uuid4().hex
   lane_status_sequence = 0
+
+  def model_wants_nav(active_model) -> bool:
+    states = (active_model.lateral, active_model.longitudinal) if isinstance(active_model, LaboratoryPair) else (active_model,)
+    return any('nav_map' in getattr(state, 'npy', ()) or 'navigation' in getattr(state, 'npy', ()) for state in states)
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -631,6 +641,18 @@ def main(demo=False):
       inputs['prev_action'] = np.array([prev_action.desiredCurvature * max(1.0, v_ego) ** 2,
                                         prev_action.desiredAcceleration], dtype=np.float32)
       inputs['lateral_control_params'] = np.array([v_ego, lat_delay], dtype=np.float32)
+
+    # Map and navigation inputs (only populated when the active model declares them)
+    if model_wants_nav(model):
+      now = time.monotonic()
+      if vipc_client_map.is_connected() or vipc_client_map.connect(False):
+        if (buf_map := vipc_client_map.recv(0)) is not None:
+          nav_map = np.frombuffer(buf_map.data, dtype=np.uint8, count=buf_map.width * buf_map.height).reshape(buf_map.height, buf_map.width).copy()
+          nav_map_time = now
+      if nav_map is not None and now - nav_map_time < 0.5:  # map timeout
+        inputs['nav_map'] = nav_map
+      if sm.valid['navInstruction'] and now - sm.recv_time['navInstruction'] < 2:
+        inputs['navigation'] = navigation_input(sm['navInstruction'].allManeuvers, v_ego * (now - sm.recv_time['navInstruction']))
 
     model.lat_delay = lat_delay
     model.frame_drop_ratio = frame_drop_ratio
