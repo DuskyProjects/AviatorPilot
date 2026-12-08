@@ -497,11 +497,20 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     )
     self.assertAlmostEqual(accel, -0.04, places=3)
     self.assertAlmostEqual(gas, -0.04, places=3)
-    # Hard non-FCW braking drops immediately below 0 from positive accel at -3.5 m/s^3 (zero positive-to-negative hang!)
+    # Moderate braking (-1.0 m/s^2) drops immediately below 0 at -3.5 m/s^3 (zero positive-to-negative hang!)
+    accel_mod, _ = apply_brake_rate_limit(
+      -1.0, -1.0, 2.0, 15.0, CAR.FORD_F_150_MK14, stopping=False, standstill=False, fcw=False,
+    )
+    self.assertAlmostEqual(accel_mod, -0.07, places=3)
+    # Urgent non-FCW braking (-2.0 / -3.0 m/s^2) opens progressively (up to 14.0 m/s^3) to preserve stopping clearance
     accel_hard, _ = apply_brake_rate_limit(
       -2.0, -2.0, 2.0, 15.0, CAR.FORD_F_150_MK14, stopping=False, standstill=False, fcw=False,
     )
-    self.assertAlmostEqual(accel_hard, -0.07, places=3)
+    self.assertAlmostEqual(accel_hard, -0.1657, places=3)
+    accel_urg, _ = apply_brake_rate_limit(
+      -3.0, -3.0, 2.0, 15.0, CAR.FORD_F_150_MK14, stopping=False, standstill=False, fcw=False,
+    )
+    self.assertAlmostEqual(accel_urg, -0.28, places=3)
     # Emergency FCW/AEB passes full braking through immediately with zero rate throttling!
     accel_fcw, gas_fcw = apply_brake_rate_limit(
       -3.0, -3.0, 2.0, 15.0, CAR.FORD_F_150_MK14, stopping=False, standstill=False, fcw=True,

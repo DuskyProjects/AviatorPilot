@@ -256,16 +256,21 @@ def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: f
                           *, stopping: bool, standstill: bool, fcw: bool) -> tuple[float, float]:
   if fcw:
     return float(accel), float(gas)
+  dt = CarControllerParams.ACC_CONTROL_STEP * DT_CTRL
   mild_braking = (
     -1.0 < gas < 0.0 and v_ego >= 5.0 and not (stopping or standstill)
   )
   if mild_braking:
-    accel = max(accel, min(accel_last, 0.0) - 2.0 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL)
+    accel = max(accel, min(accel_last, 0.0) - 2.0 * dt)
     gas = accel
   elif accel < 0.0:
-    accel = max(accel, min(accel_last, 0.0) - 3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL)
+    # Keep everyday moderate braking (up to -1.2 m/s^2) smooth at -3.5 m/s^3 while progressively
+    # opening urgent braking (-1.8..-2.5 m/s^2 -> 6.0..14.0 m/s^3) so sudden stopped-lead
+    # and highway cut-in stops do not lose 3.5-4.0 m of stopping clearance waiting 1.0 s to ramp.
+    jerk_limit = float(np.interp(-accel, [1.2, 1.8, 2.5], [3.5, 6.0, 14.0]))
+    accel = max(accel, min(accel_last, 0.0) - jerk_limit * dt)
   else:
-    accel = max(accel, accel_last - 3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL)
+    accel = max(accel, accel_last - 3.5 * dt)
   return float(accel), float(gas)
 
 

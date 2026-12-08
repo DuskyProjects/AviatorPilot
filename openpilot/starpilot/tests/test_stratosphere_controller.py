@@ -555,6 +555,11 @@ class TestStratosphereController(unittest.TestCase):
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 24.0), 0.0, places=6)
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_MUSTANG_MACH_E_MK1, 16.0), 0.0, places=6)
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_F_150_LIGHTNING_MK1, 16.0), 0.0, places=6)
+    # Curvature fade: full boost on straights (<=0.5/km), midpoint at 1.0/km, 0.0 in loaded curves (>=1.5/km) & NaN fail-closed
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 16.0, abs_curvature=0.0003), 0.08, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 16.0, abs_curvature=0.0010), 0.04, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 16.0, abs_curvature=0.0020), 0.0, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 16.0, abs_curvature=float("nan")), 0.0, places=6)
 
     # 3. GeometryPublicationOwner.delay projects copy without mutating original LiveDelay message
     cp_av = CarInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
@@ -562,9 +567,11 @@ class TestStratosphereController(unittest.TestCase):
       owner = GeometryPublicationOwner(Params(), cp_av)
       orig = messaging.new_message('lateralDelay', valid=True)
       orig.lateralDelay.lateralDelay = 0.406
-      proj_sub = owner.delay(orig, v_ego=17.0)
-      proj_hwy = owner.delay(orig, v_ego=28.0)
+      proj_sub = owner.delay(orig, v_ego=17.0, abs_curvature=0.0002)
+      proj_crv = owner.delay(orig, v_ego=17.0, abs_curvature=0.0025)
+      proj_hwy = owner.delay(orig, v_ego=28.0, abs_curvature=0.0002)
       self.assertAlmostEqual(proj_sub.lateralDelay.lateralDelay, 0.486, places=4)
+      self.assertIs(proj_crv, orig)
       self.assertIs(proj_hwy, orig)
       self.assertAlmostEqual(orig.lateralDelay.lateralDelay, 0.406, places=6)
 

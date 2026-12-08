@@ -20,12 +20,17 @@ class TestDeepAuditBatchA(unittest.TestCase):
     self.assertAlmostEqual(a_fcw, -3.5, places=4)
     self.assertAlmostEqual(g_fcw, -3.5, places=4)
 
-    # Hard non-FCW braking from +2.5 m/s^2 acceleration: jumps immediately negative (<= -0.07), no 0.7 s hang!
+    # Hard urgent non-FCW braking from +2.5 m/s^2 acceleration: opens progressively (~8.29 m/s^3 -> -0.1657), no 1.0 s hang!
     a_hard, _ = apply_brake_rate_limit(-2.0, -2.0, 2.5, 25.0, CAR.LINCOLN_AVIATOR_MK2,
                                        stopping=False, standstill=False, fcw=False)
-    self.assertAlmostEqual(a_hard, -0.07, places=4)
+    self.assertAlmostEqual(a_hard, -0.1657, places=3)
 
-    # Stopping from +1.5 m/s^2 acceleration: jumps immediately negative!
+    # Full urgent braking (-3.0 m/s^2): ramps at 14.0 m/s^3 (-0.28 per 20 ms tick) to preserve stopped-lead gap
+    a_urg, _ = apply_brake_rate_limit(-3.0, -3.0, 2.5, 25.0, CAR.LINCOLN_AVIATOR_MK2,
+                                      stopping=False, standstill=False, fcw=False)
+    self.assertAlmostEqual(a_urg, -0.28, places=4)
+
+    # Stopping from +1.5 m/s^2 acceleration at moderate -1.0 m/s^2: jumps immediately negative at -3.5 m/s^3!
     a_stop, _ = apply_brake_rate_limit(-1.0, -1.0, 1.5, 4.0, CAR.LINCOLN_AVIATOR_MK2,
                                        stopping=True, standstill=False, fcw=False)
     self.assertAlmostEqual(a_stop, -0.07, places=4)
