@@ -109,9 +109,8 @@ CLOSING_BASE_SETTLE_S = 0.35
 CLOSING_LEAD_MIN_S = 0.45
 CLOSING_LEAD_MAX_S = 1.05
 CLOSING_MIN_ERR_DENOM_M = 0.10
-CLOSING_TRIM_PAUSE_FRAC = 0.70
-CLOSING_TRIM_BLEED_FRAC = 0.85
-CLOSING_TRIM_BLEED_RATE = 4.5
+CLOSING_TRIM_PAUSE_FRAC = 0.50
+CLOSING_RELEASE_FRAC = 0.85
 
 
 class ControlMode(StrEnum):
@@ -936,17 +935,14 @@ class LaneCenteringController:
             straight = clip_scalar((0.0009 - abs(base)) / 0.0004, 0.0, 1.0)
             target *= 1.0 - self._highway_center_damping * highway * centered * straight
           target = _damp_centering_reinforcement(target, base, speed, position_error)
-          if remaining_frac < 1.0:
-            if target * position_error > 0.0:
-              target *= remaining_frac
-            if remaining_frac < CLOSING_TRIM_BLEED_FRAC and self._position_trim * position_error > 0.0:
-              self._position_trim *= math.exp(-dt * CLOSING_TRIM_BLEED_RATE * (1.0 - remaining_frac))
+          if remaining_frac < 1.0 and target * position_error > 0.0:
+            target *= remaining_frac
           if hunt > 0.0:
             target *= 1.0 - PINGPONG_MAX_ATTEN * hunt
             self._position_trim *= math.exp(-dt * PINGPONG_TRIM_BLEED_RATE * hunt)
           target = clip_scalar(target + self._position_trim / speed / speed, -MAX_CORRECTION, MAX_CORRECTION)
           closing_release = (
-            remaining_frac < CLOSING_TRIM_BLEED_FRAC
+            remaining_frac < CLOSING_RELEASE_FRAC
             and self._correction * position_error > 0.0
             and abs(target) < abs(self._correction)
           )

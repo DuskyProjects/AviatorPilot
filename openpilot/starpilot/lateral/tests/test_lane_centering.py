@@ -1624,8 +1624,11 @@ class TestUniversalCurbGuard(unittest.TestCase):
     # Parallel steady drift (slope = 0.0) -> full 1.0 authority
     self.assertEqual(_closing_velocity_scale(0.18, 0.0, 18.0, 0.45), 1.0)
 
-    # 2. Live controller: build position trim on steady +0.25 m offset, then angle car back toward center
-    #    at -0.020 rad -> correction releases immediately and trim bleeds BEFORE crossing center!
+    # 2. Live controller: build position trim on steady +0.25 m offset, then:
+    #    (a) gentle closing angle (-0.005 rad, remaining_frac ~ 0.44 < 0.50): steady trim pauses
+    #        (neither winds up further nor bleeds away road-crown/E2E bias) while proportional push drops.
+    #    (b) steep closing angle (-0.020 rad, remaining_frac = 0.0): correction collapses sharply
+    #        before crossing center.
     ctrl = LaneCenteringController(highway_center_damping=0.45, center_damping_min_speed=13.5)
     m_steady = model(left=-1.55, right=2.05)  # center = +0.25 m
     src_steady = observation(m_steady, base_curvature=0.0, measured_curvature=0.0, speed_mps=17.5, lateral_delay_s=0.45)
@@ -1634,14 +1637,23 @@ class TestUniversalCurbGuard(unittest.TestCase):
     self.assertGreater(res_steady.correction, 0.0001)
     self.assertGreater(trim_before, 0.02)
 
+    m_gentle = model(left=-1.55, right=2.05)
+    for idx, shift in ((1, -1.80), (2, +1.80)):
+      m_gentle.laneLines[idx].y = (0.25 - 0.005 * xs + shift).tolist()
+    m_gentle.position.y = (-0.005 * xs).tolist()
+    src_gentle = observation(m_gentle, base_curvature=0.0, measured_curvature=0.0, speed_mps=17.5, lateral_delay_s=0.45)
+    res_gentle = TestCurvePositionFeedback.run_fresh(ctrl, src_gentle, 40, following=False)
+    self.assertGreater(ctrl._position_trim, trim_before * 0.90)
+    self.assertLessEqual(ctrl._position_trim, trim_before)
+    self.assertLess(res_gentle.correction, res_steady.correction * 0.95)
+
     m_ret = model(left=-1.55, right=2.05)
     for idx, shift in ((1, -1.80), (2, +1.80)):
       m_ret.laneLines[idx].y = (0.25 - 0.020 * xs + shift).tolist()
     m_ret.position.y = (-0.020 * xs).tolist()
     src_ret = observation(m_ret, base_curvature=0.0, measured_curvature=0.0, speed_mps=17.5, lateral_delay_s=0.45)
     res_ret = TestCurvePositionFeedback.run_fresh(ctrl, src_ret, 40, following=False)
-    self.assertLess(ctrl._position_trim, trim_before * 0.35)
-    self.assertLess(res_ret.correction, res_steady.correction * 0.35)
+    self.assertLess(res_ret.correction, res_steady.correction * 0.25)
 
     # 3. Suburban centered damping (center_damping_min_speed=13.5) calms 38 mph (17 m/s) straightaways
     #    while default Camry threshold (18.0 m/s) stays untouched at 17 m/s.
