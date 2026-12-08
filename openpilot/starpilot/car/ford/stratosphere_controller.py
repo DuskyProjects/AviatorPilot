@@ -723,6 +723,7 @@ class StratosphereController:
     self.bp_curvature_rate_limited = False
     self.sim_curvature_last = 0.0
     self.angle_human_turn_active = False
+    self._human_turn_release_hold = False
     self.stall_blip_hold_s = 0.0
     self.stall_blip_frames_left = 0
     self.stall_blip_cooldown_s = 0.0
@@ -834,6 +835,7 @@ class StratosphereController:
       self.shared.bp_curvature_deviation_limited = False
       self.shared.precision_type = 1
       self.angle_human_turn_active = False
+      self._human_turn_release_hold = False
       self.shared.human_turn_detector.reset()
       self.stall_blip_hold_s = 0.0
       self.stall_blip_frames_left = 0
@@ -846,10 +848,21 @@ class StratosphereController:
       self.reset_control_state(current_curvature)
       return LateralResult(0.0, 0.0, 0.0, 0.0, 0, 1, 0.0, 0)
 
-    # Human turn override detector (sustained driver press + large wheel angle -> mode 0 reset)
-    human_turn = self.shared.human_turn_detector.update(
+    # Human turn override detector (sustained driver press + large wheel angle -> mode 0 reset).
+    # Keep Mode 0 held through manual unwind until the driver releases steering torque so we never
+    # slam LatCtl_D_Rq=1 mid-turn into active driver input (Route 2b Seg 12/13 CD6 PSCM lockout fix),
+    # then re-enter cleanly with Nexteer ramp_type=3.
+    human_turn_raw = self.shared.human_turn_detector.update(
       True, CS.out.steeringPressed, CS.out.steeringAngleDeg, dt=self._steer_dt,
     )
+    if human_turn_raw:
+      self._human_turn_release_hold = True
+    elif self._human_turn_release_hold:
+      if not CS.out.steeringPressed and abs(float(CS.out.steeringTorque)) < 0.8:
+        self._human_turn_release_hold = False
+        if self._is_nexteer_eps:
+          self.recovery_ramp_frames_left = self._recovery_ramp_frames
+    human_turn = bool(human_turn_raw or self._human_turn_release_hold)
     self.angle_human_turn_active = human_turn
     if human_turn:
       self.shared.path_angle_last = 0.0
@@ -1131,11 +1144,11 @@ class StratosphereController:
       if CS.out.steeringPressed or abs(stall_gap) < 0.5 * _STALL_GAP_MIN:
         self.stall_blip_count = 0
 
-    # Straightaway CAN-FD silent-attenuation backstop: if hands-free recovery curvature >= 0.8 /km
-    # is ignored (< 35% delivered or wrong sign) with zero progress toward target for >= 0.70 s while
-    # straight, pulse Mode 0 to wake the PSCM before the vehicle drifts across a lane boundary.
+    # Straightaway silent-attenuation backstop (CAN-FD + CD6 Nexteer T3T6): if hands-free recovery
+    # curvature >= 0.8 /km is ignored (< 35% delivered or wrong sign) with zero progress toward target
+    # for >= 0.70 s while straight, pulse Mode 0 to wake the PSCM before the vehicle drifts across a lane boundary.
     canfd_atten = (
-      self._is_canfd and not CS.out.steeringPressed and not self.lane_change and v_ego > 9.0
+      (self._is_canfd or self._is_cd6) and not CS.out.steeringPressed and not self.lane_change and v_ego > 9.0
       and abs(desired_curvature) >= _CANFD_ATTEN_MIN_DES
       and abs(stall_gap) >= _CANFD_ATTEN_MIN_GAP
       and (current_curvature * desired_curvature <= 0.0 or abs(current_curvature) < 0.35 * abs(desired_curvature))

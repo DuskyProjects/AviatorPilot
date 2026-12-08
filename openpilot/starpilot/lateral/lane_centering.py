@@ -45,6 +45,7 @@ POSITION_ACQUIRE_SECONDS = 0.5
 POSITION_GAIN = 0.5
 POSITION_MAX_JERK = 0.1
 POSITION_TRACKING_ERROR = 0.1
+POSITION_TRACKING_ERROR_HWY = 0.25
 POSITION_ACQUIRE_ERROR = 0.2
 
 CURB_EDGE_MAX_STD = 1.20
@@ -109,7 +110,7 @@ CLOSING_BASE_SETTLE_S = 0.35
 CLOSING_LEAD_MIN_S = 0.45
 CLOSING_LEAD_MAX_S = 1.05
 CLOSING_MIN_ERR_DENOM_M = 0.10
-CLOSING_TRIM_PAUSE_FRAC = 0.50
+CLOSING_TRIM_PAUSE_FRAC = 0.90
 CLOSING_RELEASE_FRAC = 0.85
 
 
@@ -923,9 +924,12 @@ class LaneCenteringController:
           self._pingpong_last_track_side = self._tracker.side
           self._pingpong_single_s = 0.0 if self._tracker.side is None else (self._pingpong_single_s + dt)
           hunt = self._update_pingpong_intensity(position_error, speed, base, dt)
+          track_err_limit = (POSITION_TRACKING_ERROR +
+                             (POSITION_TRACKING_ERROR_HWY - POSITION_TRACKING_ERROR) *
+                             clip_scalar((speed - 22.0) / 8.0, 0.0, 1.0))
           if (hunt <= 0.2 and remaining_frac >= CLOSING_TRIM_PAUSE_FRAC and
               self._position_age >= POSITION_ACQUIRE_SECONDS and tracking_error is not None and
-              (error * tracking_error <= 0. or abs(tracking_error) <= POSITION_TRACKING_ERROR)):
+              (error * tracking_error <= 0. or abs(tracking_error) <= track_err_limit)):
             limit = MAX_CORRECTION * speed * speed
             rate = clip_scalar(error * POSITION_GAIN * weight * strength / STRENGTH_BASELINE, -POSITION_MAX_JERK, POSITION_MAX_JERK)
             self._position_trim = clip_scalar(self._position_trim + rate * dt, -limit, limit)
@@ -954,7 +958,11 @@ class LaneCenteringController:
         self._position_age = 0.
       allowed = self._tracking_correction(base, target, measured, speed, delay, damp_recovery=True)
       if allowed != target and target != 0.:
-        self._position_trim = clip_scalar(self._position_trim, -abs(allowed) * speed * speed, abs(allowed) * speed * speed)
+        # Clip _position_trim only against the undamped tracking objective (hard spacing rejection);
+        # never amputate learned road-crown bias trim just because damp_recovery moderated output
+        # while the vehicle is still offset on the same side (Route 2b Seg 18/27 fix).
+        trim_bound = self._tracking_correction(base, target, measured, speed, delay, damp_recovery=False)
+        self._position_trim = clip_scalar(self._position_trim, -abs(trim_bound) * speed * speed, abs(trim_bound) * speed * speed)
       target = allowed
     else:
       self._position_trim = 0.

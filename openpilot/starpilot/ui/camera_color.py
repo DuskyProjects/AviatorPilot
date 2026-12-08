@@ -5,11 +5,11 @@ from openpilot.starpilot.ui.runtime_snapshot import display_message
 ROAD_COLOR_SHADER = """
 highp vec3 road_color(highp vec3 rgb, highp float strength) {
   const highp vec3 weights = vec3(0.299, 0.587, 0.114);
-  // YUV conversion can produce channels outside the display range.
-  rgb = clamp(rgb, 0.0, 1.0);
-  // Preserve the muted disengaged look; active states keep the video's original midtones.
+  // YUV conversion can produce channels outside the display range. Apply stock openpilot's
+  // 1/1.28 midtone gamma lift across all states so engaged driving matches stock camera brightness
+  // instead of darkening asphalt and shadows while lane overlays stay at full sRGB brightness.
+  rgb = pow(clamp(rgb, 0.0, 1.0), vec3(1.0 / 1.28));
   if (strength <= 0.2) {
-    rgb = pow(rgb, vec3(1.0 / 1.28));
     highp float gray = dot(rgb, weights);
     rgb = clamp((vec3(gray) + 1.45 * (rgb - vec3(gray)) - 0.5) * 1.25 + 0.5, 0.0, 1.0);
     return mix(vec3(dot(rgb, weights)), rgb, 0.2);
@@ -20,8 +20,7 @@ highp vec3 road_color(highp vec3 rgb, highp float strength) {
   // Taper the boost near neutral, black, and already saturated colors without singling out a hue.
   highp float boost = 0.95 * smoothstep(0.04, 0.20, saturation) * smoothstep(0.03, 0.12, high);
   rgb = vec3(high) - (vec3(high) - rgb) * (1.0 + boost * (1.0 - saturation));
-  rgb *= 1.0 + 0.12 * (high * (3.0 - 2.0 * high) - 1.0);
-  return mix(vec3(dot(rgb, weights)), rgb, strength);
+  return clamp(mix(vec3(dot(rgb, weights)), rgb, strength), 0.0, 1.0);
 }
 """
 

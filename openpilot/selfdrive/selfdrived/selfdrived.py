@@ -187,7 +187,9 @@ class SelfdriveD:
 
     # TODO: de-couple selfdrived with card/conflate on carState without introducing controls mismatches
     self.car_state_poller = messaging.Poller() if self.aol_replay and self.axis_transport_required else None
-    self.car_state_sock = messaging.sub_sock('carState', poller=self.car_state_poller, timeout=20)
+    # Wait up to 26 ms for 100 Hz carState (still 4 ms inside AOL's 30 ms validUntil watchdog) so
+    # routine 21-26 ms USB/pandad jitter never wakes early on stale CS_prev and trips a false 1-frame commIssue.
+    self.car_state_sock = messaging.sub_sock('carState', poller=self.car_state_poller, timeout=26)
 
     ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'lateralManeuverPlan', 'laneChangeAssistWire', 'starpilotLongitudinalPlan']
     if self.aol_replay:

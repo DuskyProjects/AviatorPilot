@@ -575,6 +575,69 @@ class TestStratosphereController(unittest.TestCase):
       self.assertIs(proj_hwy, orig)
       self.assertAlmostEqual(orig.lateralDelay.lateralDelay, 0.406, places=6)
 
+  def test_cd6_human_turn_release_hold_and_silent_attenuation_recovery(self):
+    """Route 2b Seg 12/13 regression: CD6 holds Mode 0 through manual unwind & wakes silent PSCM lockout."""
+    ctrl = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2)
+    ctrl.autotuner = None
+    v_ego = 16.0
+    cc = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc.actuators.curvature = 0.0080
+
+    # 1. Sustained manual turn: press starts below 45 deg (-10 deg), winds to -120 deg for 1.8 s @ 100 Hz
+    for idx in range(180):
+      cs = SimpleNamespace(
+        out=structs.CarState.new_message(
+          vEgo=v_ego, vEgoRaw=v_ego, yawRate=0.0, steeringAngleDeg=(-10.0 if idx == 0 else -120.0),
+          steeringTorque=-2.5, steeringPressed=True, canValid=True,
+        ).as_reader(),
+        eps_current_amps=10.0, eps_module_stat=2, eps_voltage_v=14.1,
+        lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+      )
+      res = ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+    self.assertTrue(ctrl.angle_human_turn_active)
+    self.assertEqual(res.path_angle, 0.0)
+
+    # 2. Wheel unwinds past -45 deg (-34 deg) while driver is STILL pressing (-1.6 Nm):
+    #    MUST stay in Mode 0 instead of slamming LatCtl_D_Rq=1 into driver's hands mid-unwind!
+    cs_unwind = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=v_ego, vEgoRaw=v_ego, yawRate=0.0, steeringAngleDeg=-34.0,
+        steeringTorque=-1.6, steeringPressed=True, canValid=True,
+      ).as_reader(),
+      eps_current_amps=10.0, eps_module_stat=2, eps_voltage_v=14.1,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    res_unwind = ctrl.update_angle_strategy(cc.as_reader(), cs_unwind, cc.as_reader().actuators)
+    self.assertTrue(ctrl.angle_human_turn_active)
+    self.assertEqual(res_unwind.path_angle, 0.0)
+
+    # 3. Driver finishes unwinding and releases wheel (sp=False, tq=0.2 Nm) -> cleanly resumes with ramp_type=3
+    cs_free = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=v_ego, vEgoRaw=v_ego, yawRate=0.0, steeringAngleDeg=-4.0,
+        steeringTorque=0.2, steeringPressed=False, canValid=True,
+      ).as_reader(),
+      eps_current_amps=6.0, eps_module_stat=2, eps_voltage_v=14.1,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    res_free = ctrl.update_angle_strategy(cc.as_reader(), cs_free, cc.as_reader().actuators)
+    self.assertFalse(ctrl.angle_human_turn_active)
+    self.assertEqual(res_free.ramp_type, 3)
+
+    # 4. CD6 silent PSCM attenuation backstop (Seg 13): hands-free desired=-1.27 /km ignored at actual=0.0
+    #    for >= 0.70 s while straight -> automatically pulses Mode 0 to wake the Nexteer T3T6 PSCM!
+    ctrl2 = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2)
+    ctrl2.autotuner = None
+    fired = False
+    for _ in range(100):  # 1.0 s @ 100 Hz
+      cc_rec = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc_rec.actuators.curvature = -0.00127
+      ctrl2.update_angle_strategy(cc_rec.as_reader(), cs_free, cc_rec.as_reader().actuators)
+      if ctrl2.angle_stall_blip_active:
+        fired = True
+        break
+    self.assertTrue(fired, "CD6 straightaway silent-attenuation backstop failed to pulse Mode 0")
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -69,17 +69,17 @@ class TestDeepAuditBatchA(unittest.TestCase):
     from opendbc.car.ford.values import CAR
     from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
 
-    # 1. Ford 10-speed ICE launch slew: standstill seeds <= 0.65, then ramps smoothly at 1.4-1.8 m/s^3 (zero +2.0 slam!)
+    # 1. Ford 10-speed ICE launch slew: standstill seeds <= 0.85, then ramps smoothly at 2.2-2.8 m/s^3 (zero +2.0 slam!)
     _, last = apply_ford_ice_launch_slew(
       1.1, 0.0, 0.0, CAR.LINCOLN_AVIATOR_MK2,
       long_active=True, stopping=False, standstill=True, gas_pressed=False, brake_pressed=False,
     )
-    self.assertAlmostEqual(last, 0.65, places=4)
+    self.assertAlmostEqual(last, 0.85, places=4)
     g1, last = apply_ford_ice_launch_slew(
       2.0, last, 0.5, CAR.LINCOLN_AVIATOR_MK2,
       long_active=True, stopping=False, standstill=False, gas_pressed=False, brake_pressed=False, dt=0.02,
     )
-    self.assertLess(g1, 0.72)
+    self.assertLess(g1, 0.92)
     # Braking passes through immediately with zero lag and resets launch baseline
     gb, last_b = apply_ford_ice_launch_slew(
       -1.5, last, 1.5, CAR.LINCOLN_AVIATOR_MK2,

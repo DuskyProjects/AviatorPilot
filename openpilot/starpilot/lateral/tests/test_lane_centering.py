@@ -1675,3 +1675,38 @@ class TestUniversalCurbGuard(unittest.TestCase):
     r_zero = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), src_sl_zero, 200, following=False)
     self.assertGreater(r_zero.correction, 0.0)
     self.assertLess(r_same.correction, r_zero.correction * 0.60)
+
+  def test_freeway_crown_trim_acquires_and_survives_recovery_damping(self):
+    # Route 2b Seg 18/27 regression: 69 mph (30.8 m/s) banked right sweeper (+1.0 /km) with
+    # ~0.18 m/s^2 steady road-crown bias (+0.00019 /m) and car sitting 20 cm right of center:
+    # (1) _position_trim must acquire (not be paralyzed by 0.10 m/s^2 tracking threshold), and
+    # (2) damp_recovery output scaling must not wipe _position_trim while still displaced right.
+    ctrl = LaneCenteringController(highway_center_damping=0.45, center_damping_min_speed=13.5)
+    x = np.asarray(XS)
+    m = model(std=0.05)
+    center = 0.5 * 0.0010 * x ** 2 - 0.20
+    for idx, shift in ((1, -1.80), (2, +1.80)):
+      m.laneLines[idx].y = (center + shift).tolist()
+    m.position.y = (0.5 * 0.0010 * x ** 2).tolist()
+    src = observation(
+      m, base_curvature=0.0010, measured_curvature=0.00118, speed_mps=30.8, lateral_delay_s=0.40,
+      settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.35),
+    )
+    res = TestCurvePositionFeedback.run_fresh(ctrl, src, 300, following=False)
+    self.assertLess(ctrl._position_trim, -0.05)
+    self.assertLess(res.correction, -0.00008)
+    trim_built = ctrl._position_trim
+
+    # Mild partial recovery (damp_recovery scales output down, but undamped tracking still approves):
+    # _position_trim must be preserved instead of amputated to ~0.
+    m_rec = model(std=0.05)
+    center_rec = 0.5 * 0.0010 * x ** 2 + 0.002 * x - 0.16
+    for idx, shift in ((1, -1.80), (2, +1.80)):
+      m_rec.laneLines[idx].y = (center_rec + shift).tolist()
+    m_rec.position.y = (0.5 * 0.0010 * x ** 2).tolist()
+    src_rec = observation(
+      m_rec, base_curvature=0.0010, measured_curvature=0.0010, speed_mps=30.8, lateral_delay_s=0.40,
+      settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.35),
+    )
+    TestCurvePositionFeedback.run_fresh(ctrl, src_rec, 10, following=False)
+    self.assertLess(ctrl._position_trim, trim_built * 0.50)

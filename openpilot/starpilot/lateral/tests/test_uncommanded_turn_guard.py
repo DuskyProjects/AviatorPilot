@@ -366,6 +366,62 @@ class TestUncommandedTurnGuard(unittest.TestCase):
       self.assertEqual(out_e, 0.0060)
       self.assertFalse(guard.last_clamped)
 
+  def test_route2b_seg33_26mph_left_curve_behind_in_lane_lead_never_clamped(self):
+    # Exact Route 2b Seg 33 Bookmark #2 regression: 22 -> 28 mph entering a real sharp left bend
+    # (-2.7 -> -8.5 /km) behind an in-lane lead at 19.5 m while left line prob briefly dips to 0.23
+    # and right line is missing (rp=0.04). Must pass desired_curvature 100% unchanged!
+    guard = UncommandedTurnGuard()
+    for i in range(200):  # 2.0 s straight approach at 22 mph behind centered lead
+      m_str = _make_model(p_tl=0.0, p_tr=0.01, lane_k=-0.0001, p_l=0.75, p_r=0.03, lead=(18.5, 0.10, 10.0, 1.0))
+      out = guard.update(
+        desired_curvature=0.0002, v_ego=10.0, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.4, steering_angle_deg=0.0, lane_change_active=False,
+        model_v2=m_str, model_valid=True,
+      )
+      self.assertEqual(out, 0.0002)
+
+    # Curve entry: lp briefly dips to 0.23 while lk and md ramp to -3.5..-8.5 /km; lead follows the curve
+    for i in range(250):  # 2.5 s through curve
+      frac = min(1.0, i / 200.0)
+      k = -(0.0010 + 0.0075 * frac)
+      v = 11.2 + 1.5 * frac
+      lp = 0.23 if i < 60 else 0.70
+      lead_y = 0.5 * k * (19.5 ** 2) - 0.10
+      m_crv = _make_model(p_tl=0.0, p_tr=0.01, lane_k=k, p_l=lp, p_r=0.04, lead=(19.5, lead_y, v + 0.2, 1.0))
+      out = guard.update(
+        desired_curvature=k, v_ego=v, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.2, steering_angle_deg=10.0 + 30.0 * frac, lane_change_active=False,
+        model_v2=m_crv, model_valid=True,
+      )
+      self.assertFalse(guard.last_clamped, f"False clamp on real 26 mph left curve at frame {i} (k={k:.4f}, out={out:.4f})")
+      self.assertEqual(out, k)
+
+  def test_mid_hold_lane_or_road_edge_curve_confirmation_immediately_disarms(self):
+    # Even if guard armed on a straight approach, the instant visible lane lines or roadEdges
+    # confirm a genuine sharp curve in the guarded direction, it must immediately disarm!
+    guard = UncommandedTurnGuard()
+    m_arm = _make_model(p_tr=0.75, lane_k=0.0, p_l=0.10, p_r=0.10, lead=(16.0, 1.6, 5.0, 1.0))
+    for _ in range(40):
+      guard.update(
+        desired_curvature=0.0080, v_ego=7.5, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=-3.0, lane_change_active=False,
+        model_v2=m_arm, model_valid=True,
+      )
+    self.assertTrue(guard.last_clamped)
+    # Real curve comes into view on single confident line (p_l=0.60, lane_k=+0.0045)
+    m_real_curve = _make_model(p_tr=0.75, lane_k=0.0045, p_l=0.60, p_r=0.05, lead=(16.0, 1.6, 5.0, 1.0))
+    guard.update(
+      desired_curvature=0.0080, v_ego=7.5, lat_active=True,
+      left_blinker=False, right_blinker=False, steering_pressed=False,
+      steering_torque=0.0, steering_angle_deg=-6.0, lane_change_active=False,
+      model_v2=m_real_curve, model_valid=True,
+    )
+    self.assertFalse(guard.last_clamped)
+    self.assertEqual(guard._guarded_dir, 0)
+
 
 if __name__ == "__main__":
   unittest.main()

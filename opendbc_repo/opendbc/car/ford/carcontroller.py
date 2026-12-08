@@ -123,14 +123,14 @@ def apply_ford_ice_launch_slew(
       gas_pressed or brake_pressed or not math.isfinite(gas) or not math.isfinite(v_ego)):
     return float(gas), 0.0
   if standstill:
-    # Seed post-release baseline modestly so clearing VehStop_D_Stat never hands off a high-gas jump.
-    seed = min(max(float(gas), 0.0), 0.65)
+    # Seed post-release baseline smoothly so clearing VehStop_D_Stat launches crisply without a +2.0 m/s^2 jolt.
+    seed = min(max(float(gas), 0.0), 0.85)
     return float(gas), seed
   if gas <= 0.0:
     return float(gas), 0.0
   if v_ego >= 6.0:
     return float(gas), float(gas)
-  max_jerk = float(np.interp(v_ego, [0.0, 3.5, 6.0], [1.4, 1.8, 3.2]))
+  max_jerk = float(np.interp(v_ego, [0.0, 3.5, 6.0], [2.2, 2.8, 3.6]))
   base = max(0.0, float(gas_last)) if math.isfinite(gas_last) else 0.0
   slewed = min(float(gas), base + max_jerk * max(dt, 1e-3))
   return slewed, slewed

@@ -250,9 +250,9 @@ class LongitudinalPlanner:
       accel_ceiling = min(accel_ceiling, 1.10)
     if self.ford_ice_accel_cap and v_ego < 6.2:
       # Progressive 1st-gear launch ceiling for Ford ICE transmissions: eliminates violent
-      # +2.0-2.4 m/s^2 0-10 mph takeoff surges while releasing full ACCEL_MAX (2.0 m/s^2) as
-      # 2nd gear engages (~13.5 mph) so launches keep up cleanly with traffic.
-      ford_launch_cap = float(np.interp(max(0.0, v_ego), [0.0, 2.5, 4.5, 6.2], [1.08, 1.32, 1.75, ACCEL_MAX]))
+      # +2.4 m/s^2 torque-converter lunges while keeping 0-10 mph launches crisp (~2.1-2.2 s)
+      # and releasing full ACCEL_MAX (2.0 m/s^2) as 2nd gear engages (~13.5 mph).
+      ford_launch_cap = float(np.interp(max(0.0, v_ego), [0.0, 2.5, 4.5, 6.2], [1.45, 1.75, 1.95, ACCEL_MAX]))
       accel_ceiling = min(accel_ceiling, ford_launch_cap)
     if self.max_accel_override is not None:
       accel_ceiling = min(accel_ceiling, self.max_accel_override)

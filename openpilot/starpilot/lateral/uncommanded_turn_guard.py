@@ -25,6 +25,7 @@ from openpilot.common.realtime import DT_CTRL
 ARM_SPEED_MPS = 5.0                  # ~11 mph minimum to arm Triggers A/B (allow slow parking/driveway maneuvers)
 DISARM_SPEED_MPS = 3.0               # ~6.7 mph hysteresis floor once Triggers A/B armed
 LOW_SPEED_ARM_MPS = 1.5              # ~3.4 mph minimum for Trigger C (stoplight/intersection departing lead)
+LOW_SPEED_TRIGGER_MAX_MPS = 8.0      # ~17.9 mph ceiling for Trigger C (never fire on 25+ mph sweeping roads)
 LOW_SPEED_DISARM_MPS = 0.8           # ~1.8 mph hysteresis floor once Trigger C armed
 LEAD_TRACK_MIN_SPEED_MPS = 0.5       # keep tracking centered lead baseline while rolling off a stoplight
 POST_BLINKER_GRACE_S = 3.5           # let an auto-cancelled blinkered turn finish unwinding
@@ -48,7 +49,13 @@ BASELINE_QUIET_PROB = 0.22
 BASELINE_TAU_S = 1.2
 PRE_CURVE_ABORT_K = 0.0028           # already in a genuine sharp curve before turn pull rose
 LANE_CURVE_CONFIRM_PROB = 0.55       # both lines confident & curving -> real curve, do not arm
+SINGLE_LINE_CURVE_CONFIRM_PROB = 0.55  # single confident line curving sharply -> real curve
+LEAD_DECURVE_MIN_PROB = 0.20         # subtract lane curvature even across brief curve-entry line dips
 LANE_CURVE_CONFIRM_K = 0.0020
+SINGLE_LINE_CURVE_CONFIRM_K = 0.0022
+ROAD_EDGE_CURVE_MAX_STD = 0.70
+ROAD_EDGE_SINGLE_MAX_STD = 0.55
+ROAD_EDGE_CURVE_CONFIRM_K = 0.0022
 VISIBLE_LANE_MIN_PROB = 0.45
 MIN_LANE_WIDTH_M = 2.4
 MAX_LANE_WIDTH_M = 5.2
@@ -173,6 +180,67 @@ def _lane_geometry(model_v2: Any, v_ego: float) -> tuple[float, float, float | N
     return p_l, p_r, lane_k, div_y
   except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
     return 0.0, 0.0, None, None
+
+
+def _road_edge_curvature(model_v2: Any, v_ego: float) -> float | None:
+  """Return heading-invariant 3-point curvature from confident roadEdges, or None if unavailable."""
+  try:
+    edges = getattr(model_v2, "roadEdges", None)
+    stds = getattr(model_v2, "roadEdgeStds", None)
+    if edges is None or stds is None or len(edges) < 2 or len(stds) < 2:
+      return None
+    s_l = float(stds[0])
+    s_r = float(stds[1])
+    if not (math.isfinite(s_l) and math.isfinite(s_r)):
+      return None
+    look_d = max(10.0, min(25.0, v_ego * 1.0))
+    half_d = 0.5 * look_d
+    ks = []
+    use_both = (0.0 <= s_l <= ROAD_EDGE_CURVE_MAX_STD and 0.0 <= s_r <= ROAD_EDGE_CURVE_MAX_STD)
+    for idx, std in ((0, s_l), (1, s_r)):
+      max_std = ROAD_EDGE_CURVE_MAX_STD if use_both else ROAD_EDGE_SINGLE_MAX_STD
+      if not (0.0 <= std <= max_std):
+        continue
+      e0 = _interp_xy(edges[idx].x, edges[idx].y, 0.0)
+      e1 = _interp_xy(edges[idx].x, edges[idx].y, half_d)
+      e2 = _interp_xy(edges[idx].x, edges[idx].y, look_d)
+      if None in (e0, e1, e2):
+        continue
+      ks.append(4.0 * (e2 - 2.0 * e1 + e0) / (look_d * look_d))
+    if not ks:
+      return None
+    if len(ks) == 2:
+      # Require both road edges to agree in curvature direction before averaging
+      if ks[0] * ks[1] <= 0.0 and max(abs(ks[0]), abs(ks[1])) > 0.0015:
+        return None
+      return 0.5 * (ks[0] + ks[1])
+    return ks[0]
+  except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+    return None
+
+
+def _curve_confirmed(
+  direction: int,
+  p_l: float,
+  p_r: float,
+  lane_k: float | None,
+  edge_k: float | None,
+  *,
+  low_speed_trigger: bool = False,
+) -> bool:
+  """True when visible lane lines or confident road edges confirm a genuine road curve in direction."""
+  if direction == 0:
+    return False
+  if lane_k is not None:
+    if min(p_l, p_r) >= LANE_CURVE_CONFIRM_PROB and (lane_k * direction) >= LANE_CURVE_CONFIRM_K:
+      return True
+    if max(p_l, p_r) >= SINGLE_LINE_CURVE_CONFIRM_PROB and (lane_k * direction) >= SINGLE_LINE_CURVE_CONFIRM_K:
+      return True
+    if low_speed_trigger and max(p_l, p_r) >= LEAD_DECURVE_MIN_PROB and (lane_k * direction) >= SINGLE_LINE_CURVE_CONFIRM_K:
+      return True
+  if edge_k is not None and (edge_k * direction) >= ROAD_EDGE_CURVE_CONFIRM_K:
+    return True
+  return False
 
 
 def _lead_observation(model_v2: Any) -> tuple[float, float, float] | None:
@@ -360,16 +428,19 @@ class UncommandedTurnGuard:
 
     p_left, p_right = _turn_probabilities(model_v2)
     p_l, p_r, lane_k, div_y = _lane_geometry(model_v2, v_ego)
+    edge_k = _road_edge_curvature(model_v2, v_ego)
 
     # Track nearby lead lateral excursion relative to the road lane (model frame: +y = right, -y = left).
-    # Subtract visible road curvature 0.5*lane_k*lx^2 so an in-lane lead rounding a real curve is not
-    # misclassified as turning out of the lane. Track continuously down to 0.5 m/s so a lead that starts
-    # centered at a stoplight and sweeps outward while launching is caught immediately.
+    # Subtract visible road curvature 0.5*road_k*lx^2 (retaining lane_k across brief curve-entry line dips
+    # down to LEAD_DECURVE_MIN_PROB, or confident roadEdges) so an in-lane lead rounding a real curve is
+    # never misclassified as turning out of the lane (Route 2b Seg 33 fix). Track continuously down to
+    # 0.5 m/s so a lead that starts centered at a stoplight and sweeps outward while launching is caught.
     lead = _lead_observation(model_v2)
     if lead is not None:
       lx, ly, lv = lead
-      if lane_k is not None and max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB:
-        ly = ly - 0.5 * lane_k * lx * lx
+      road_k_for_lead = lane_k if (lane_k is not None and max(p_l, p_r) >= LEAD_DECURVE_MIN_PROB) else edge_k
+      if road_k_for_lead is not None:
+        ly = ly - 0.5 * road_k_for_lead * lx * lx
       if self._lead_y_ema is None:
         self._lead_y_ema = ly
         self._lead_y_base = ly
@@ -444,8 +515,10 @@ class UncommandedTurnGuard:
       # Trigger C: Unmarked intersection / stoplight launch where a close lead started dead-center
       # in front of ego and swept sharply outward while modelV2 bends toward the departing lead
       # even without firing turnLeft/turnRight desirePrediction or visible intersection lane lines.
+      # Strictly capped to low intersection speeds (<= 8.0 m/s / ~18 mph) so sweeping suburban
+      # curves behind an in-lane lead (Route 2b Seg 33 @ 26 mph) can never false-arm Trigger C.
       elif (
-        v_ego >= LOW_SPEED_ARM_MPS
+        LOW_SPEED_ARM_MPS <= v_ego <= LOW_SPEED_TRIGGER_MAX_MPS
         and recent_close_sweep_dir == recent_lead_dir
         and max(p_l, p_r) < VISIBLE_LANE_MIN_PROB
         and abs(self._baseline_k) <= LEAD_PULL_STRAIGHT_LANE_MAX_K
@@ -456,11 +529,10 @@ class UncommandedTurnGuard:
         armed_low_speed = True
 
       if cand_dir != 0:
-        # Never arm if already inside a sharp road curve or visible lane geometry confirms a curve.
+        # Never arm if already inside a sharp road curve or visible lane/road-edge geometry confirms a curve.
         already_curving = (self._baseline_k * cand_dir) >= PRE_CURVE_ABORT_K
-        lanes_confirm_curve = lane_k is not None and (
-          (min(p_l, p_r) >= LANE_CURVE_CONFIRM_PROB and (lane_k * cand_dir) >= LANE_CURVE_CONFIRM_K)
-          or (max(p_l, p_r) >= 0.65 and (lane_k * cand_dir) >= 0.0022)
+        lanes_confirm_curve = _curve_confirmed(
+          cand_dir, p_l, p_r, lane_k, edge_k, low_speed_trigger=armed_low_speed,
         )
         # Never arm if driver is already steering into cand_dir
         if torque_units_nm:
@@ -490,6 +562,11 @@ class UncommandedTurnGuard:
     # Maintain or release active guard
     if self._guarded_dir != 0:
       d = self._guarded_dir
+      # Never hold steering straight through a corner once lane lines or road edges confirm a real curve.
+      if _curve_confirmed(d, p_l, p_r, lane_k, edge_k):
+        self._rearm_block_dir = d
+        self._disarm(desired_curvature=desired_curvature, release_tau_s=YIELD_RELEASE_TAU_S)
+        return self._apply_release(desired_curvature, dt)
       p_dir = p_right if d > 0 else p_left
       ref = self._frozen_ref_k
       if max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB and lane_k is not None and abs(lane_k) <= REF_CLAMP_K:
