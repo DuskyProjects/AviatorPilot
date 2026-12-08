@@ -638,6 +638,66 @@ class TestStratosphereController(unittest.TestCase):
         break
     self.assertTrue(fired, "CD6 straightaway silent-attenuation backstop failed to pulse Mode 0")
 
+  def test_cross_ford_transfers_c2_silent_attenuation_and_scaled_straightaway_lead(self):
+    """Cross-Ford transfer: C2/CD4 gets silent-attenuation wake pulse & all Ford families get scaled straight lead."""
+    from openpilot.starpilot.car.ford.stratosphere_controller import (
+      MODEL_CANFD_BOF_20HZ,
+      MODEL_CANFD_MACHE_20HZ,
+      MODEL_CAN_C2_CD4_20HZ,
+    )
+    from openpilot.starpilot.lateral.gm_geometry_runtime import FORD_SUBHWY_DELAY_BOOST_S, ford_subhighway_delay_boost
+
+    # 1. C2 Classic CAN (Escape MK4 / Bronco Sport) now also gets closed-loop silent-attenuation wake pulse
+    for fp in (CAR.FORD_ESCAPE_MK4, CAR.FORD_BRONCO_SPORT_MK1):
+      ctrl = _make_ctrl(fp)
+      ctrl.autotuner = None
+      cs_free = SimpleNamespace(
+        out=structs.CarState.new_message(
+          vEgo=16.0, vEgoRaw=16.0, yawRate=0.0, steeringAngleDeg=0.0,
+          steeringTorque=0.1, steeringPressed=False, canValid=True,
+        ).as_reader(),
+        eps_current_amps=0.0, eps_module_stat=2, eps_voltage_v=0.0,
+        lat_ctl_telemetry_seen=False, lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+      )
+      fired = False
+      for _ in range(25):  # 1.25 s @ 20 Hz
+        cc_rec = structs.CarControl.new_message(enabled=True, latActive=True)
+        cc_rec.actuators.curvature = -0.0012
+        ctrl.update_angle_strategy(cc_rec.as_reader(), cs_free, cc_rec.as_reader().actuators)
+        if ctrl.angle_stall_blip_active:
+          fired = True
+          break
+      self.assertTrue(fired, f"{fp} silent-attenuation backstop failed to pulse Mode 0")
+
+    # 2. Continuous cycle-0 straightaway rack-pole lead scales cleanly across all Ford families (CD6 > C2 > BOF > Mach-E)
+    v = 18.0
+    zeros = [0.0] * len(MODEL_T_IDXS)
+    peaks = {}
+    for name, mdl, dt in (
+      ("cd6", MODEL_CD6_100HZ, 0.01),
+      ("c2", MODEL_CAN_C2_CD4_20HZ, 0.05),
+      ("bof", MODEL_CANFD_BOF_20HZ, 0.05),
+      ("mache", MODEL_CANFD_MACHE_20HZ, 0.05),
+    ):
+      ff = ExactFopdtInverseFF(dt=dt, model=mdl)
+      peak = 0.0
+      steps = int(round(1.5 / dt))
+      for s in range(steps):
+        k_wave = 0.00050 * math.sin(2.0 * math.pi * 0.18 * (s * dt))
+        ff.update(k_wave, v, zeros, 0.35, hunt_intensity=0.0, lane_centering_enabled=True)
+        if s * dt >= 0.30:
+          peak = max(peak, abs(ff.last_straight_lead))
+      peaks[name] = peak
+    self.assertGreater(peaks["cd6"], peaks["c2"])
+    self.assertGreater(peaks["c2"], peaks["bof"])
+    self.assertGreater(peaks["bof"], peaks["mache"])
+    self.assertGreater(peaks["mache"], 0.000015)
+
+    # 3. Generalized sub-highway delay boost registry preserves CD6 + returns 0.0 for uncalibrated models
+    self.assertIn(CAR.LINCOLN_AVIATOR_MK2, FORD_SUBHWY_DELAY_BOOST_S)
+    self.assertAlmostEqual(ford_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 16.0, 0.0002), 0.08, places=6)
+    self.assertAlmostEqual(ford_subhighway_delay_boost(CAR.FORD_ESCAPE_MK4, 16.0, 0.0002), 0.0, places=6)
+
 
 if __name__ == "__main__":
   unittest.main()

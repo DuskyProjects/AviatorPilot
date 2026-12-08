@@ -243,6 +243,8 @@ class FordPlatformModel:
   straight_pole_city_s: float = 0.07
   straight_pole_hwy_s: float = 0.11
   straight_lead_max_abs: float = 0.00020
+  straight_lead_e2e_cap_s: float = 0.040
+  straight_lead_accel_cap: float = 0.11
 
   def lookahead_m(
     self,
@@ -337,6 +339,8 @@ MODEL_CD6_100HZ = FordPlatformModel(
   straight_pole_city_s=0.14,
   straight_pole_hwy_s=0.16,
   straight_lead_max_abs=0.00035,
+  straight_lead_e2e_cap_s=0.12,
+  straight_lead_accel_cap=0.16,
 )
 
 MODEL_CANFD_BOF_20HZ = FordPlatformModel(
@@ -360,6 +364,14 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
+  # Physics-scaled continuous straightaway pole-zero lead for fast CAN-FD BOF racks (tau~90-110 ms)
+  straight_lead_tau_s=0.065,
+  straight_lead_tau_hwy_s=0.055,
+  straight_pole_city_s=0.09,
+  straight_pole_hwy_s=0.12,
+  straight_lead_max_abs=0.00024,
+  straight_lead_e2e_cap_s=0.050,
+  straight_lead_accel_cap=0.12,
 )
 
 MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
@@ -383,6 +395,14 @@ MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
   inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
+  # Gentle continuous straightaway lead tuned for Mach-E's crisp GE1 rack (zero curve-exit kick)
+  straight_lead_tau_s=0.045,
+  straight_lead_tau_hwy_s=0.045,
+  straight_pole_city_s=0.08,
+  straight_pole_hwy_s=0.11,
+  straight_lead_max_abs=0.00020,
+  straight_lead_e2e_cap_s=0.040,
+  straight_lead_accel_cap=0.10,
 )
 
 MODEL_CANFD_SUV_20HZ = FordPlatformModel(
@@ -401,6 +421,13 @@ MODEL_CANFD_SUV_20HZ = FordPlatformModel(
   inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
+  straight_lead_tau_s=0.060,
+  straight_lead_tau_hwy_s=0.050,
+  straight_pole_city_s=0.09,
+  straight_pole_hwy_s=0.12,
+  straight_lead_max_abs=0.00022,
+  straight_lead_e2e_cap_s=0.045,
+  straight_lead_accel_cap=0.11,
 )
 
 MODEL_CAN_C2_CD4_20HZ = FordPlatformModel(
@@ -419,6 +446,14 @@ MODEL_CAN_C2_CD4_20HZ = FordPlatformModel(
   inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
+  # Physics-scaled continuous straightaway pole cancellation for 20 Hz Classic CAN C2/CD4 racks (tau~170-190 ms)
+  straight_lead_tau_s=0.10,
+  straight_lead_tau_hwy_s=0.08,
+  straight_pole_city_s=0.12,
+  straight_pole_hwy_s=0.14,
+  straight_lead_max_abs=0.00028,
+  straight_lead_e2e_cap_s=0.075,
+  straight_lead_accel_cap=0.13,
 )
 
 
@@ -644,14 +679,12 @@ class ExactFopdtInverseFF:
     cmd_straight_gate = _clip((0.00180 - abs(float(kappa_ref))) / 0.00060, 0.0, 1.0)
     straight_gate = road_straight_gate * cmd_straight_gate
     lead_sched = _interp_1d(v_ego, (18.0, 25.0), (m.straight_lead_tau_s, m.straight_lead_tau_hwy_s))
-    e2e_lead_cap = 0.12 if m.is_cd6 else 0.035
-    base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, e2e_lead_cap)) * (1.0 - ff_activity)
+    base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, m.straight_lead_e2e_cap_s)) * (1.0 - ff_activity)
     net_lead_tau = (base_lead + cfg.damper_extra_lead_s * h) * straight_gate
     # Exact pole-cancelled lead: kappa_ref passes through with ZERO lag on large steps/evasive maneuvers,
     # while ONLY the extra straightaway derivative lead bonus is bounded by lateral accel & max_abs.
     scale_lead = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
-    lead_accel_cap = 0.16 if m.is_cd6 else 0.10
-    lead_cap = min(m.straight_lead_max_abs, lead_accel_cap / max(v_ego * v_ego, 1.0))
+    lead_cap = min(m.straight_lead_max_abs, m.straight_lead_accel_cap / max(v_ego * v_ego, 1.0))
     lead_bonus = _clip(net_lead_tau * df_dt, -lead_cap, lead_cap) * scale_lead
     straight_out = float(kappa_ref) + lead_bonus
 
@@ -1144,11 +1177,11 @@ class StratosphereController:
       if CS.out.steeringPressed or abs(stall_gap) < 0.5 * _STALL_GAP_MIN:
         self.stall_blip_count = 0
 
-    # Straightaway silent-attenuation backstop (CAN-FD + CD6 Nexteer T3T6): if hands-free recovery
-    # curvature >= 0.8 /km is ignored (< 35% delivered or wrong sign) with zero progress toward target
-    # for >= 0.70 s while straight, pulse Mode 0 to wake the PSCM before the vehicle drifts across a lane boundary.
+    # Straightaway silent-attenuation backstop (ALL Ford/Lincoln angle platforms — CD6, CAN-FD, and C2/CD4):
+    # if hands-free recovery curvature >= 0.8 /km is ignored (< 35% delivered or wrong sign) with zero progress
+    # toward target for >= 0.70 s while straight, pulse Mode 0 to wake the PSCM before lane departure.
     canfd_atten = (
-      (self._is_canfd or self._is_cd6) and not CS.out.steeringPressed and not self.lane_change and v_ego > 9.0
+      not CS.out.steeringPressed and not self.lane_change and v_ego > 9.0
       and abs(desired_curvature) >= _CANFD_ATTEN_MIN_DES
       and abs(stall_gap) >= _CANFD_ATTEN_MIN_GAP
       and (current_curvature * desired_curvature <= 0.0 or abs(current_curvature) < 0.35 * abs(desired_curvature))

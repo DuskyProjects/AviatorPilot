@@ -780,6 +780,8 @@ def analyze_route_segments(
     lat_active = False
     long_active = False
     desired_curv = 0.0
+    model_des_curv: float | None = None
+    roll_rad: float | None = None
     actual_curv_last = 0.0
     last_lat_drift_t = -1e9
     live_delay_s = DEFAULT_DELAY_S
@@ -887,7 +889,7 @@ def analyze_route_segments(
           "carState", "controlsState", "carControl", "modelV2",
           "pandaStates", "selfdriveState", "lateralDelay", "liveDelay", "logMessage",
           "longitudinalPlan", "starpilotLongitudinalPlan", "radarState", "userBookmark",
-          "slcVisionObservation", "sendcan", "can",
+          "slcVisionObservation", "sendcan", "can", "vehicleParameters", "liveParameters",
         ):
           continue
 
@@ -902,7 +904,7 @@ def analyze_route_segments(
           continue
 
         if which == "can":
-          sysid.observe_can(event.can, lat_active=lat_active)
+          sysid.observe_can(event.can, lat_active=lat_active, t_s=t_s)
           continue
 
         if which == "carState":
@@ -1019,6 +1021,12 @@ def analyze_route_segments(
         elif which == "userBookmark":
           if len(bookmarks) < 16:
             bookmarks.append(_snapshot("user_bookmark", t_s))
+
+        elif which in ("vehicleParameters", "liveParameters"):
+          vp = event.vehicleParameters if which == "vehicleParameters" else event.liveParameters
+          rv = float(getattr(vp, "roll", float("nan")))
+          if math.isfinite(rv) and abs(rv) < 0.5:
+            roll_rad = rv
 
         elif which in ("lateralDelay", "liveDelay"):
           msg = event.lateralDelay if which == "lateralDelay" else event.liveDelay
@@ -1238,6 +1246,8 @@ def analyze_route_segments(
           act = getattr(md, "action", None)
           if act is not None:
             model_should_stop = bool(getattr(act, "shouldStop", False))
+            md_c = float(getattr(act, "desiredCurvature", float("nan")))
+            model_des_curv = md_c if math.isfinite(md_c) else None
           ori = getattr(md, "orientationRate", None)
           ori_z = getattr(ori, "z", None) if ori is not None else None
           if ori_z is not None and len(ori_z) >= 13 and v_ego >= 8.0:
@@ -1306,6 +1316,14 @@ def analyze_route_segments(
           if not valid_center:
             continue
           lane_last_valid_t = t_s
+          lc_delta = (desired_curv - model_des_curv) if model_des_curv is not None else None
+          sysid.observe_lane_centering(
+            v_ego=v_ego,
+            center_m=center_m,
+            roll_rad=roll_rad,
+            lc_curv=lc_delta,
+            clean_both_lines=bool(road_straight_now and abs(steering_torque) < MAX_DRIVER_TORQUE_NM),
+          )
           offset_cm = center_m * 100.0
           if len(lane_offsets_cm) < 50000:
             lane_offsets_cm.append(offset_cm)

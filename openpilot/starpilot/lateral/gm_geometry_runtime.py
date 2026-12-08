@@ -7,20 +7,22 @@ from opendbc.car.ford.values import FORD_CD6_CARS
 from openpilot.starpilot.lateral.torque_settings import DOCUMENT_KEY, MAX_DOCUMENT_BYTES, GeometryProfile, parse_document
 from openpilot.starpilot.saved_source import read_saved
 
-# Ford CD6 (Aviator / Explorer) Nexteer T3T6 PSCM sub-highway straightaway residual delay offset:
-# lagd only calibrates above 50 mph on curves (~0.41 s), whereas Route 27/29 100 Hz system-ID
-# measured ~0.49 s post-cancelled yaw lag on 22-45 mph straightaways while loaded curves stay
-# near lagd's ~0.41 s baseline. Smoothly project +0.08 s across 10-20 m/s (tapered 6-10 & 20-24 m/s)
-# and fade cleanly to 0 in curves (0.5 -> 1.5 /km) so suburban curves never over-advance turn-in.
+# Per-platform Ford sub-highway straightaway residual delay boost table (seconds):
+# lagd calibrates above 50 mph on curves, whereas slower PSCMs (e.g. CD6 Aviator/Explorer, measured via
+# 100 Hz PlantSysId at +0.08 s sub-highway residual) show extra lag on 22-45 mph straightaways while loaded
+# curves stay near lagd's baseline. New Ford models drop directly into FORD_SUBHWY_DELAY_BOOST_S once their
+# Galaxy PlantSysId report confirms a positive subhwyDelayGapS.
 CD6_SUBHWY_DELAY_BOOST_S = 0.08
+FORD_SUBHWY_DELAY_BOOST_S: dict[str, float] = {fp: CD6_SUBHWY_DELAY_BOOST_S for fp in FORD_CD6_CARS}
 CD6_SUBHWY_MAX_DELAY_S = 0.65
 CD6_SUBHWY_CURV_FADE_START = 0.0005
 CD6_SUBHWY_CURV_FADE_END = 0.0015
 
 
-def cd6_subhighway_delay_boost(car_fingerprint: str, v_ego: float | None,
-                               abs_curvature: float | None = None) -> float:
-  if car_fingerprint not in FORD_CD6_CARS or v_ego is None or not math.isfinite(v_ego):
+def ford_subhighway_delay_boost(car_fingerprint: str, v_ego: float | None,
+                                abs_curvature: float | None = None) -> float:
+  base_boost = FORD_SUBHWY_DELAY_BOOST_S.get(car_fingerprint, 0.0)
+  if base_boost <= 0.0 or v_ego is None or not math.isfinite(v_ego):
     return 0.0
   if abs_curvature is None:
     curv_fade = 1.0
@@ -33,7 +35,11 @@ def cd6_subhighway_delay_boost(car_fingerprint: str, v_ego: float | None,
     return 0.0
   ramp_up = max(0.0, min(1.0, (float(v_ego) - 6.0) / 4.0))
   ramp_down = max(0.0, min(1.0, (24.0 - float(v_ego)) / 4.0))
-  return CD6_SUBHWY_DELAY_BOOST_S * min(ramp_up, ramp_down) * curv_fade
+  return base_boost * min(ramp_up, ramp_down) * curv_fade
+
+
+# Backwards-compatible alias for existing callers and tests.
+cd6_subhighway_delay_boost = ford_subhighway_delay_boost
 
 
 @dataclass(frozen=True)

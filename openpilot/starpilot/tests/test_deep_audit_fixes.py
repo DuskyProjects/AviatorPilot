@@ -681,6 +681,97 @@ class TestDeepAuditBatchD(unittest.TestCase):
     self.assertIn("fordPlantLookaheadM", md)
     self.assertIn("fopdtOpenLoop", md)
 
+  def test_plant_sysid_v2_captures_cross_ford_calibration_signals(self):
+    from openpilot.starpilot.galaxy.plant_sysid import (
+      FORD_BRAKE_SYS3_ADDR,
+      FORD_ENG_THROTTLE_ADDR,
+      FORD_EPAS_INFO_ADDR,
+      FORD_LMC_ADDR,
+      FORD_PINION_ADDR,
+      PlantSysIdAccumulator,
+    )
+
+    acc = PlantSysIdAccumulator()
+    acc.start_segment()
+    dt = 0.05  # 20 Hz Classic CAN Ford (e.g. Escape / Bronco Sport / Edge)
+
+    # 1. Clean 1st-gear takeoff from standstill to 16 mph (0 -> 7.2 m/s over 3.5 s) + RPM hang episode
+    for step in range(80):
+      t_s = step * dt
+      v = 0.0 if step < 4 else min(7.5, (step - 4) * dt * 2.1)
+      a_ego = 0.0 if step < 4 else (2.1 if v < 7.5 else 0.0)
+      acc.observe_long_plan(t_s, long_active=True, a_target=1.6, should_stop=False)
+      acc.observe_car_state(
+        t_s, v_ego=v, yaw_rate=0.0, steering_angle_deg=0.0,
+        standstill=(step < 4), a_ego=a_ego, gas_pressed=False, brake_pressed=False,
+      )
+      # Pack 0x204 RPM = 3600 (raw = 1800) + 0x41E drive mode = 3 (Sport) + 0x082 voltage = 13.5V (raw = 150) + 0x07E
+      raw_rpm = 1800  # 3600 rpm -> triggers rpmHangEpisodes after 0.50 s
+      p204 = bytes([0, 0, 0, (raw_rpm >> 8) & 0x1F, raw_rpm & 0xFF, 0, 0, 0])
+      p41e = bytes([0, 0, 0, 0, 0, 3 << 1, 0, 0])
+      p082 = bytes([0, 0, 0, 0, 150, 0, 2 << 5, 0])
+      p07e = bytes(8)
+      acc.observe_can(
+        [
+          SimpleNamespace(address=FORD_ENG_THROTTLE_ADDR, src=0, dat=p204),
+          SimpleNamespace(address=FORD_BRAKE_SYS3_ADDR, src=0, dat=p41e),
+          SimpleNamespace(address=FORD_EPAS_INFO_ADDR, src=0, dat=p082),
+          SimpleNamespace(address=FORD_PINION_ADDR, src=0, dat=p07e),
+        ],
+        lat_active=True,
+        t_s=t_s,
+      )
+
+    # 2. Sub-highway straightaway slow rack-pole FOPDT (16 m/s, L=200 ms, tau=240 ms vs lagd=0.35 s -> +0.09 s gap!)
+    v_sub = 16.0
+    m_sub = 19.0
+    c1_hist: list[tuple[float, float]] = []
+    k_meas = 0.0
+    for step in range(260):
+      t_s = 10.0 + step * dt
+      k_des = 0.00045 * math.sin(2.0 * math.pi * 0.16 * (t_s - 10.0))
+      c1_cmd = k_des * m_sub
+      c1_hist.append((t_s, c1_cmd))
+      c1_del = next((val for tt, val in reversed(c1_hist) if tt <= t_s - 0.20 + 1e-6), 0.0)
+      k_meas += (1.0 - math.exp(-dt / 0.24)) * ((c1_del / m_sub) - k_meas)
+      ra = max(0, min(2047, round(-c1_cmd / 0.0005) + 1000))
+      pkt = bytes([
+        (1000 >> 3) & 0xFF, ((1000 & 7) << 5) | ((4096 >> 8) & 0x1F), 4096 & 0xFF,
+        (ra >> 3) & 0xFF, ((ra & 7) << 5) | (1 << 2), 0, 0, 0,
+      ])
+      acc.observe_sendcan(t_s, [SimpleNamespace(address=FORD_LMC_ADDR, src=0, dat=pkt)])
+      acc.observe_car_state(
+        t_s, v_ego=v_sub, yaw_rate=-k_meas * v_sub, steering_angle_deg=-math.degrees(k_meas * 45.0),
+        standstill=False, a_ego=0.0, gas_pressed=False, brake_pressed=False,
+      )
+      acc.observe_controls(t_s, desired_curv=k_des, actual_curv=k_meas, v_ego=v_sub, clean_settled=(step >= 10), live_delay_s=0.35)
+      acc.observe_lane_centering(v_ego=30.0, center_m=-0.09, roll_rad=math.radians(3.0), lc_curv=-0.00005, clean_both_lines=True)
+
+    # 3. Silent PSCM attenuation episode (desired=-1.2 /km ignored at 0.0 for 0.85 s)
+    for step in range(20):
+      t_s = 30.0 + step * dt
+      acc.observe_controls(t_s, desired_curv=-0.0012, actual_curv=0.0, v_ego=16.0, clean_settled=True, live_delay_s=0.35)
+
+    res = acc.finalize()
+    self.assertEqual(res["version"], 2)
+    self.assertIn("fopdtSubhwyStraightOpenLoop", res)
+    self.assertGreater(res["fopdtSubhwyStraightOpenLoop"]["bestR2"], 0.90)
+    self.assertIn("liveDelayBySpeed", res)
+    self.assertGreater(res["liveDelayBySpeed"]["subhwyDelayGapS"], 0.02)
+    self.assertEqual(res["canDiscovery"]["driveModesSeen"], [3])
+    self.assertIn("0x082", res["canDiscovery"]["canPresence"])
+    self.assertIn("0x204", res["canDiscovery"]["canPresence"])
+    self.assertAlmostEqual(res["canControl"]["minEpsVoltageV"], 13.5, places=1)
+    self.assertGreaterEqual(res["canControl"]["silentAttenEpisodes"], 1)
+    self.assertGreaterEqual(len(res["longitudinalPlant"]["takeoffs"]), 1)
+    self.assertIsNotNone(res["longitudinalPlant"]["takeoffs"][0]["t10MphS"])
+    self.assertTrue(res["longitudinalPlant"]["rpmProfile"]["rpmSeen"])
+    self.assertAlmostEqual(res["longitudinalPlant"]["rpmProfile"]["maxRpmSub49Mph"], 3600.0, places=0)
+    self.assertGreaterEqual(res["longitudinalPlant"]["rpmProfile"]["rpmHangEpisodes"], 1)
+    self.assertIn("highway", res["laneCenteringProfile"])
+    self.assertAlmostEqual(res["laneCenteringProfile"]["highway"]["centerMeanCm"], -9.0, places=1)
+    self.assertAlmostEqual(res["laneCenteringProfile"]["highway"]["rollMeanDeg"], 3.0, places=1)
+
 
 if __name__ == "__main__":
   unittest.main()
