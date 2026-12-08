@@ -28,7 +28,7 @@ Every percentage below is measured across **900,000+ frames of real road data** 
 | **City & Neighborhood Turns (`11–38 mph`)** | **~15–41% tighter tracking**, up to **~70% stronger low-speed response** | Crisp turn-in without sluggish understeer, plus **~45–80% gentler acceleration** during manual or signaled turns so the car never floors it mid-turn. |
 | **Mustang Mach-E Steering** | Gentle bends **`77.4%` -> `~100%`**, sharp turns **`120.1%` -> `~100%`** (**`97.6–98.8%`** match) | Natural, balanced steering from neighborhood corners to `70+ mph` highways with zero curve-exit opposite-pull kicks. |
 | **F-150 / Lightning Steering** | Fixed **`14%`** weak straightaway response & **`15%`** sharp-turn oversteer (**`97.5–99.3%`** match) | Locked-in steering feel on wide trucks with automatic recovery if the steering rack softens after a manual nudge. |
-| **Lane Centering & Anti-Weave** | **~15–29% steadier** (within **`0.2 in`** average), **~68% less highway ping-ponging**, up to **`50%`** sway damping | Calms side-to-side weave on **both two-line and single-line** roads without softening real bends, and stays centered in narrow local lanes. |
+| **Lane Centering & Anti-Weave** | **~15–29% steadier** (within **`0.2 in`** average), **~51–58% less overshoot** (**~80–83% less** sustained weave), up to **`50%`** sway damping | Stops lane centering from pushing past center once you're already returning (**~45% less** return overpush), calms **both two-line and single-line** straightaways from **`30+ mph`** without softening real bends, and stays centered in narrow local lanes. |
 | **Corner Slowdowns & Rough Roads** | **`0%`** false dragging on normal pavement (down from **`25%`**), **`100%` left/right symmetry** | Immune to slightly tilted windshield mounts; smoothly eases throttle into sharp bends and adds up to **`12%`** extra caution only on genuinely rough/broken roads. |
 | **Unwanted Turn Blocking** | **`0%` false triggers** across **`137,938`** logged frames | Refuses to follow a car turning out of your lane at intersections when your turn signal is off, while yielding immediately when you steer. |
 | **Red Lights, Stop Signs & Safety** | **`99.4%`** yaw-sensor drift eliminated, **~40%** faster model speed on `comma four`, **`0`** safety faults | Glides cleanly to `0.0 mph` at stop lines and behind stopped cars, zeros crooked yaw sensors automatically, and protects steering motors live. |
@@ -40,7 +40,7 @@ Every percentage below is measured across **900,000+ frames of real road data** 
 Even if you don't drive a Ford, AviatorPilot upgrades your daily drive out of the box:
 
 - **Smarter, Steadier Lane Centering:**
-  - Automatically detects and calms straightaway side-to-side sway ("ping-ponging") by up to **`50%`** on **both two-line and single-line roads** — while staying **`0%`** intrusive in real curves or one-sided drifts.
+  - Stops straightaway ping-pong **before** it starts with closing-velocity damping (**~51–58% less** overshoot, **~80–83% less** sustained weave, **~45% less** return overpush), backed up by up to **`50%`** sway damping on **both two-line and single-line roads** — staying **`0%`** intrusive in real curves or one-sided drifts.
   - Quietly fine-tunes your **Lane Centering Strength** over time (capped safely at **`115%`** max auto-tune) while always respecting your manual slider adjustments.
   - Centers cleanly in **narrow local lanes** (`7.1–8.5 ft` / `2.15–2.60 m`) when both lane lines are crisp instead of dropping out mid-bend.
   - **Missing-Line Side Hold (LHD & RHD):** When painted lane markings disappear on wide unmarked roads, gently remembers which side of the road you were riding on so you don't drift toward oncoming traffic.
@@ -73,7 +73,7 @@ Even if you don't drive a Ford, AviatorPilot upgrades your daily drive out of th
 - **Automatic Yaw-Sensor Zeroing & Better Radar:** Learns and removes **`99.4%`** of factory yaw-sensor drift at red lights, clears lane-centering nag popups while keeping collision alerts active, doubles Ford radar update rate (`16.7 Hz`) with unfreeze protection, and stops false *"Communication Issue"* chimes.
 
 ### Lincoln Aviator & Ford Explorer (2020–24)
-- **5× Faster Steering (`100 Hz`):** Matches Ford's native camera steering rate with steering accuracy within **`±2%`** from `11–72 mph` and active low-speed steering response that calms `35–45 mph` straightaway sway.
+- **5× Faster Steering (`100 Hz`) & Straightaway Pole Cancellation:** Matches Ford's native camera steering rate within **`±2%`** from `11–72 mph`, continuously cancels CD6's slow straightaway steering-rack lag (`280–360 ms -> 140 ms`, **~38–40% faster** lane settling with **13–24% smoother** steering), and feeds true sub-highway steering delay (`+80 ms` across `22–45 mph`) so the driving model plans smoothly from frame 1.
 - **Smoother Low-Speed Braking & Highway Following:** Progressive brake feel in stop-and-go traffic and immediate throttle lift when highway traffic slows ahead.
 
 ### Nexteer Heavy-Duty Steering Protection *(Aviator, Explorer, F-150, Lightning, Expedition, Navigator, Ranger & 2020–21 Chevy Silverado / GMC Sierra 1500)*

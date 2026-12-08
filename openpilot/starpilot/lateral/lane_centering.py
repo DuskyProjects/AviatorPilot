@@ -101,6 +101,18 @@ PINGPONG_TRIM_BLEED_RATE = 2.5
 PINGPONG_ATTACK_TAU_S = 0.5
 PINGPONG_DECAY_TAU_S = 4.0
 
+# Curvature-invariant closing-velocity (PD) damping: stops Lane Centering from continuing to
+# push across center once the vehicle is already angled back toward the lane centerline.
+CLOSING_SLOPE_DEADBAND = 0.0015
+CLOSING_MAX_SLOPE = 0.25
+CLOSING_BASE_SETTLE_S = 0.35
+CLOSING_LEAD_MIN_S = 0.45
+CLOSING_LEAD_MAX_S = 1.05
+CLOSING_MIN_ERR_DENOM_M = 0.10
+CLOSING_TRIM_PAUSE_FRAC = 0.70
+CLOSING_TRIM_BLEED_FRAC = 0.85
+CLOSING_TRIM_BLEED_RATE = 4.5
+
 
 class ControlMode(StrEnum):
   OFF = "off"
@@ -422,6 +434,34 @@ def _reader_geometry_key(model):
     return None
 
 
+def _path_heading_slope(path: tuple[np.ndarray, np.ndarray], near_x: float, speed: float) -> float | None:
+  """Curvature-invariant tangent heading error dy/dx at x=0 for y(x) = y0 + b*x + 0.5*k*x^2."""
+  xs, ys = path
+  h = clip_scalar(speed * 0.30, 3.5, 7.5)
+  x2 = near_x + 2.0 * h
+  if not (xs[0] <= near_x and x2 <= xs[-1]):
+    return None
+  y0, y1, y2 = np.interp((near_x, near_x + h, x2), xs, ys)
+  slope_near = (-3.0 * float(y0) + 4.0 * float(y1) - float(y2)) / (2.0 * h)
+  curv = (float(y0) - 2.0 * float(y1) + float(y2)) / (h * h)
+  slope_zero = slope_near - curv * near_x
+  if not math.isfinite(slope_zero) or abs(slope_zero) > CLOSING_MAX_SLOPE:
+    return None
+  return slope_zero
+
+
+def _closing_velocity_scale(position_error: float, heading_slope: float | None, speed: float, delay: float) -> float:
+  """Fraction of centering push still needed after accounting for current lateral closing velocity."""
+  if heading_slope is None or speed < MIN_SPEED or position_error * heading_slope >= 0.0:
+    return 1.0
+  closing_slope = max(0.0, abs(heading_slope) - CLOSING_SLOPE_DEADBAND)
+  if closing_slope <= 0.0:
+    return 1.0
+  lead_time = clip_scalar(delay + CLOSING_BASE_SETTLE_S, CLOSING_LEAD_MIN_S, CLOSING_LEAD_MAX_S)
+  closing_dist = closing_slope * speed * lead_time
+  return clip_scalar(1.0 - closing_dist / max(abs(position_error), CLOSING_MIN_ERR_DENOM_M), 0.0, 1.0)
+
+
 def _damp_centering_reinforcement(correction: float, base: float, speed: float, position_error: float) -> float:
   if correction * base <= 0.0:
     return correction
@@ -434,7 +474,8 @@ def _damp_centering_reinforcement(correction: float, base: float, speed: float, 
 
 class LaneCenteringController:
   def __init__(self, *, body: BodyDimensions | None = None, body_required: bool = False,
-               damp_centered_highway: bool = False, highway_center_damping: float | None = None) -> None:
+               damp_centered_highway: bool = False, highway_center_damping: float | None = None,
+               center_damping_min_speed: float = 18.0) -> None:
     self._correction = 0.0
     self._position_trim = 0.0
     self._position_age = 0.0
@@ -449,6 +490,7 @@ class LaneCenteringController:
       self._highway_center_damping = 0.75 if damp_centered_highway else 0.0
     else:
       self._highway_center_damping = clip_scalar(float(highway_center_damping), 0.0, 0.75)
+    self._center_damping_min_speed = max(MIN_SPEED, float(center_damping_min_speed))
     self._clearance_observation = None
     self._pingpong_side = 0
     self._pingpong_dc = 0.0
@@ -846,6 +888,7 @@ class LaneCenteringController:
       target = clip_scalar(target * strength, -MAX_CORRECTION, MAX_CORRECTION)
     measured = _finite_number(observation.measured_curvature)
     delay = _finite_number(observation.lateral_delay_s)
+    closing_release = False
     if measured is not None and delay is not None:
       spacing = (self._tracker.width * .5 if self._tracker.side is None and self._tracker.width is not None
                  else self._tracker.spacing)
@@ -855,6 +898,8 @@ class LaneCenteringController:
         if near is not None:
           bound = min(MAX_OFFSET, max(0., spacing - MIN_CENTER_TO_LINE))
           position_error = near + clip_scalar(offset, -bound, bound)
+          heading_slope = _path_heading_slope(self._tracker.path, near_x, speed)
+          remaining_frac = _closing_velocity_scale(position_error, heading_slope, speed, delay)
           indices = (1, 2) if self._tracker.side is None else (self._tracker.side + 1,)
           line_std = max(float(observation.model.laneLineStds[i]) for i in indices)
           acquire_error = max(CENTER_ERROR_DEADBAND, min(POSITION_ACQUIRE_ERROR, 2. * line_std))
@@ -879,22 +924,32 @@ class LaneCenteringController:
           self._pingpong_last_track_side = self._tracker.side
           self._pingpong_single_s = 0.0 if self._tracker.side is None else (self._pingpong_single_s + dt)
           hunt = self._update_pingpong_intensity(position_error, speed, base, dt)
-          if (hunt <= 0.2 and self._position_age >= POSITION_ACQUIRE_SECONDS and tracking_error is not None and
+          if (hunt <= 0.2 and remaining_frac >= CLOSING_TRIM_PAUSE_FRAC and
+              self._position_age >= POSITION_ACQUIRE_SECONDS and tracking_error is not None and
               (error * tracking_error <= 0. or abs(tracking_error) <= POSITION_TRACKING_ERROR)):
             limit = MAX_CORRECTION * speed * speed
             rate = clip_scalar(error * POSITION_GAIN * weight * strength / STRENGTH_BASELINE, -POSITION_MAX_JERK, POSITION_MAX_JERK)
             self._position_trim = clip_scalar(self._position_trim + rate * dt, -limit, limit)
           if self._highway_center_damping > 0.0:
-            highway = clip_scalar((speed - 18.0) / 3.0, 0.0, 1.0)
+            highway = clip_scalar((speed - self._center_damping_min_speed) / 3.0, 0.0, 1.0)
             centered = clip_scalar((0.22 - abs(position_error)) / 0.08, 0.0, 1.0)
             straight = clip_scalar((0.0009 - abs(base)) / 0.0004, 0.0, 1.0)
             target *= 1.0 - self._highway_center_damping * highway * centered * straight
-          if self._tracker.side is None:
-            target = _damp_centering_reinforcement(target, base, speed, position_error)
+          target = _damp_centering_reinforcement(target, base, speed, position_error)
+          if remaining_frac < 1.0:
+            if target * position_error > 0.0:
+              target *= remaining_frac
+            if remaining_frac < CLOSING_TRIM_BLEED_FRAC and self._position_trim * position_error > 0.0:
+              self._position_trim *= math.exp(-dt * CLOSING_TRIM_BLEED_RATE * (1.0 - remaining_frac))
           if hunt > 0.0:
             target *= 1.0 - PINGPONG_MAX_ATTEN * hunt
             self._position_trim *= math.exp(-dt * PINGPONG_TRIM_BLEED_RATE * hunt)
           target = clip_scalar(target + self._position_trim / speed / speed, -MAX_CORRECTION, MAX_CORRECTION)
+          closing_release = (
+            remaining_frac < CLOSING_TRIM_BLEED_FRAC
+            and self._correction * position_error > 0.0
+            and abs(target) < abs(self._correction)
+          )
         else:
           self._position_trim = 0.
           self._position_age = 0.
@@ -914,7 +969,8 @@ class LaneCenteringController:
       self._position_trim *= abs(curb_allowed / target)
       target = curb_allowed
       curb_limited = True
-    step = (target - self._correction) * (1.0 - math.exp(-dt / ACQUIRE_TAU))
+    tau = RELEASE_TAU if closing_release else ACQUIRE_TAU
+    step = (target - self._correction) * (1.0 - math.exp(-dt / tau))
     max_step = MAX_CORRECTION_JERK * dt / speed / speed
     self._correction += clip_scalar(step, -max_step, max_step)
     self._correction = clip_scalar(self._correction, -MAX_CORRECTION, MAX_CORRECTION)

@@ -1,9 +1,26 @@
 """Canonical exact-GM geometry projection and explicit learner intent."""
 from dataclasses import dataclass
+import math
 import time
 
+from opendbc.car.ford.values import FORD_CD6_CARS
 from openpilot.starpilot.lateral.torque_settings import DOCUMENT_KEY, MAX_DOCUMENT_BYTES, GeometryProfile, parse_document
 from openpilot.starpilot.saved_source import read_saved
+
+# Ford CD6 (Aviator / Explorer) Nexteer T3T6 PSCM sub-highway residual delay offset:
+# lagd only calibrates above 50 mph on curves (~0.41 s), whereas Route 27/29 100 Hz system-ID
+# measured ~0.49 s post-cancelled yaw lag across 22-45 mph suburban roads. Smoothly project
+# +0.08 s across 10-20 m/s (tapered 6-10 m/s and 20-24 m/s) without touching LiveDelay cache.
+CD6_SUBHWY_DELAY_BOOST_S = 0.08
+CD6_SUBHWY_MAX_DELAY_S = 0.65
+
+
+def cd6_subhighway_delay_boost(car_fingerprint: str, v_ego: float | None) -> float:
+  if car_fingerprint not in FORD_CD6_CARS or v_ego is None or not math.isfinite(v_ego):
+    return 0.0
+  ramp_up = max(0.0, min(1.0, (float(v_ego) - 6.0) / 4.0))
+  ramp_down = max(0.0, min(1.0, (24.0 - float(v_ego)) / 4.0))
+  return CD6_SUBHWY_DELAY_BOOST_S * min(ramp_up, ramp_down)
 
 
 @dataclass(frozen=True)
@@ -76,7 +93,7 @@ class GeometryPublicationOwner:
       message.vehicleParameters.stiffnessFactor = 1.
     return message
 
-  def delay(self, original):
+  def delay(self, original, *, v_ego: float | None = None):
     from openpilot.starpilot.lateral.delay_preferences import read_delay
     now = time.monotonic_ns()
     if self.delay_read_ns is None or not 0 <= now - self.delay_read_ns < 1_000_000_000:
@@ -87,4 +104,13 @@ class GeometryPublicationOwner:
       message = original.as_reader().as_builder()
       message.lateralDelay.lateralDelay = delay.value
       return message
+    boost = cd6_subhighway_delay_boost(str(getattr(self.CP, 'carFingerprint', '')), v_ego)
+    if boost > 1e-6:
+      base_delay = float(original.lateralDelay.lateralDelay)
+      if math.isfinite(base_delay):
+        projected = min(CD6_SUBHWY_MAX_DELAY_S, base_delay + boost)
+        if projected > base_delay + 1e-6:
+          message = original.as_reader().as_builder()
+          message.lateralDelay.lateralDelay = projected
+          return message
     return original

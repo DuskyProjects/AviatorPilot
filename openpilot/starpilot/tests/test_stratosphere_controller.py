@@ -525,6 +525,49 @@ class TestStratosphereController(unittest.TestCase):
         res = ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
         self.assertTrue(math.isfinite(res.path_angle), (fp, v_stop))
 
+  def test_cd6_continuous_straightaway_pole_cancellation_and_subhighway_delay(self):
+    """Permanent ping-pong fix: CD6 cancels 280-360 ms straightaway rack pole on cycle 0 and projects sub-highway delay."""
+    from openpilot.cereal import messaging
+    from openpilot.common.params import Params
+    from openpilot.common.prefix import OpenpilotPrefix
+    from openpilot.starpilot.lateral.gm_geometry_runtime import GeometryPublicationOwner, cd6_subhighway_delay_boost
+
+    # 1. Cycle-0 straightaway phase lead (hunt_intensity == 0.0) for BOTH LaneCentering and pure E2E!
+    v = 18.0
+    zeros = [0.0] * len(MODEL_T_IDXS)
+    for lc_on, min_lead in ((True, 0.000075), (False, 0.000055)):
+      ff = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+      peak_lead = 0.0
+      for step in range(150):  # just 1.5 s (cycle 0, before any reactive damper could ever trigger!)
+        t = step * 0.01
+        k_wave = 0.00050 * math.sin(2.0 * math.pi * 0.18 * t)
+        ff.update(k_wave, v, zeros, 0.48, hunt_intensity=0.0, lane_centering_enabled=lc_on)
+        if step >= 30:
+          peak_lead = max(peak_lead, abs(ff.last_straight_lead))
+      self.assertGreater(peak_lead, min_lead, f"lc_on={lc_on}")
+
+    # 2. Sub-highway CD6 delay boost: +0.08 s across 10-20 m/s, 0.0 at standstill (<=6) & highway (>=24), 0.0 non-CD6
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 0.0), 0.0, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 6.0), 0.0, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 16.0), 0.08, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_EXPLORER_MK6, 18.0), 0.08, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 22.0), 0.04, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 24.0), 0.0, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_MUSTANG_MACH_E_MK1, 16.0), 0.0, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_F_150_LIGHTNING_MK1, 16.0), 0.0, places=6)
+
+    # 3. GeometryPublicationOwner.delay projects copy without mutating original LiveDelay message
+    cp_av = CarInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+    with OpenpilotPrefix():
+      owner = GeometryPublicationOwner(Params(), cp_av)
+      orig = messaging.new_message('lateralDelay', valid=True)
+      orig.lateralDelay.lateralDelay = 0.406
+      proj_sub = owner.delay(orig, v_ego=17.0)
+      proj_hwy = owner.delay(orig, v_ego=28.0)
+      self.assertAlmostEqual(proj_sub.lateralDelay.lateralDelay, 0.486, places=4)
+      self.assertIs(proj_hwy, orig)
+      self.assertAlmostEqual(orig.lateralDelay.lateralDelay, 0.406, places=6)
+
 
 if __name__ == "__main__":
   unittest.main()

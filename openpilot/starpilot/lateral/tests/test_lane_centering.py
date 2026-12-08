@@ -1606,3 +1606,60 @@ class TestUniversalCurbGuard(unittest.TestCase):
       )
       ctrl_crv.update(obs)
     self.assertEqual(ctrl_crv._pingpong_intensity, 0.0)
+
+  def test_closing_velocity_pd_damping_stops_overshoot_and_preserves_drift_and_curves(self):
+    from openpilot.starpilot.lateral.lane_centering import _closing_velocity_scale, _path_heading_slope
+
+    xs = np.asarray(XS, dtype=float)
+    # 1. Curvature-invariant tangent slope: constant offset OR pure parabola y = y0 + 0.5*k*x^2 yields exact 0.0!
+    self.assertAlmostEqual(_path_heading_slope((xs, np.full_like(xs, 0.18)), 0.5, 18.0), 0.0, places=9)
+    self.assertAlmostEqual(_path_heading_slope((xs, 0.18 + 0.5 * 0.004 * xs * xs), 0.0, 20.0), 0.0, places=9)
+    self.assertAlmostEqual(_path_heading_slope((xs, 0.18 + 0.5 * 0.004 * xs * xs), 0.5, 18.0), 0.0, delta=2e-4)
+    # Actively returning toward center (y0 = +0.18 m, slope = -0.018 rad -> closing at 0.32 m/s @ 18 m/s)
+    slope_ret = _path_heading_slope((xs, 0.18 - 0.018 * xs + 0.5 * 0.003 * xs * xs), 0.5, 18.0)
+    self.assertAlmostEqual(slope_ret, -0.018, delta=2e-4)
+    self.assertEqual(_closing_velocity_scale(0.18, slope_ret, 18.0, 0.45), 0.0)
+    # Drifting away (y0 = +0.18 m, slope = +0.018 rad) -> full 1.0 authority
+    self.assertEqual(_closing_velocity_scale(0.18, +0.018, 18.0, 0.45), 1.0)
+    # Parallel steady drift (slope = 0.0) -> full 1.0 authority
+    self.assertEqual(_closing_velocity_scale(0.18, 0.0, 18.0, 0.45), 1.0)
+
+    # 2. Live controller: build position trim on steady +0.25 m offset, then angle car back toward center
+    #    at -0.020 rad -> correction releases immediately and trim bleeds BEFORE crossing center!
+    ctrl = LaneCenteringController(highway_center_damping=0.45, center_damping_min_speed=13.5)
+    m_steady = model(left=-1.55, right=2.05)  # center = +0.25 m
+    src_steady = observation(m_steady, base_curvature=0.0, measured_curvature=0.0, speed_mps=17.5, lateral_delay_s=0.45)
+    res_steady = TestCurvePositionFeedback.run_fresh(ctrl, src_steady, 350, following=False)
+    trim_before = ctrl._position_trim
+    self.assertGreater(res_steady.correction, 0.0001)
+    self.assertGreater(trim_before, 0.02)
+
+    m_ret = model(left=-1.55, right=2.05)
+    for idx, shift in ((1, -1.80), (2, +1.80)):
+      m_ret.laneLines[idx].y = (0.25 - 0.020 * xs + shift).tolist()
+    m_ret.position.y = (-0.020 * xs).tolist()
+    src_ret = observation(m_ret, base_curvature=0.0, measured_curvature=0.0, speed_mps=17.5, lateral_delay_s=0.45)
+    res_ret = TestCurvePositionFeedback.run_fresh(ctrl, src_ret, 40, following=False)
+    self.assertLess(ctrl._position_trim, trim_before * 0.35)
+    self.assertLess(res_ret.correction, res_steady.correction * 0.35)
+
+    # 3. Suburban centered damping (center_damping_min_speed=13.5) calms 38 mph (17 m/s) straightaways
+    #    while default Camry threshold (18.0 m/s) stays untouched at 17 m/s.
+    src_38 = observation(model(left=-1.67, right=1.93), base_curvature=0.0, measured_curvature=0.0,
+                         speed_mps=17.0, lateral_delay_s=0.45)
+    base_38 = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), src_38, 300, following=False)
+    ford_38 = TestCurvePositionFeedback.run_fresh(
+      LaneCenteringController(highway_center_damping=0.45, center_damping_min_speed=13.5), src_38, 300, following=False,
+    )
+    self.assertAlmostEqual(ford_38.correction / base_38.correction, 0.55, places=3)
+
+    # 4. Single-line anti-reinforcement calms redundant same-sign suburban straightaway push
+    m_sl = single(missing_right=True, line=-1.55, edge=4.5)  # single left line -> center = +0.15 m
+    src_sl_same = observation(m_sl.as_reader(), base_curvature=0.0004, measured_curvature=0.0004,
+                              speed_mps=16.5, lateral_delay_s=0.45)
+    src_sl_zero = observation(m_sl.as_reader(), base_curvature=0.0, measured_curvature=0.0,
+                              speed_mps=16.5, lateral_delay_s=0.45)
+    r_same = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), src_sl_same, 200, following=False)
+    r_zero = TestCurvePositionFeedback.run_fresh(LaneCenteringController(), src_sl_zero, 200, following=False)
+    self.assertGreater(r_zero.correction, 0.0)
+    self.assertLess(r_same.correction, r_zero.correction * 0.60)

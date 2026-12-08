@@ -166,7 +166,7 @@ class AviatorPlantConfig:
   damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
   damper_max_atten: float = 0.15      # 15% AC calm on sustained straightaway ping-pong (outer loop damped in LaneCentering)
-  damper_extra_lead_s: float = 0.16   # CD6 anti-hunt phase-lead boost (+14 deg @ 0.20 Hz) to break PSCM reversal lag early
+  damper_extra_lead_s: float = 0.10   # CD6 reserve anti-hunt phase-lead boost on top of continuous straightaway pole-zero cancellation
   damper_decay_tau_s: float = 3.5
   damper_curve_clear_s: float = 0.35  # ignore brief <350 ms horizon ripples before clearing reversal history
 

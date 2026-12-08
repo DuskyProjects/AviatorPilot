@@ -326,13 +326,17 @@ MODEL_CD6_100HZ = FordPlatformModel(
   inv_deadzone_hwy=0.000055,
   inv_lpf_city_s=0.055,
   inv_lpf_hwy_s=0.090,
-  # CD6 small-signal PSCM lag (500-650 ms at 0.16-0.20 Hz, Route 2a): band-limited straightaway phase lead
-  # (+5 deg quiet, +14 deg when anti-hunt active) rolls off above ~1.3 Hz with zero high-freq steering buzz.
-  straight_lead_tau_s=0.055,
-  straight_lead_tau_hwy_s=0.055,
-  straight_pole_city_s=0.11,
-  straight_pole_hwy_s=0.13,
-  straight_lead_max_abs=0.00025,
+  # Route 27 & 29 100 Hz straightaway FOPDT fit (R^2 = 0.929-0.955, no wire-hold): CD6 Nexteer
+  # PSCM slows its internal rack pole from ~130 ms in curves to 280-360 ms on straightaways.
+  # Exact pole-zero cancellation (tau_zero*s + 1)/(tau_pole*s + 1) = 1 + T_lead*s/(tau_pole*s + 1)
+  # with T_lead=0.16 s / tau_pole=0.14 s (suburban, tau_zero=0.30 s) and 0.12 s / 0.16 s (highway,
+  # tau_zero=0.28 s) cancels the slow straightaway pole continuously from frame 1 (+9-11 deg phase
+  # margin @ 0.17 Hz) while rolling off cleanly above ~1.1 Hz with zero steering buzz.
+  straight_lead_tau_s=0.16,
+  straight_lead_tau_hwy_s=0.12,
+  straight_pole_city_s=0.14,
+  straight_pole_hwy_s=0.16,
+  straight_lead_max_abs=0.00035,
 )
 
 MODEL_CANFD_BOF_20HZ = FordPlatformModel(
@@ -640,12 +644,14 @@ class ExactFopdtInverseFF:
     cmd_straight_gate = _clip((0.00180 - abs(float(kappa_ref))) / 0.00060, 0.0, 1.0)
     straight_gate = road_straight_gate * cmd_straight_gate
     lead_sched = _interp_1d(v_ego, (18.0, 25.0), (m.straight_lead_tau_s, m.straight_lead_tau_hwy_s))
-    base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, 0.035)) * (1.0 - ff_activity)
+    e2e_lead_cap = 0.12 if m.is_cd6 else 0.035
+    base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, e2e_lead_cap)) * (1.0 - ff_activity)
     net_lead_tau = (base_lead + cfg.damper_extra_lead_s * h) * straight_gate
     # Exact pole-cancelled lead: kappa_ref passes through with ZERO lag on large steps/evasive maneuvers,
     # while ONLY the extra straightaway derivative lead bonus is bounded by lateral accel & max_abs.
     scale_lead = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
-    lead_cap = min(m.straight_lead_max_abs, 0.10 / max(v_ego * v_ego, 1.0))
+    lead_accel_cap = 0.16 if m.is_cd6 else 0.10
+    lead_cap = min(m.straight_lead_max_abs, lead_accel_cap / max(v_ego * v_ego, 1.0))
     lead_bonus = _clip(net_lead_tau * df_dt, -lead_cap, lead_cap) * scale_lead
     straight_out = float(kappa_ref) + lead_bonus
 

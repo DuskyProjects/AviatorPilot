@@ -417,7 +417,7 @@ def main():
     if sm.frame % 5 == 0:
       lag_learner.update_estimate()
       lag_msg = lag_learner.get_msg(sm.all_checks(), DEBUG)
-      lag_msg_dat = geometry_owner.delay(lag_msg).to_bytes()
+      lag_msg_dat = geometry_owner.delay(lag_msg, v_ego=lag_learner.v_ego).to_bytes()
       pm.send('lateralDelay', lag_msg_dat)
 
       if sm.frame % 1200 == 0: # cache every 60 seconds
