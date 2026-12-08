@@ -2,11 +2,14 @@
 
 ## AviatorPilot
 
-**AviatorPilot** (`DuskyProjects/AviatorPilot`) is a daily-driver-focused fork built on top of **[openpilot](https://github.com/commaai/openpilot)** (`0.11.3`), **[StarPilot](https://github.com/StarPilotHQ/StarPilot)** (`7.0.3`, by firestar5683 and contributors), and **[BluePilot](https://github.com/BluePilotDev/bluepilot)** (`7.1`, principally by Alan Polk and contributors).
+**AviatorPilot** (`DuskyProjects/AviatorPilot`) is a daily-driver-focused openpilot fork built directly on top of **[openpilot](https://github.com/commaai/openpilot)** (`0.11.3`, Comma.ai, Inc.), **[StarPilot](https://github.com/StarPilotHQ/StarPilot)** (`7.0.3`, by `firestar5683` and contributors), and **[BluePilot](https://github.com/BluePilotDev/bluepilot)** (`7.1` / vendored `bluepilot-lateral` v0.2.1, principally by Alan Polk and contributors).
 
-AviatorPilot adds dedicated CD6 Lincoln Aviator / Ford Explorer `100 Hz` lateral control and `0x417`/`0x082`/`0x07E` EPS telemetry, Next-Gen Smith Predictor / Curve Preview / straightaway anti-hunt across CD6 and CAN-FD Fords, firmware-verified Nexteer T3T6 & GM T1XX EPS protections, continuous angle auto-tuning, Curve Speed Controller upgrades, Auto Mount & Radar Calibration, curb-safe Lane Centering, and the Stratosphere web companion + zero-SSH Give Feedback workflow.
+To keep attribution clear and fair:
+- **Core foundation** (driving runtime, perception, MPC, Panda safety, Galaxy companion, Lane Centering 2.0, Curve Speed Controller, Force Stops, Always-On Lateral, StarPort, model runner, and the bundled **Polaris Vega 2** community fine-tuned driving model) comes from **comma.ai**, **StarPilot**, **BluePilot**, and **sunnypilot** contributors.
+- **AviatorPilot additions** include the unified **Stratosphere** Ford/Lincoln angle steering controller (`100 Hz` CD6 Aviator/Explorer steering & rack-pole cancellation; road-calibrated Mustang Mach-E and F-150/Lightning CAN-FD steering; universal silent-attenuation recovery; manual-turn release hold; over-compensation guard), platform-aligned continuous Auto-Tune, `PlantSysId v2` anonymized calibration telemetry in **Give Feedback**, Nexteer T3T6 & 2020–21 GM T1XX EPS protections, closing-velocity anti-weave & narrow-lane/unmarked-road Lane Centering upgrades, symmetric mount-tilt-immune Curve Speed upgrades, smoother everyday braking & 10-speed Ford gas launches, uncommanded-turn blocking, Auto Mount & Radar Calibration, yaw-drift zeroing, and road-camera brightness restoration.
+- **Community testers:** Special thanks to Mustang Mach-E and F-150 Lightning owners who shared anonymized **Give Feedback** drive reports (`Issues #2–#12`), directly enabling road-calibrated CAN-FD steering models.
 
-Upstream openpilot, StarPilot, BluePilot, and sunnypilot contributors retain full authorship of their work and do not maintain or endorse AviatorPilot. All inherited provenance notices are preserved below and in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Upstream openpilot, StarPilot, BluePilot, and sunnypilot contributors retain full authorship of their work and do not maintain or endorse AviatorPilot. All inherited provenance notices and licenses are preserved verbatim below, in [LICENSE](LICENSE), and in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Phone companions and Galaxy contributions
 

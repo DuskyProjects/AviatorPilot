@@ -1,5 +1,16 @@
 # Third-party notices
 
+AviatorPilot builds on **[openpilot](https://github.com/commaai/openpilot)** (MIT, Copyright (c) Comma.ai, Inc.), **[StarPilot](https://github.com/StarPilotHQ/StarPilot)** (MIT, Copyright (c) 2026 firestar5683 and StarPilot contributors), and **[BluePilot](https://github.com/BluePilotDev/bluepilot)** (`bluepilot-lateral` v0.2.1, MIT, retained unmodified in [`opendbc_repo/opendbc/bluepilot_lateral/`](opendbc_repo/opendbc/bluepilot_lateral/LICENSE)). See [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md) for primary licensing and source provenance.
+
+## Bundled UI, networking, font & model notices
+
+- **Material Design Icons:** Licensed under the Apache License, Version 2.0; full text retained in [LICENSE-MDI](LICENSE-MDI).
+- **Polaris Vega 2 driving model (`spz_polaris_vega2`):** Bundled from StarPilot `7.0.3` as a community fine-tune of comma.ai's driving models; not created or endorsed by comma.ai.
+- **Galaxy remote proxy (`frp`):** Apache License, Version 2.0; full text retained in [openpilot/starpilot/galaxy/bin/LICENSE.frp](openpilot/starpilot/galaxy/bin/LICENSE.frp).
+- **Galaxy Wi-Fi hotspot (`hostapd`):** BSD-3-Clause (Copyright (c) 2002–2021 Jouni Malinen and contributors); full Debian copyright and license notice retained in [openpilot/starpilot/galaxy/bin/LICENSE.hostapd](openpilot/starpilot/galaxy/bin/LICENSE.hostapd).
+- **Emoji & Unicode fonts:** Noto Emoji / regional flag assets retain their upstream licenses in [`openpilot/selfdrive/assets/emoji-NOTO-LICENSE.txt`](openpilot/selfdrive/assets/emoji-NOTO-LICENSE.txt) and [`openpilot/selfdrive/assets/emoji-FLAGS-LICENSE.txt`](openpilot/selfdrive/assets/emoji-FLAGS-LICENSE.txt); GNU Unifont notices are retained in [`openpilot/starpilot/ui/assets/fonts/notices/Unifont-COPYING.txt`](openpilot/starpilot/ui/assets/fonts/notices/Unifont-COPYING.txt).
+- **Traffic sign identity assets:** License retained in [`openpilot/starpilot/speed_limits/vision/assets/traffic_sign_identity.LICENSE`](openpilot/starpilot/speed_limits/vision/assets/traffic_sign_identity.LICENSE).
+
 ## Arabesque Firefox
 
 The offline payload contains original Mozilla and Ubuntu archives. The pinned

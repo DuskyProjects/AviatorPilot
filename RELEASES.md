@@ -1,11 +1,11 @@
 # AviatorPilot (`stable`)
-* Daily-driver-first fork built on StarPilot `7.0.3` (`openpilot 0.11.3`) and BluePilot `7.1`, with bundled **Polaris Vega 2** driving model and one-line install via `dusknoir.net/install`
-* Unified **Stratosphere Controller** for 15 angle-steering Ford & Lincoln models (including 2020–24 Lincoln Aviator, Ford Explorer, F-150, F-150 Lightning, Mustang Mach-E, Expedition, 2022–23 Lincoln Navigator, Ranger, and Escape)
-* **100 Hz** CD6 steering with bounded `0x3D3` clothoid feedforward (`c3`), **20 Hz Next-Gen** Smith Predictor / Curve Preview / 0.20 Hz straightaway anti-hunt on CAN-FD Fords, and continuous live auto-tuning
-* Firmware-verified Nexteer EPS protections on verified Ford T3T6/CD6 and 2020–21 GM T1XX Silverado/Sierra 1500 platforms
-* Curb-safe Lane Centering, distance-controlled Force Stops, upgraded Curve Speed Controller (comfort presets, weight prior, slippery slowdown, map-ahead preview, offline pre-training), Auto Mount & Radar Calibration, and zero-SSH Stratosphere Give Feedback
+* Daily-driver-focused openpilot fork built on StarPilot `7.0.3` (`openpilot 0.11.3`) and BluePilot `7.1`, with StarPilot's bundled **Polaris Vega 2** driving model and one-line install via `dusknoir.net/install`
+* Unified **Stratosphere Controller** for all 15 angle-steering Ford & Lincoln models — road-calibrated on **CD6** (`100 Hz` Aviator / Explorer with straightaway rack-pole cancellation & sub-highway delay boost), **Mustang Mach-E**, and **F-150 / F-150 Lightning** (`0.08 s` initial delay, `22–34 mph` neighborhood lookahead curve, `160/60 ms` rack profile)
+* Universal cross-Ford silent-attenuation recovery, manual-turn release hold, platform-aligned live Auto-Tune, and **`PlantSysId v2`** anonymized calibration telemetry in **Give Feedback** so any Ford/Lincoln driver can help calibrate their platform without SSH
+* Firmware-verified Nexteer EPS protections on Nexteer T3T6/CD6 Fords and 2020–21 GM T1XX Silverado / Sierra 1500
+* Universal upgrades for every car: anti-weave & narrow-lane/unmarked-road Lane Centering, smooth everyday braking with full urgent stops, factory 1–2–3 follow bars, smooth 10-speed Ford gas launches (full EV power kept), calm manual turns, mount-tilt-immune Curve Speed Controller, uncommanded turn blocking, Auto Mount & Radar Calibration, and restored natural road-camera brightness
 
-See [README.md](README.md) for highlights and setup, [docs/VEHICLE_COMPATIBILITY.md](docs/VEHICLE_COMPATIBILITY.md) for supported vehicles, and [CREDITS.md](CREDITS.md) for upstream provenance.
+See [README.md](README.md) for what AviatorPilot is and why it was built, [docs/VEHICLE_COMPATIBILITY.md](docs/VEHICLE_COMPATIBILITY.md) for exact vehicle coverage, [CREDITS.md](CREDITS.md) for upstream attribution, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full licenses and notices.
 
 # Upstream openpilot release history
 
