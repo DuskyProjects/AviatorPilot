@@ -1078,12 +1078,14 @@ class StratosphereController:
     path_angle = _clip(path_angle, self.shared.path_angle_last - soft_roc, self.shared.path_angle_last + soft_roc)
     self.bp_angle_rate_limited = bool(abs(path_angle - pre_roc) > 1e-9)
 
-    # Dead-straight 1-LSB wire hysteresis hold (strictly < 0.025 rad & straight road):
+    # Dead-straight 1-LSB wire hysteresis hold (strictly >= 8 m/s, < 0.025 rad & straight road):
     # prevents near-zero commands from chattering across 0x3D3/0x3D6 0.0005 rad wire code boundaries.
     if (
       not CS.out.steeringPressed
       and not self.lane_change
       and not self.bp_angle_rate_limited
+      and v_ego >= 8.0
+      and road_k_damper is not None
       and abs(road_k_damper) < _STRAIGHT_WIRE_HOLD_MAX_ROAD_K
       and abs(path_angle) < _STRAIGHT_WIRE_HOLD_MAX_PA
       and abs(self.shared.path_angle_last) < _STRAIGHT_WIRE_HOLD_MAX_PA

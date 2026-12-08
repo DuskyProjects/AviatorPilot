@@ -492,6 +492,22 @@ class TestStratosphereController(unittest.TestCase):
       ctrl.update_angle_strategy(cc0.as_reader(), cs, cc0.as_reader().actuators)
     self.assertGreater(ctrl._look_kappa_filt, peak_sched * 0.72)
 
+  def test_coming_to_stop_and_missing_model_yaw_never_crash_wire_hold(self):
+    """Issue #11 P0 regression: road_k_damper is None below 3 m/s (or with empty modelV2); must never raise TypeError."""
+    for fp in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_F_150_LIGHTNING_MK1):
+      for v_stop, yr in ((2.5, [0.0] * len(MODEL_T_IDXS)), (0.5, [0.0] * len(MODEL_T_IDXS)), (0.0, []), (18.0, [])):
+        ctrl = _make_ctrl(fp, yaw_rates=yr, measured_fn=lambda _cs: 0.0)
+        ctrl.autotuner = None
+        cs = SimpleNamespace(
+          out=structs.CarState.new_message(canValid=True, vEgo=v_stop, vEgoRaw=v_stop).as_reader(),
+          eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+          lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+        )
+        cc = structs.CarControl.new_message(enabled=True, latActive=True)
+        cc.actuators.curvature = 0.0001
+        res = ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+        self.assertTrue(math.isfinite(res.path_angle), (fp, v_stop))
+
 
 if __name__ == "__main__":
   unittest.main()
