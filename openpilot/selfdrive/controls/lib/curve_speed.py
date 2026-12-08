@@ -13,21 +13,23 @@ LOOKAHEAD_TIME = 6.0
 CRUISE_LOOKAHEAD_TIME = 5.0
 CRUISE_MAX_CURVATURE = 0.08
 CRUISE_MIN_SPEED = 5.5
+CRUISE_BRAKE_RAMP_END_SPEED = 7.0
 CRUISE_MIN_DIST_M = 14.0
 CRUISE_COAST_MAX = 0.50
 CRUISE_MAX_BRAKE = 1.45
-CRUISE_BRAKE_JERK = 1.05
-CRUISE_RELEASE_JERK = 1.05
+CRUISE_LIFT_JERK = 1.60
+CRUISE_BRAKE_JERK = 0.85
+CRUISE_RELEASE_JERK = 0.95
 ROUGH_DC_TAU_S = 1.5
-ROUGH_EMA_TAU_S = 2.5
+ROUGH_EMA_TAU_S = 3.5
 ROUGH_SAMPLE_CLAMP = 1.20
-# Calibrated for Mean Absolute Deviation (MAD ~ 0.80 * az_std): ignores smooth roads (<0.32 std) &
-# single potholes/joints, while engaging smooth coasting & curve softening on sustained rough pavement (0.48-0.85 std).
-ROUGH_THRESH_LO = 0.26
-ROUGH_THRESH_HI = 0.62
-ROUGH_CURVE_REDUCTION_MAX = 0.18
-ROUGH_COAST_START_FRAC = 0.35
-ROUGH_COAST_MAX_DECEL = 0.30
+# Calibrated above normal paved suburban/highway roads (Route 2a/29 p95 MAD <= 0.56 m/s^2):
+# 0% false coasting on normal asphalt; engages smooth softening only on genuinely broken/washboard/gravel roads.
+ROUGH_THRESH_LO = 0.58
+ROUGH_THRESH_HI = 1.05
+ROUGH_CURVE_REDUCTION_MAX = 0.12
+ROUGH_COAST_START_FRAC = 0.45
+ROUGH_COAST_MAX_DECEL = 0.22
 ROUGH_COAST_MIN_SPEED = 11.0
 
 
@@ -111,7 +113,6 @@ class CurveSpeed:
     best_lift_excess = 0.0
     best_coast_need = 0.0
     best_brake_need = 0.0
-    g_roll = ACCELERATION_DUE_TO_GRAVITY * roll
 
     xs = model.position.x
     ts = model.position.t
@@ -124,18 +125,18 @@ class CurveSpeed:
         consec_lift = consec_coast = consec_brake = 0
         continue
       curv = min(abs(yaw_rate) / v, CRUISE_MAX_CURVATURE)
-      signed_curv = curv if yaw_rate >= 0.0 else -curv
-      lat_ego = abs(signed_curv * v_ego * v_ego - g_roll)
-      lat_mod = abs(v * yaw_rate - g_roll)
+      # Use pure kinematic lateral demand (100% left/right symmetric, consistent with v_safe=sqrt(limit/curv),
+      # and immune to permanent windshield-mount roll offsets in vehicleParameters.roll; Route 2a Seg 4/5/8/13).
+      lat_ego = curv * v_ego * v_ego
+      lat_mod = abs(v * yaw_rate)
       lat_demand = max(lat_ego, lat_mod)
 
       # Twisty suburban/backroad curves (>= 2.8 /km) feel sharper than banked highway sweepers (<= 1.6 /km):
-      # midpoint calibration (Route 25 + Route 27 Seg 43) gives noticeable smooth slowdown on curves and
-      # rough pavement while remaining 2-5 mph gentler than the earlier aggressive profile.
+      # leaves gentle 0.85-1.25 m/s^2 sweepers completely untouched while coasting/braking smoothly on real curves.
       tight_blend = float(np.clip((curv - 0.0016) / (0.0028 - 0.0016), 0.0, 1.0))
-      lift_lat = (0.69 - 0.09 * tight_blend) * eff_limit    # 1.35 hwy -> 1.17 tight on 2300 kg SUV
-      coast_lat = (0.80 - 0.12 * tight_blend) * eff_limit   # 1.56 hwy -> 1.33 tight on 2300 kg SUV
-      brake_lat = (1.02 - 0.14 * tight_blend) * eff_limit   # 1.99 hwy -> 1.72 tight on 2300 kg SUV
+      lift_lat = (0.72 - 0.04 * tight_blend) * eff_limit    # 1.40 hwy -> 1.33 tight on 2300 kg SUV
+      coast_lat = (0.84 - 0.06 * tight_blend) * eff_limit   # 1.64 hwy -> 1.52 tight on 2300 kg SUV
+      brake_lat = (1.04 - 0.08 * tight_blend) * eff_limit   # 2.03 hwy -> 1.87 tight on 2300 kg SUV
 
       if lat_demand >= lift_lat:
         consec_lift += 1
@@ -177,9 +178,15 @@ class CurveSpeed:
       # Moderate curve approaching comfort limit: taper positive acceleration smoothly down to 0.0 (coast)
       raw_cap = float(0.25 * (1.0 - best_lift_excess))
 
-    # Sustained severe road roughness (> 0.54 m/s^2 vertical EMA, single joints/potholes rejected):
-    # apply gentle coast-only cap (<= -0.30 m/s^2 above 25 mph) so rough surfaces ease off smoothly
-    # across passive, CCD, and air suspensions without ever applying friction brakes on straights.
+    # Smoothly fade negative curve braking right above CRUISE_MIN_SPEED (12.3-15.7 mph) so accelerating
+    # through a low-speed intersection turn never triggers an abrupt brake step at 12.4 mph (Route 2a Seg 9/13).
+    if raw_cap is not None and raw_cap < 0.0 and v_ego < CRUISE_BRAKE_RAMP_END_SPEED:
+      low_v_blend = float(np.clip((v_ego - CRUISE_MIN_SPEED) / (CRUISE_BRAKE_RAMP_END_SPEED - CRUISE_MIN_SPEED), 0.0, 1.0))
+      raw_cap *= low_v_blend
+
+    # Sustained severe road roughness (> 0.79 m/s^2 MAD, strictly above normal paved roads):
+    # apply gentle coast-only cap (<= -0.22 m/s^2 above 25 mph) so broken/gravel surfaces ease off smoothly
+    # across passive, CCD, and air suspensions without ever dragging on normal suburban asphalt.
     if rough_frac > ROUGH_COAST_START_FRAC and v_ego >= ROUGH_COAST_MIN_SPEED:
       rough_coast_f = float(np.clip((rough_frac - ROUGH_COAST_START_FRAC) / (1.0 - ROUGH_COAST_START_FRAC), 0.0, 1.0))
       rough_cap = -ROUGH_COAST_MAX_DECEL * rough_coast_f
@@ -196,9 +203,9 @@ class CurveSpeed:
       self.cruise_cap = released
       return self.cruise_cap
 
-    prev = min(a_cruise, 0.35) if self.cruise_cap is None else self.cruise_cap
-    # Immediate throttle lift to <= 0 when coasting/braking; smooth jerk-limited onset into negative braking
-    if raw_cap < 0.0 and prev > 0.0:
-      prev = 0.0
-    self.cruise_cap = float(np.clip(raw_cap, prev - CRUISE_BRAKE_JERK * self.dt, prev + CRUISE_RELEASE_JERK * self.dt))
+    # Seed from actual current a_cruise (never teleport from +1.1/+1.9 down to 0.35/0.0 in one 50 ms frame):
+    # ease off positive throttle smoothly at CRUISE_LIFT_JERK, then ramp negative braking at CRUISE_BRAKE_JERK.
+    prev = a_cruise if self.cruise_cap is None else self.cruise_cap
+    down_jerk = CRUISE_LIFT_JERK if prev > 0.0 else CRUISE_BRAKE_JERK
+    self.cruise_cap = float(np.clip(raw_cap, prev - down_jerk * self.dt, prev + CRUISE_RELEASE_JERK * self.dt))
     return self.cruise_cap

@@ -105,7 +105,7 @@ _EPS_HW_VEL_4NM = (20.0, 20.0, 20.0, 10.0, 5.0, 5.0)
 #   40-47 mph: 19.5 m straight / 21.3 m curve
 #   65-72 mph: 28.0-29.8 m straight / 30.8-32.4 m curve
 _CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 15.0, 17.5, 20.0, 24.5, 29.0, 32.0)
-_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 19.6, 18.6, 17.6, 17.6, 19.6, 24.6, 28.0, 29.8)
+_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 19.6, 18.6, 18.0, 18.0, 19.8, 24.6, 28.0, 29.8)
 _CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.5, 20.6, 19.8, 19.7, 22.0, 25.8, 30.8, 32.4)
 _CD6_LOOKAHEAD_V_MAX = 32.0
 _CD6_LOOKAHEAD_LO_T_S = 0.93
@@ -113,15 +113,9 @@ _CD6_LOOKAHEAD_HI_T_S = 1.01
 _CD6_CURV_SPEED_BP = (20.0, 25.0)
 _CD6_CURV_LO_VALS = (0.00055, 0.00038)
 _CD6_CURV_HI_VALS = (0.00125, 0.00095)
-# Input-side asymmetric filter on |kappa| feeding lookahead_m() (fast curve attack, slow release):
-# eliminates 40/min straightaway knee-crossing gain modulation with zero curve-entry lag.
-_LOOK_KAPPA_ATTACK_TAU_S = 0.12
-_LOOK_KAPPA_RELEASE_TAU_S = 0.70
-# Straightaway 1-LSB wire hysteresis hold on LatCtlPath_An_Actl (0.0005 rad wire LSB):
-# cuts 950+/min dead-straight LSB wire toggling by >55% with <0.4 cm RMS error and zero curve lag.
-_STRAIGHT_WIRE_HOLD_RAD = 0.00055
-_STRAIGHT_WIRE_HOLD_MAX_PA = 0.025
-_STRAIGHT_WIRE_HOLD_MAX_ROAD_K = 0.00060
+# Smooth symmetric filter on |kappa| feeding lookahead_m(): avoids cycle-to-cycle knee chatter
+# without latching elevated curve gain M_hi across straightaway zero-crossings (Route 2a fix).
+_LOOK_KAPPA_TAU_S = 0.20
 
 # 2. Mustang Mach-E CAN-FD 20 Hz (GE1 LJ9C-14D003-GA):
 # Calibrated directly from Issue #10 PlantSysId (n=2,357, R^2=0.976-0.988) + Issue #2 62-min highway drive:
@@ -332,6 +326,13 @@ MODEL_CD6_100HZ = FordPlatformModel(
   inv_deadzone_hwy=0.000055,
   inv_lpf_city_s=0.055,
   inv_lpf_hwy_s=0.090,
+  # CD6 small-signal PSCM lag (500-650 ms at 0.16-0.20 Hz, Route 2a): band-limited straightaway phase lead
+  # (+5 deg quiet, +14 deg when anti-hunt active) rolls off above ~1.3 Hz with zero high-freq steering buzz.
+  straight_lead_tau_s=0.055,
+  straight_lead_tau_hwy_s=0.055,
+  straight_pole_city_s=0.11,
+  straight_pole_hwy_s=0.13,
+  straight_lead_max_abs=0.00025,
 )
 
 MODEL_CANFD_BOF_20HZ = FordPlatformModel(
@@ -502,6 +503,7 @@ class ExactFopdtInverseFF:
     hunt_intensity: float = 0.0,
     lane_centering_enabled: bool = False,
     ff_scale: float = 1.0,
+    road_k_damper: float | None = None,
   ) -> float:
     cfg = self.cfg
     m = self.model
@@ -529,6 +531,7 @@ class ExactFopdtInverseFF:
     raw_ff = 0.0
     dead_ff = 0.0
     pole_ff = 0.0
+    k_curve = 0.0
     if yaw_rates is not None and len(yaw_rates) >= 8:
       t0 = cfg.preview_t0_s
       hwy_boost = _interp_1d(v_ego, (21.0, 28.0), (0.0, 0.02))
@@ -625,17 +628,20 @@ class ExactFopdtInverseFF:
     df_dt = (filt - prev_f) / self.dt
     self._lead_filt = filt
 
-    # Net derivative lead = speed-scheduled straightaway lead + gentle anti-hunt phase boost.
-    # Strictly gated to dead-straight driving (tapers smoothly to 0 across 0.35 -> 0.65 /km)
-    # so straightaway derivative lead can NEVER inject oversteer kicks on curve entries or exits.
+    # Net derivative lead = speed-scheduled straightaway lead + anti-hunt phase-margin boost.
+    # Gate strictly on road curvature (road_dc / road_k_damper) plus a generous command ceiling so
+    # genuine curves stay 0.0 (zero curve-entry kick) while 0.40-0.80 /km straightaway ping-pong
+    # waves keep full phase lead to break PSCM reversal lag early (Route 2a Seg 5/8/12/17 fix).
     h = _clip(float(hunt_intensity), 0.0, 1.0)
     ff_activity = _clip(abs(self._ff_lpf) / 0.00015, 0.0, 1.0)
     road_dc = abs(self._road_kappa_dc) if self._road_kappa_dc is not None else 0.0
-    curv_mag = max(abs(float(kappa_ref)), road_dc)
-    straight_gate = _clip((0.00065 - curv_mag) / 0.00030, 0.0, 1.0)
+    road_eff = max(road_dc, k_curve, abs(float(road_k_damper)) if road_k_damper is not None else 0.0)
+    road_straight_gate = _clip((0.00075 - road_eff) / 0.00040, 0.0, 1.0)
+    cmd_straight_gate = _clip((0.00180 - abs(float(kappa_ref))) / 0.00060, 0.0, 1.0)
+    straight_gate = road_straight_gate * cmd_straight_gate
     lead_sched = _interp_1d(v_ego, (18.0, 25.0), (m.straight_lead_tau_s, m.straight_lead_tau_hwy_s))
-    base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, 0.025)) * (1.0 - ff_activity)
-    net_lead_tau = (base_lead + min(cfg.damper_extra_lead_s, 0.03) * h) * straight_gate
+    base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, 0.035)) * (1.0 - ff_activity)
+    net_lead_tau = (base_lead + cfg.damper_extra_lead_s * h) * straight_gate
     # Exact pole-cancelled lead: kappa_ref passes through with ZERO lag on large steps/evasive maneuvers,
     # while ONLY the extra straightaway derivative lead bonus is bounded by lateral accel & max_abs.
     scale_lead = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
@@ -957,6 +963,7 @@ class StratosphereController:
       hunt_intensity=hunt_intensity,
       lane_centering_enabled=self._lane_centering_enabled,
       ff_scale=ff_release_scale,
+      road_k_damper=road_k_damper,
     )
     self.last_fopdt_ff = self.fopdt_inverse.last_total_ff
 
@@ -977,12 +984,10 @@ class StratosphereController:
       self.fopdt_inverse.clamp_state(kappa_cmd)
 
     # 7. Exact Pure-Pursuit Lookahead Inverse M_eff(v, |kappa|)
-    # Schedule lookahead on asymmetrically filtered baseline |kappa_damped| (fast attack on curve entry,
-    # slow release on straightaways) so 40 mph straight-road noise never modulates lookahead_m every cycle.
-    abs_k_sched = abs(kappa_damped)
-    tau_lk = _LOOK_KAPPA_ATTACK_TAU_S if abs_k_sched >= self._look_kappa_filt else _LOOK_KAPPA_RELEASE_TAU_S
-    alpha_lk = self._steer_dt / (tau_lk + self._steer_dt)
-    self._look_kappa_filt += alpha_lk * (abs_k_sched - self._look_kappa_filt)
+    # Smooth symmetric filter on baseline |kappa_damped| avoids knee chatter without latching M_hi
+    # across straightaway zero-crossings.
+    alpha_lk = self._steer_dt / (_LOOK_KAPPA_TAU_S + self._steer_dt)
+    self._look_kappa_filt += alpha_lk * (abs(kappa_damped) - self._look_kappa_filt)
     chassis_drive_mode = int(getattr(CS, "chassis_drive_mode", 0)) if self._is_cd6 else 0
     sport_mode = bool(self._is_cd6 and chassis_drive_mode in (3, 4))
     lookahead_m, low_g, mid_g, high_g = self.platform.lookahead_m(
@@ -1077,21 +1082,6 @@ class StratosphereController:
     pre_roc = path_angle
     path_angle = _clip(path_angle, self.shared.path_angle_last - soft_roc, self.shared.path_angle_last + soft_roc)
     self.bp_angle_rate_limited = bool(abs(path_angle - pre_roc) > 1e-9)
-
-    # Dead-straight 1-LSB wire hysteresis hold (strictly >= 8 m/s, < 0.025 rad & straight road):
-    # prevents near-zero commands from chattering across 0x3D3/0x3D6 0.0005 rad wire code boundaries.
-    if (
-      not CS.out.steeringPressed
-      and not self.lane_change
-      and not self.bp_angle_rate_limited
-      and v_ego >= 8.0
-      and road_k_damper is not None
-      and abs(road_k_damper) < _STRAIGHT_WIRE_HOLD_MAX_ROAD_K
-      and abs(path_angle) < _STRAIGHT_WIRE_HOLD_MAX_PA
-      and abs(self.shared.path_angle_last) < _STRAIGHT_WIRE_HOLD_MAX_PA
-      and abs(path_angle - self.shared.path_angle_last) < _STRAIGHT_WIRE_HOLD_RAD
-    ):
-      path_angle = self.shared.path_angle_last
 
     # 13. Post-ROC exact anti-windup feedback into Smith internal plant model
     realized_kappa = (path_angle / lookahead_m) if lookahead_m > 0.1 else kappa_cmd

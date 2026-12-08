@@ -100,56 +100,71 @@ class TestDeepAuditBatchA(unittest.TestCase):
       )
     # Gentle 70 mph highway sweeper (1.1 /km -> 1.07 m/s^2): None (untouched!)
     self.assertIsNone(cs.cruise_accel_cap(make_m(31.2, 0.0011), 0.0, 31.2, 0.2))
+    # Route 2a Seg 4/5/8/13 gentle 38 mph left sweeper (3.3 /km -> 0.96 m/s^2) even with +0.055 rad
+    # windshield-mount roll bias: 100% symmetric and untouched (None, zero false throttle cut!)
+    self.assertIsNone(cs.cruise_accel_cap(make_m(17.0, -0.0033), 0.055, 17.0, 1.05))
+    self.assertIsNone(cs.cruise_accel_cap(make_m(17.0, +0.0033), 0.055, 17.0, 1.05))
     # Low-speed 10 mph street/parking turn (below CRUISE_MIN_SPEED = 5.5 m/s): None (zero panic brake!)
     self.assertIsNone(cs.cruise_accel_cap(make_m(4.5, 0.080), 0.0, 4.5, 0.2))
-    # Route 25 Seg 6 / Route 27 midpoint moderate 35 mph bend (5.9 /km -> 1.44 m/s^2): pure coast cap (never brakes past -0.50!)
+    # Route 25 Seg 6 / Route 27 midpoint moderate 35 mph bend (5.9 /km -> 1.44 m/s^2): gentle lift/coast cap
     cap_mod = None
-    for _ in range(10):
+    for _ in range(20):
       cap_mod = cs.cruise_accel_cap(make_m(15.6, 0.0059), 0.0, 15.6, 0.3)
     assert cap_mod is not None
     self.assertGreaterEqual(cap_mod, -0.51)
-    self.assertLessEqual(cap_mod, 0.0)
+    self.assertLessEqual(cap_mod, 0.15)
     # Harsh 43 mph curve (4.5 /km -> 1.68 m/s^2): lifts throttle & coasts smoothly (-0.50..0.0)
     cs.reset()
     cap_harsh = None
-    for _ in range(15):
+    for _ in range(25):
       cap_harsh = cs.cruise_accel_cap(make_m(19.3, 0.0045), 0.0, 19.3, 0.4)
     assert cap_harsh is not None
-    self.assertLessEqual(cap_harsh, -0.15)
+    self.assertLessEqual(cap_harsh, -0.10)
     self.assertGreaterEqual(cap_harsh, -0.52)
+    # Route 2a Seg 4/9/13 smooth entry from high accel (+1.10 m/s^2): NO one-frame cliff to 0.35 or -0.17!
+    cs.reset()
+    first_cap = cs.cruise_accel_cap(make_m(13.5, 0.014), 0.0, 13.5, 1.10)
+    assert first_cap is not None
+    self.assertGreater(first_cap, 0.95)  # ramped smoothly at <= 1.6 m/s^3 (0.08 m/s^2 per 50 ms)
     # Extreme sharp curve (14.0 /km @ 30 mph -> 2.55 m/s^2): smooth bounded braking (-1.45..-0.75, never -1.8!)
     cs.reset()
     cap_ext = None
-    for _ in range(40):
+    for _ in range(45):
       cap_ext = cs.cruise_accel_cap(make_m(13.5, 0.014), 0.0, 13.5, 0.2)
     assert cap_ext is not None
     self.assertLess(cap_ext, -0.75)
     self.assertGreaterEqual(cap_ext, -1.46)
+    # Low-speed turn fade right above CRUISE_MIN_SPEED (5.7 m/s = 12.8 mph): no abrupt negative brake step!
+    cs.reset()
+    cap_lowv = cs.cruise_accel_cap(make_m(5.7, 0.045), 0.0, 5.7, 0.0)
+    assert cap_lowv is not None
+    self.assertGreater(cap_lowv, -0.06)
 
-    # 3. Road roughness detection: rejects single potholes/joints, tightens curves & gently coasts on sustained rough roads
+    # 3. Road roughness detection: ignores normal suburban roads (0.45 m/s^2 MAD) & single potholes,
+    #    engages gentle coast only on genuinely severe broken/washboard/gravel pavement (>= 0.85 m/s^2 MAD)
     cs_r = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
-    for i in range(60):
-      az = 9.81 + (4.5 if i in (20, 21) else 0.05 * math.sin(i))
+    for i in range(120):
+      az = 9.81 + (4.5 if i in (20, 21) else (0.42 if i % 2 == 0 else -0.42))
       cs_r.observe_vertical_accel(az)
     self.assertEqual(cs_r.roughness_fraction, 0.0)
     self.assertIsNone(cs_r.cruise_accel_cap(make_m(18.0, 0.0002), 0.0, 18.0, 0.0))
 
-    # Sustained rough pavement (0.50 m/s^2 MAD, matching Route 29 p95 az_std ~ 0.62 m/s^2)
-    for i in range(160):
-      cs_r.observe_vertical_accel(9.81 + (0.50 if i % 2 == 0 else -0.50))
-    self.assertGreater(cs_r.roughness_fraction, 0.45)
+    # Sustained severe washboard/broken pavement (0.95 m/s^2 MAD)
+    for i in range(200):
+      cs_r.observe_vertical_accel(9.81 + (0.95 if i % 2 == 0 else -0.95))
+    self.assertGreater(cs_r.roughness_fraction, 0.60)
     cap_rough_str = None
     for _ in range(15):
       cap_rough_str = cs_r.cruise_accel_cap(make_m(18.0, 0.0002), 0.0, 18.0, 0.0)
     assert cap_rough_str is not None
-    self.assertLess(cap_rough_str, -0.05)
-    self.assertGreaterEqual(cap_rough_str, -0.31)
+    self.assertLess(cap_rough_str, -0.04)
+    self.assertGreaterEqual(cap_rough_str, -0.23)
     # E2E CurveSpeed.update() also responds earlier to rough curves
-    self.assertLess(cs_r.update(make_m(18.0, 0.0055), 0.0), 0.0)
+    self.assertLess(cs_r.update(make_m(18.0, 0.0058), 0.0), 0.0)
     # Low speed (< 11 m/s) straight rough road never coasts/stalls
     cs_r_lo = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
-    for i in range(160):
-      cs_r_lo.observe_vertical_accel(9.81 + (0.50 if i % 2 == 0 else -0.50))
+    for i in range(200):
+      cs_r_lo.observe_vertical_accel(9.81 + (0.95 if i % 2 == 0 else -0.95))
     self.assertIsNone(cs_r_lo.cruise_accel_cap(make_m(9.0, 0.0002), 0.0, 9.0, 0.0))
 
   def test_ford_ice_second_gear_takeoff_unblocked_and_non_ford_unchanged(self):
@@ -175,6 +190,37 @@ class TestDeepAuditBatchA(unittest.TestCase):
     self.assertAlmostEqual(a_2nd_new, 2.0, places=3)
     self.assertAlmostEqual(get_max_accel(11.5, True, takeoff_max=2.0, takeoff_bp=(8.0, 11.5)),
                            get_max_accel(11.5, False), places=6)
+
+    # 3. Route 2a Seg 9 manual-turn accel guard: turning wheel 45-145 deg at 5 m/s (~11 mph) must smoothly
+    #    taper cruise accel down (<= 1.05 at 45 deg, <= 0.65 at 90 deg, <= 0.35 at 150 deg) instead of flooring it!
+    for deg, cap_hi in ((45.0, 1.06), (90.0, 0.66), (150.0, 0.36)):
+      a_turn = 0.0
+      for _ in range(40):
+        a_turn = get_cruise_accel(False, 20.0, 5.0, a_turn, deg, cp_av, 0.05, 0.0, True,
+                                  faster_takeoffs=False, takeoff_max=2.0)
+      self.assertLessEqual(a_turn, cap_hi, deg)
+      self.assertGreater(a_turn, 0.20, deg)
+
+    # 4. Full LongitudinalPlanner check: low-speed left/right blinker (< 12 m/s) caps intersection launch <= 1.10 m/s^2
+    #    even with faster_lead_takeoff=True, while straight-line launch (blinker off) still reaches ~2.0 m/s^2!
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import Frame, NOW, DRIVE
+    p_turn, p_str = LongitudinalPlanner(cp_av), LongitudinalPlanner(cp_av)
+    for tick in range(50):
+      now = NOW + tick * 50_000_000
+      for pl, blk in ((p_turn, True), (p_str, False)):
+        sm = Frame()
+        sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+        sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+        sm['carState'].vEgo = 7.5
+        sm['carState'].vCruise = 72.0
+        sm['carState'].leftBlinker = blk
+        sm['carControl'].longActive = True
+        sm['selfdriveState'].experimentalMode = False
+        sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 1.0]
+        pl.update(sm, faster_lead_takeoff=True, takeoff_drive_id=DRIVE, now_ns=now, drive_id=DRIVE)
+    self.assertLessEqual(p_turn.output_a_target, 1.11)
+    self.assertGreater(p_str.output_a_target, 1.85)
 
   def test_ford_rpm_shift_guard_ignores_fault_sentinel_and_non_10speed(self):
     from opendbc.car.ford.carcontroller import apply_ford_ice_rpm_shift_guard

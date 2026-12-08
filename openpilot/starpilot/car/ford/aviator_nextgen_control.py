@@ -165,8 +165,8 @@ class AviatorPlantConfig:
   damper_peak_thresh_hwy: float = 0.00011  # catches +-10 cm 0.15-0.20 Hz highway weave (>= 26 m/s)
   damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
-  damper_max_atten: float = 0.12      # optimal 12% AC calm without reducing inner-loop phase margin (outer loop damped in LaneCentering)
-  damper_extra_lead_s: float = 0.08   # mild phase-lead boost during active straightaway hunting
+  damper_max_atten: float = 0.15      # 15% AC calm on sustained straightaway ping-pong (outer loop damped in LaneCentering)
+  damper_extra_lead_s: float = 0.16   # CD6 anti-hunt phase-lead boost (+14 deg @ 0.20 Hz) to break PSCM reversal lag early
   damper_decay_tau_s: float = 3.5
   damper_curve_clear_s: float = 0.35  # ignore brief <350 ms horizon ripples before clearing reversal history
 
@@ -213,6 +213,8 @@ CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
   preview_max_abs=0.00050,
   preview_lpf_tau_s=0.06,
   preview_lpf_hwy_tau_s=0.065,
+  damper_max_atten=0.12,
+  damper_extra_lead_s=0.08,
   enable_c3_clothoid_ff=False,
 )
 
@@ -239,6 +241,8 @@ CANFD_SUV_PLANT_CONFIG = AviatorPlantConfig(
   preview_max_abs=0.00048,
   preview_lpf_tau_s=0.06,
   preview_lpf_hwy_tau_s=0.065,
+  damper_max_atten=0.12,
+  damper_extra_lead_s=0.08,
   enable_c3_clothoid_ff=False,
 )
 
@@ -264,6 +268,8 @@ CAN_C2_PLANT_CONFIG = AviatorPlantConfig(
   preview_max_abs=0.00055,
   preview_lpf_tau_s=0.06,
   preview_lpf_hwy_tau_s=0.065,
+  damper_max_atten=0.12,
+  damper_extra_lead_s=0.08,
   enable_c3_clothoid_ff=False,
 )
 

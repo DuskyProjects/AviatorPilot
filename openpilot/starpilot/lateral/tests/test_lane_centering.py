@@ -1564,3 +1564,45 @@ class TestUniversalCurbGuard(unittest.TestCase):
         model_sample_id=1_000_000_000 + tick * 50_000_000, elapsed_seconds=0.05,
       ))
     self.assertGreater(rs7.correction, 0.0)
+
+  def test_single_line_continuous_pingpong_engages_damper_while_drift_and_curves_stay_zero(self):
+    # Route 2a Seg 5/6/7/8 regression: 94-99% single-line straightaway 0.20 Hz ping-pong must engage
+    # the reversal-gated damper (hunt > 0.70), while one-sided single-line drift and curves stay 0.0!
+    ctrl_pp = LaneCenteringController(highway_center_damping=0.45)
+    for step in range(1600):  # 16 s @ 100 Hz
+      t = step * 0.01
+      off = 0.14 * math.sin(2.0 * math.pi * 0.20 * t)
+      base_k = 0.00045 * math.sin(2.0 * math.pi * 0.20 * t)
+      m = single(missing_right=False, line=-1.80 + off, edge=4.5)
+      obs = observation(
+        m.as_reader(), model_sample_id=step // 5,
+        base_curvature=base_k, measured_curvature=base_k,
+        speed_mps=17.5, lateral_delay_s=0.40,
+      )
+      ctrl_pp.update(obs)
+    self.assertGreater(ctrl_pp._pingpong_intensity, 0.70)
+
+    # Steady one-sided drift on a single-line road (0 reversals) -> hunt stays strictly 0.0
+    ctrl_drift = LaneCenteringController(highway_center_damping=0.45)
+    for step in range(400):
+      m = single(missing_right=False, line=-1.55, edge=4.5)
+      obs = observation(
+        m.as_reader(), model_sample_id=step // 5,
+        base_curvature=0.0001, measured_curvature=0.0001,
+        speed_mps=17.5, lateral_delay_s=0.40,
+      )
+      ctrl_drift.update(obs)
+    self.assertEqual(ctrl_drift._pingpong_intensity, 0.0)
+
+    # Real single-line curve (base = 0.0018 /m) -> hunt stays strictly 0.0
+    ctrl_crv = LaneCenteringController(highway_center_damping=0.45)
+    for step in range(400):
+      t = step * 0.01
+      m = single(missing_right=False, line=-1.80 + 0.14 * math.sin(2.0 * math.pi * 0.20 * t), edge=4.5)
+      obs = observation(
+        m.as_reader(), model_sample_id=step // 5,
+        base_curvature=0.0018, measured_curvature=0.0018,
+        speed_mps=17.5, lateral_delay_s=0.40,
+      )
+      ctrl_crv.update(obs)
+    self.assertEqual(ctrl_crv._pingpong_intensity, 0.0)

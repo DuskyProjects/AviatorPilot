@@ -179,12 +179,12 @@ class TestStratosphereController(unittest.TestCase):
     hi_35, _, _, _ = m_cd6.lookahead_m(15.5, 0.0030)
     hi_65, _, _, _ = m_cd6.lookahead_m(29.0, 0.0030)
     self.assertGreaterEqual(lo_10, 19.5)
-    self.assertAlmostEqual(lo_35, 17.60, delta=0.25)
+    self.assertAlmostEqual(lo_35, 18.00, delta=0.25)
     self.assertAlmostEqual(lo_55, 24.60, delta=0.25)
     self.assertAlmostEqual(hi_35, 19.78, delta=0.25)
     self.assertAlmostEqual(hi_65, 30.80, delta=0.25)
     # Smooth straight->curve transition at suburban speed (matches measured M_plant curve/straight split)
-    self.assertLess(hi_35 - lo_35, 2.4)
+    self.assertLess(hi_35 - lo_35, 2.0)
 
     # 2. Dead-straight highway road: FOPDT inverse FF and Smith trim stay strictly 0.0 (no jitter injection)
     v = 28.0
@@ -454,43 +454,60 @@ class TestStratosphereController(unittest.TestCase):
     self.assertLessEqual(res_rel.path_angle, 0.0)
     self.assertGreater(ctrl._post_override_fade_s, 0.45)
 
-  def test_straightaway_asymmetric_schedule_and_wire_lsb_hold(self):
-    """Route 29 regression: fast curve-attack / slow release on |kappa| schedule + 1-LSB straight wire hold."""
+  def test_route2a_no_wire_hold_lag_and_straightaway_antihunt_phase_lead(self):
+    """Route 2a regression: zero closed-loop wire-hold deadzone, symmetric |kappa| filter, and real straightaway lead."""
     v = 18.0  # 40 mph
     ctrl = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2, yaw_rates=[0.0] * len(MODEL_T_IDXS), measured_fn=lambda _cs: 0.0)
     ctrl.autotuner = None
+    ctrl._lane_centering_enabled = True
     cs = SimpleNamespace(
       out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v).as_reader(),
       eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
       lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
     )
-    # 1. Dead-straight tiny sub-1-LSB chatter (0.00002 /m -> ~0.00035 rad < 0.00055 rad) holds steady (zero LSB toggling)
+    # 1. No closed-loop wire hysteresis hold: smooth micro-corrections pass cleanly without freezing/snapping
     cc0 = structs.CarControl.new_message(enabled=True, latActive=True)
     cc0.actuators.curvature = 0.0
     ctrl.update_angle_strategy(cc0.as_reader(), cs, cc0.as_reader().actuators)
-    cc_tiny = structs.CarControl.new_message(enabled=True, latActive=True)
-    cc_tiny.actuators.curvature = 0.00002
-    res_tiny = ctrl.update_angle_strategy(cc_tiny.as_reader(), cs, cc_tiny.as_reader().actuators)
-    self.assertEqual(res_tiny.path_angle, 0.0)
+    cc_small = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_small.actuators.curvature = 0.000025
+    res_small = ctrl.update_angle_strategy(cc_small.as_reader(), cs, cc_small.as_reader().actuators)
+    self.assertGreater(res_small.path_angle, 0.0002)
 
-    # Genuine >= 1-LSB correction (0.00020 /m -> ~0.0035 rad) passes through immediately
-    cc_real = structs.CarControl.new_message(enabled=True, latActive=True)
-    cc_real.actuators.curvature = 0.00020
-    res_real = ctrl.update_angle_strategy(cc_real.as_reader(), cs, cc_real.as_reader().actuators)
-    self.assertGreater(res_real.path_angle, 0.002)
-
-    # 2. Asymmetric |kappa| schedule filter: fast attack (15 ticks @ 100 Hz = 0.15 s -> >65% of curve step)
-    #    vs slow release (15 ticks back to 0 -> retains >70% of schedule level, avoiding cycle-to-cycle gain bounce)
+    # 2. Symmetric |kappa| filter releases cleanly back down after curve exit (no slow-release M_hi latching)
     ctrl.reset_control_state()
     cc_crv = structs.CarControl.new_message(enabled=True, latActive=True)
     cc_crv.actuators.curvature = 0.0020
-    for _ in range(15):
+    for _ in range(30):
       ctrl.update_angle_strategy(cc_crv.as_reader(), cs, cc_crv.as_reader().actuators)
     peak_sched = ctrl._look_kappa_filt
-    self.assertGreater(peak_sched, 0.0012)
-    for _ in range(15):
+    for _ in range(30):
       ctrl.update_angle_strategy(cc0.as_reader(), cs, cc0.as_reader().actuators)
-    self.assertGreater(ctrl._look_kappa_filt, peak_sched * 0.72)
+    self.assertLess(ctrl._look_kappa_filt, peak_sched * 0.35)
+
+    # 3. Dead-straight 0.20 Hz ping-pong wave (+-0.55 /km on straight road_k=0) keeps full straightaway
+    #    phase lead (+8 deg or more when damper hunt_intensity engages), while real curves keep lead == 0.0!
+    ctrl.reset_control_state()
+    phase_lead_seen = 0.0
+    for tick in range(1500):  # 15 s @ 100 Hz (3 full 0.20 Hz cycles)
+      t = tick * 0.01
+      cc_w = structs.CarControl.new_message(enabled=True, latActive=True)
+      cc_w.actuators.curvature = 0.00055 * math.sin(2.0 * math.pi * 0.20 * t)
+      ctrl.update_angle_strategy(cc_w.as_reader(), cs, cc_w.as_reader().actuators)
+      if tick > 1000:
+        phase_lead_seen = max(phase_lead_seen, abs(ctrl.fopdt_inverse.last_straight_lead))
+    self.assertGreater(ctrl.last_hunt_intensity, 0.5)
+    self.assertGreater(phase_lead_seen, 0.00008)
+
+    # Real road curve (road_k = 0.0015 /m): straightaway lead stays strictly 0.0 (zero curve-entry kick)
+    ctrl_c = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2, yaw_rates=[v * 0.0015] * len(MODEL_T_IDXS), measured_fn=lambda _cs: 0.0015)
+    ctrl_c.autotuner = None
+    ctrl_c._lane_centering_enabled = True
+    cc_c = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_c.actuators.curvature = 0.0015
+    for _ in range(20):
+      ctrl_c.update_angle_strategy(cc_c.as_reader(), cs, cc_c.as_reader().actuators)
+    self.assertAlmostEqual(ctrl_c.fopdt_inverse.last_straight_lead, 0.0, places=9)
 
   def test_coming_to_stop_and_missing_model_yaw_never_crash_wire_hold(self):
     """Issue #11 P0 regression: road_k_damper is None below 3 m/s (or with empty modelV2); must never raise TypeError."""

@@ -447,6 +447,7 @@ class LaneCenteringController:
     self._pingpong_reversals: deque[float] = deque(maxlen=16)
     self._pingpong_curve_s = 0.0
     self._pingpong_single_s = 0.0
+    self._pingpong_last_track_side: int | None = None
     self._pingpong_intensity = 0.0
     self._edge_side: int | None = None
     self._edge_spacing = 0.0
@@ -483,6 +484,7 @@ class LaneCenteringController:
     self._pingpong_reversals.clear()
     self._pingpong_curve_s = 0.0
     self._pingpong_single_s = 0.0
+    self._pingpong_last_track_side = None
     self._pingpong_intensity = 0.0
     self._edge_travel = 0.0
     self._clear_edge_memory()
@@ -703,6 +705,7 @@ class LaneCenteringController:
     self._pingpong_side = 0
     self._pingpong_reversals.clear()
     self._pingpong_curve_s = 0.0
+    self._pingpong_last_track_side = None
     self._pingpong_intensity = 0.0
     self._correction *= math.exp(-dt / RELEASE_TAU)
     if abs(self._correction) < 1e-12:
@@ -856,31 +859,22 @@ class LaneCenteringController:
                           if stamp <= self._position_clock - delay), None)
           tracking_error = ((clip_scalar(measured, min(delayed), max(delayed)) - measured) * speed * speed
                             if delayed is not None else None)
-          if self._tracker.side is None:
-            self._pingpong_single_s = 0.0
-            hunt = self._update_pingpong_intensity(position_error, speed, base, dt)
-          else:
-            # Hold straightaway ping-pong history across brief (<1.5 s) single-line flickers (Route 27 Seg 45)
-            # so dashed/worn local markings never reset the 40 mph oscillation damper mid-weave.
-            self._pingpong_single_s += dt
-            while self._pingpong_reversals and (self._position_clock - self._pingpong_reversals[0]) > PINGPONG_WINDOW_S:
-              self._pingpong_reversals.popleft()
-            if self._pingpong_intensity > 0.0:
-              self._pingpong_intensity *= math.exp(-dt / max(PINGPONG_DECAY_TAU_S, 1e-3))
-              if self._pingpong_intensity < 1e-4:
-                self._pingpong_intensity = 0.0
-            if self._pingpong_single_s > PINGPONG_SINGLE_LINE_GRACE_S:
-              self._pingpong_side = 0
-              self._pingpong_reversals.clear()
-              hunt = 0.0
-            else:
-              hunt = self._pingpong_intensity
+          # Track genuine multi-reversal straightaway ping-pong in BOTH dual-line and single-line modes
+          # (Route 2a Seg 5/6/7/8: 94-99% single-line suburban straightaways previously left hunt == 0.0).
+          # Clear only the pending reversal side on opposite single-line flips (0 <-> 1) so reference shifts
+          # never count as a synthetic reversal, while preserving reversals across both <-> single flickers.
+          if (self._tracker.side is not None and self._pingpong_last_track_side is not None and
+              self._tracker.side != self._pingpong_last_track_side):
+            self._pingpong_side = 0
+          self._pingpong_last_track_side = self._tracker.side
+          self._pingpong_single_s = 0.0 if self._tracker.side is None else (self._pingpong_single_s + dt)
+          hunt = self._update_pingpong_intensity(position_error, speed, base, dt)
           if (hunt <= 0.2 and self._position_age >= POSITION_ACQUIRE_SECONDS and tracking_error is not None and
               (error * tracking_error <= 0. or abs(tracking_error) <= POSITION_TRACKING_ERROR)):
             limit = MAX_CORRECTION * speed * speed
             rate = clip_scalar(error * POSITION_GAIN * weight * strength / STRENGTH_BASELINE, -POSITION_MAX_JERK, POSITION_MAX_JERK)
             self._position_trim = clip_scalar(self._position_trim + rate * dt, -limit, limit)
-          if self._highway_center_damping > 0.0 and self._tracker.side is None:
+          if self._highway_center_damping > 0.0:
             highway = clip_scalar((speed - 18.0) / 3.0, 0.0, 1.0)
             centered = clip_scalar((0.22 - abs(position_error)) / 0.08, 0.0, 1.0)
             straight = clip_scalar((0.0009 - abs(base)) / 0.0004, 0.0, 1.0)

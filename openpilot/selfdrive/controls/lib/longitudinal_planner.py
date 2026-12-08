@@ -106,6 +106,12 @@ def get_cruise_accel(e2e, v_cruise, v_ego, a_cruise_prev, angle_steers, CP, dt, 
     a_y = v_ego ** 2 * angle_steers * CV.DEG_TO_RAD / (CP.steerRatio * CP.wheelbase)
     a_x_allowed = math.sqrt(max(a_total_max ** 2 - a_y ** 2, 0.))
     max_accel = min(max_accel, a_x_allowed)
+    # Low-to-mid-speed sharp manual turn guard (Route 2a Seg 9): a_y = v^2*k stays small at 5-15 mph even at
+    # 35-150 deg of wheel lock, letting cruise surge mid-turn. Taper positive accel smoothly with steering angle.
+    abs_steer = abs(angle_steers) if math.isfinite(angle_steers) else 0.0
+    if abs_steer > 20.0:
+      turn_accel_cap = float(np.interp(abs_steer, [20.0, 45.0, 90.0, 150.0], [max_accel, 1.05, 0.65, 0.35]))
+      max_accel = min(max_accel, turn_accel_cap)
     if not allow_throttle:
       clipped_accel_coast = max(accel_coast, ACCEL_MIN)
       coast_limit = np.interp(v_ego, [MIN_ALLOW_THROTTLE_SPEED, MIN_ALLOW_THROTTLE_SPEED*2], [max_accel, clipped_accel_coast])
@@ -223,14 +229,22 @@ class LongitudinalPlanner:
       self.model_lead_history.clear()
       self.curve_speed.reset()
     self.plan_drive_id = drive_id
+    v_ego = sm['carState'].vEgo
+    steer_angle_without_offset = sm['carState'].steeringAngleDeg - sm['vehicleParameters'].angleOffsetDeg
+    abs_steer_deg = abs(steer_angle_without_offset) if math.isfinite(steer_angle_without_offset) else 0.0
+    blinker_active = bool(sm['carState'].leftBlinker or sm['carState'].rightBlinker)
+    low_speed_turn_signal = bool(blinker_active and v_ego < 12.0)
+    manual_turn_active = bool(abs_steer_deg >= 25.0 or (sm['carState'].steeringPressed and abs_steer_deg >= 15.0))
     model_y_no_lead_takeoff = (faster_lead_takeoff and self.CP.carFingerprint == 'TESLA_MODEL_Y' and
                                not any(lead.present for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo)))
-    model_y_turn_takeoff = self.CP.carFingerprint == 'TESLA_MODEL_Y' and (
-      sm['carState'].leftBlinker or sm['carState'].rightBlinker)
-    faster_takeoffs = bool(faster_lead_takeoff and not model_y_no_lead_takeoff and not model_y_turn_takeoff)
-    v_ego = sm['carState'].vEgo
+    model_y_turn_takeoff = self.CP.carFingerprint == 'TESLA_MODEL_Y' and blinker_active
+    faster_takeoffs = bool(faster_lead_takeoff and not model_y_no_lead_takeoff and not model_y_turn_takeoff and
+                           not low_speed_turn_signal and not manual_turn_active)
     accel_ceiling = (ACCEL_MAX if self.ford_ice_accel_cap else TAKEOFF_ACCEL_MAX) if faster_takeoffs else ACCEL_MAX
     ford_takeoff_bp = (8.0, 11.5) if (self.ford_ice_accel_cap and faster_takeoffs) else (5., 10.)
+    if low_speed_turn_signal:
+      # Calm low-speed intersection turn launch (Route 2a Seg 9/13): never floor throttle into a signaled turn.
+      accel_ceiling = min(accel_ceiling, 1.10)
     if self.ford_ice_accel_cap and v_ego < 6.2:
       # Progressive 1st-gear launch ceiling for Ford ICE transmissions: eliminates violent
       # +2.0-2.4 m/s^2 0-10 mph takeoff surges while releasing full ACCEL_MAX (2.0 m/s^2) as
@@ -284,8 +298,6 @@ class LongitudinalPlanner:
     else:
       self.throttle_gate.reset()
       self.allow_throttle = throttle_prob > NATIVE_ALLOW_THROTTLE_PROBABILITY or v_ego <= MIN_ALLOW_THROTTLE_SPEED
-
-    steer_angle_without_offset = sm['carState'].steeringAngleDeg - sm['vehicleParameters'].angleOffsetDeg
 
     if reset_state:
       self.v_desired_filter.x = v_ego
@@ -783,7 +795,7 @@ class LongitudinalPlanner:
         sm, self.CP, now_ns=sample_now_ns, drive_id=takeoff_drive_id, stop_plan=self.force_stop_plan,
         acceleration_max=takeoff_max, mpc_accel=output_a_target_mpc, follow_seconds=float(self.mpc.params[0, 4]),
         blocked=bool(reset_state or self.fcw or not self.allow_throttle or traffic_mode is not False or curve_offset < 0.0 or
-                     self.mpc.solution_status != 0))
+                     low_speed_turn_signal or manual_turn_active or self.mpc.solution_status != 0))
       output_a_target, self.output_should_stop = self.lead_takeoff.step(
         True, takeoff_frame, output_a_target, self.output_should_stop)
     else:
