@@ -59,6 +59,7 @@ A_CRUISE_MAX_VALS = [1.6, 1.2, 0.8, 0.6]
 A_CRUISE_MAX_BP = [0., 10.0, 25., 40.]
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 A_CRUISE_MIN = -0.5
+A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 CRUISE_ACCEL_RESPONSE_TIME = 2.0
 MODEL_Y_HANDOFF_COAST_TOLERANCE = 0.2
 MODEL_Y_SPEED_STEP_JERK = 0.25
@@ -90,6 +91,7 @@ def get_cruise_accel(e2e, v_cruise, v_ego, a_cruise_prev, angle_steers, CP, dt, 
                      base_brake_floor: float = A_CRUISE_MIN, selected_acceleration_max: float | None = None, faster_takeoffs: bool = False,
                      *, a_target_prev: float | None = None, ease_slc_braking: bool = False,
                      speed_step: bool = False, downhill_error: float | None = None, gentle_settle: bool = False,
+                     predicted_speed: float | None = None,
                      takeoff_max: float = TAKEOFF_ACCEL_MAX, takeoff_bp: tuple[float, float] = (5., 10.)):
   ceiling = takeoff_max if faster_takeoffs else min(ACCEL_MAX, takeoff_max)
   max_accel = ceiling if e2e else min(ceiling, get_max_accel(v_ego, faster_takeoffs, takeoff_max=takeoff_max, takeoff_bp=takeoff_bp))
@@ -118,7 +120,7 @@ def get_cruise_accel(e2e, v_cruise, v_ego, a_cruise_prev, angle_steers, CP, dt, 
       max_accel = min(max_accel, coast_limit)
 
   cruise_min = max(ACCEL_MIN, -profile.cruise_brake_magnitude) if profile is not None else max(ACCEL_MIN, base_brake_floor)
-  speed_error = v_cruise - v_ego
+  speed_error = v_cruise - (v_ego if predicted_speed is None else predicted_speed)
   if downhill_error is not None:
     speed_error = downhill_error
     max_accel = min(max_accel, 0.)
@@ -129,7 +131,8 @@ def get_cruise_accel(e2e, v_cruise, v_ego, a_cruise_prev, angle_steers, CP, dt, 
     speed_error /= np.interp(speed_error, [.5, 1.5], [CRUISE_ACCEL_RESPONSE_TIME, 1.0])
   elif ease_slc_braking and speed_error < 0.:
     speed_error /= CRUISE_ACCEL_RESPONSE_TIME  # correct an SLC overshoot as gradually as an approach
-  if e2e and speed_error > 0. and not (faster_takeoffs or speed_step or ease_slc_braking or gentle_settle or downhill_error is not None):
+  if (predicted_speed is None and e2e and speed_error > 0. and
+      not (faster_takeoffs or speed_step or ease_slc_braking or gentle_settle or downhill_error is not None)):
     speed_error = smooth_value(speed_error, a_cruise_prev, tau=1.0, dt=dt)
   target_accel = np.clip(speed_error, cruise_min, max_accel)
   j_cruise = np.interp(v_ego, A_CRUISE_MAX_BP, J_CRUISE_VALS)
@@ -482,6 +485,8 @@ class LongitudinalPlanner:
     if global_selected and cruise_profile is not None:
       cruise_profile = replace(cruise_profile, cruise_brake_magnitude=global_magnitude)
     if sm['controlsState'].forceDecel:
+      v_cruise = 0.0
+      global_floor = A_FORCE_DECEL_MIN
       cruise_profile = None
     elif curve.effective_mps is not None:
       # Mild curve overspeed coasts smoothly (-0.5 m/s^2); harsher curve overspeed ramps braking up to -1.35 m/s^2.
@@ -500,7 +505,7 @@ class LongitudinalPlanner:
     if selected_acceleration is not None and cruise_profile is not None:
       # The selected curve owns acceleration; following/jerks retain their owner.
       cruise_profile = replace(cruise_profile, acceleration_max=selected_acceleration)
-    if coast_plan is not None and coast_plan.brake_floor is not None:
+    if coast_plan is not None and coast_plan.brake_floor is not None and not sm['controlsState'].forceDecel:
       global_floor = coast_plan.brake_floor
       cruise_profile = None
     if preap_acceleration_cap is not None:
@@ -584,6 +589,14 @@ class LongitudinalPlanner:
       (coast_plan is None or not (coast_plan.force_decel or coast_plan.pulse_coasting or coast_plan.brake_floor is not None)) and
       v_cruise == v_cruise_kph * CV.KPH_TO_MS
     )
+    predicted_speed = None
+    if (not reset_state and v_cruise == v_cruise_kph * CV.KPH_TO_MS and
+        not (ceiling.effective_mps is not None or curve.effective_mps is not None or navigation_target is not None or
+             speed_step or gentle_settle or downhill_error is not None or (faster_takeoffs and v_ego < 10.) or
+             cs.standstill or cs.gasPressed or cs.brakePressed or sm['controlsState'].forceDecel or
+             self.force_stop_plan.forcing or self.force_stop_plan.should_stop or
+             (coast_plan is not None and (coast_plan.force_decel or coast_plan.pulse_coasting)))):
+      predicted_speed = self.v_desired_filter.x
     self.a_cruise = get_cruise_accel(sm['selfdriveState'].experimentalMode, v_cruise, v_ego,
                                      cruise_seed, steer_angle_without_offset, self.CP, self.dt,
                                      accel_coast, self.allow_throttle, cruise_profile,
@@ -592,6 +605,7 @@ class LongitudinalPlanner:
                                      a_target_prev=self.output_a_target,
                                      ease_slc_braking=v_cruise == ceiling.effective_mps and not relevant_lead, speed_step=speed_step,
                                      downhill_error=downhill_error, gentle_settle=gentle_settle,
+                                     predicted_speed=predicted_speed,
                                      takeoff_max=accel_ceiling, takeoff_bp=ford_takeoff_bp)
     if self.button_cruise is not None:
       button_target = self.button_cruise.sample(
@@ -707,9 +721,11 @@ class LongitudinalPlanner:
       # radar MPC brings the car cleanly to ~3.8-4.4 m. Let radar lead0 own the gentle pull-up while
       # preserving hard E2E emergency braking (<= -1.8 m/s^2), ForceStop authority, closer leadTwo,
       # and full E2E authority once <= 4.8 m.
-      lead_one = sm['radarState'].leadOne
-      lead_two = sm['radarState'].leadTwo
-      radar_errors = getattr(sm['radarState'], 'radarErrors', None)
+      radar_state = sm['radarState']
+      radar_reader = radar_state.as_reader() if hasattr(radar_state, 'as_reader') else radar_state
+      lead_one = radar_reader.leadOne
+      lead_two = radar_reader.leadTwo
+      radar_errors = getattr(radar_reader, 'radarErrors', None)
       radar_temp_unavail = bool(getattr(radar_errors, 'radarUnavailableTemporary', False)) if radar_errors is not None else False
       closer_lead_two = bool(
         lead_two.present and math.isfinite(float(lead_two.dRel)) and

@@ -55,8 +55,8 @@ Even if you don't drive a Ford, AviatorPilot upgrades your daily drive out of th
   - **Coast Instead of Brake-Stabbing:** Gently lifts throttle and coasts (or uses smooth EV regen on Mach-E / Lightning) when traffic slows slightly ahead, while keeping instant full-strength braking whenever traffic slows hard.
   - Glides smoothly to a clean **`0.0 mph`** finish at red lights and stop signs, hands off seamlessly to radar behind stopped cars, keeps a `10 s` gas-override hold when you press through an early stop, and takes off hands-free when traffic moves.
 - **Better Turn-In, Auto Calibration & Snappier `comma four`:**
-  - Angle-steering cars (Nissan, Toyota TSS3, Subaru, Volvo, etc.) no longer flash false "steering limit" warnings during healthy turn-in, and larger torque-steering SUVs/trucks anticipate curves earlier.
-  - Quietly calibrates camera offset, radar alignment, and hood length as you drive, runs **~40% faster** on `comma four`, and includes the **Stratosphere** phone web UI with Day/Night themes and one-tap privacy-scrubbed **Give Feedback**.
+  - Angle-steering cars (Nissan, Toyota TSS3, Subaru, Volvo, etc.) no longer flash false "steering limit" warnings during healthy turn-in, larger torque-steering SUVs/trucks anticipate curves earlier, steering stays active through slow creeping turns, and holding the wheel during engage never triggers an accidental lane-change nudge.
+  - Quietly calibrates camera offset, radar alignment, and hood length as you drive, runs **~40% faster** on `comma four`, queues dashcam clips onroad and encodes them offroad (zero onroad CPU spikes), lists newest drives first in **Stratosphere** Drive Review, supports an onroad GPS / CN0 / USB3 debug overlay under **Developer → ui debug mode** plus nav-model route wiring, adds StarPort touch-calibration reset & car-certificate fallbacks, and includes one-tap privacy-scrubbed **Give Feedback**.
 
 ---
 
