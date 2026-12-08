@@ -106,13 +106,13 @@ _EPS_HW_VEL_4NM = (20.0, 20.0, 20.0, 10.0, 5.0, 5.0)
 #   65-72 mph: 28.0-29.8 m straight / 30.8-32.4 m curve
 _CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 15.0, 17.5, 20.0, 24.5, 29.0, 32.0)
 _CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 19.6, 18.6, 18.0, 18.0, 19.8, 24.6, 28.0, 29.8)
-_CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.5, 20.6, 19.8, 19.7, 22.0, 25.8, 30.8, 32.4)
+_CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.5, 20.6, 19.8, 19.7, 22.0, 26.3, 31.2, 32.4)
 _CD6_LOOKAHEAD_V_MAX = 32.0
 _CD6_LOOKAHEAD_LO_T_S = 0.93
 _CD6_LOOKAHEAD_HI_T_S = 1.01
 _CD6_CURV_SPEED_BP = (20.0, 25.0)
 _CD6_CURV_LO_VALS = (0.00055, 0.00038)
-_CD6_CURV_HI_VALS = (0.00125, 0.00095)
+_CD6_CURV_HI_VALS = (0.00125, 0.00080)
 # Smooth symmetric filter on |kappa| feeding lookahead_m(): avoids cycle-to-cycle knee chatter
 # without latching elevated curve gain M_hi across straightaway zero-crossings (Route 2a fix).
 _LOOK_KAPPA_TAU_S = 0.20
@@ -137,7 +137,7 @@ _MACHE_LOOKAHEAD_HI_T_S = 1.10
 #   65-72 mph (29-32 m/s): 0.95*v straight & curve
 _CANFD_BOF_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 10.0, 15.0, 18.0, 21.5, 24.5, 29.0, 32.0)
 _CANFD_BOF_LOOKAHEAD_LO_M = (0.0, 2.4, 4.6, 6.5, 9.8, 15.8, 17.6, 20.4, 23.3, 27.55, 30.40)
-_CANFD_BOF_LOOKAHEAD_HI_M = (0.0, 2.4, 4.8, 6.8, 10.6, 17.6, 18.4, 20.8, 23.3, 27.55, 30.40)
+_CANFD_BOF_LOOKAHEAD_HI_M = (0.0, 2.4, 4.8, 6.8, 10.6, 17.6, 19.2, 21.0, 23.3, 27.55, 30.40)
 _CANFD_BOF_LOOKAHEAD_LO_T_S = 0.95
 _CANFD_BOF_LOOKAHEAD_HI_T_S = 0.95
 
@@ -318,17 +318,17 @@ MODEL_CD6_100HZ = FordPlatformModel(
   lookahead_lo_t_s=_CD6_LOOKAHEAD_LO_T_S,
   lookahead_hi_t_s=_CD6_LOOKAHEAD_HI_T_S,
   inv_entry_scale=0.85,
-  inv_entry_scale_hwy=0.42,
+  inv_entry_scale_hwy=0.68,
   inv_exit_scale=0.42,
-  inv_exit_scale_hwy=0.22,
+  inv_exit_scale_hwy=0.30,
   inv_deadtime_scale=0.85,
-  inv_deadtime_scale_hwy=0.55,
+  inv_deadtime_scale_hwy=0.78,
   inv_max_abs_kappa=0.00080,
-  inv_max_lat_accel=0.18,
+  inv_max_lat_accel=0.28,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000055,
+  inv_deadzone_hwy=0.000035,
   inv_lpf_city_s=0.055,
-  inv_lpf_hwy_s=0.090,
+  inv_lpf_hwy_s=0.055,
   # Route 27 & 29 100 Hz straightaway FOPDT fit (R^2 = 0.929-0.955, no wire-hold): CD6 Nexteer
   # PSCM slows its internal rack pole from ~130 ms in curves to 280-360 ms on straightaways.
   # Exact pole-zero cancellation (tau_zero*s + 1)/(tau_pole*s + 1) = 1 + T_lead*s/(tau_pole*s + 1)
@@ -365,15 +365,15 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   inv_deadzone_hwy=0.000075,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
-  # Issue #12 PlantSysId v2 proved CAN-FD BOF RL38 keeps a fast 60 ms rack pole on BOTH curves and
-  # straightaways (no slow 240 ms CD6 straightaway pole), so keep straightaway lead gentle to avoid weave.
-  straight_lead_tau_s=0.025,
-  straight_lead_tau_hwy_s=0.030,
-  straight_pole_city_s=0.07,
+  # Issue #13 PlantSysId v2 (n=2,827, R^2=0.905) measured RL38 sub-highway straightaway tau=120 ms
+  # (vs 60 ms in curves): gentle 0.045 s straightaway pole lead paired with +0.04 s sub-highway delay boost.
+  straight_lead_tau_s=0.045,
+  straight_lead_tau_hwy_s=0.035,
+  straight_pole_city_s=0.08,
   straight_pole_hwy_s=0.11,
-  straight_lead_max_abs=0.00016,
-  straight_lead_e2e_cap_s=0.020,
-  straight_lead_accel_cap=0.09,
+  straight_lead_max_abs=0.00018,
+  straight_lead_e2e_cap_s=0.030,
+  straight_lead_accel_cap=0.10,
 )
 
 MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
@@ -545,6 +545,7 @@ class ExactFopdtInverseFF:
     lane_centering_enabled: bool = False,
     ff_scale: float = 1.0,
     road_k_damper: float | None = None,
+    lane_change: bool = False,
   ) -> float:
     cfg = self.cfg
     m = self.model
@@ -690,7 +691,7 @@ class ExactFopdtInverseFF:
     road_eff = max(road_dc, k_curve, abs(float(road_k_damper)) if road_k_damper is not None else 0.0)
     road_straight_gate = _clip((0.00075 - road_eff) / 0.00040, 0.0, 1.0)
     cmd_straight_gate = _clip((0.00180 - abs(float(kappa_ref))) / 0.00060, 0.0, 1.0)
-    straight_gate = road_straight_gate * cmd_straight_gate
+    straight_gate = 0.0 if lane_change else (road_straight_gate * cmd_straight_gate)
     lead_sched = _interp_1d(v_ego, (18.0, 25.0), (m.straight_lead_tau_s, m.straight_lead_tau_hwy_s))
     base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, m.straight_lead_e2e_cap_s)) * (1.0 - ff_activity)
     net_lead_tau = (base_lead + cfg.damper_extra_lead_s * h) * straight_gate
@@ -993,17 +994,25 @@ class StratosphereController:
     )
     lat_delay = float(getattr(self.inputs, "lateral_delay", 0.0))
 
-    # 3. Lane-change delta scaling (strictly preserves 100% of road curve curvature)
+    # 3. Lane-change delta scaling (handles straight roads, same-sign curves, AND opposite-sign curves)
     kappa_ref = desired_curvature
     if self.lane_change and self.inputs.model is not None:
       lc_dir = self.inputs.model.meta.laneChangeDirection
+      lc_factor = _interp_1d(v_ego, LANE_CHANGE_FACTOR_BP, (1.0, self.lane_change_factor_high_ang))
       turning_into_lc = (lc_dir == 1 and desired_curvature < 0.0) or (lc_dir == 2 and desired_curvature > 0.0)
-      if turning_into_lc:
-        lc_factor = _interp_1d(v_ego, LANE_CHANGE_FACTOR_BP, (1.0, self.lane_change_factor_high_ang))
-        if lc_factor >= 1.0:
+      has_road_k = yaw_rates is not None and len(yaw_rates) > 0 and v_ego > 5.0
+      road_k = (float(yaw_rates[0]) / v_ego) if has_road_k else 0.0
+      lc_delta = desired_curvature - road_k
+      delta_into_lc = has_road_k and ((lc_dir == 1 and lc_delta < 0.0) or (lc_dir == 2 and lc_delta > 0.0))
+      if lc_factor >= 1.0:
+        if turning_into_lc:
           kappa_ref = desired_curvature * lc_factor
-        elif yaw_rates is not None and len(yaw_rates) > 0 and v_ego > 5.0:
-          road_k = float(yaw_rates[0]) / v_ego
+        elif delta_into_lc:
+          # Changing lanes against a curve (e.g., left LC on a right curve where desired stays > 0):
+          # boost only the lane-change delta relative to the curve so curved lane changes stay crisp.
+          kappa_ref = road_k + lc_delta * lc_factor
+      elif turning_into_lc:
+        if has_road_k:
           if road_k * desired_curvature > 0.0 and abs(desired_curvature) > abs(road_k):
             kappa_ref = road_k + (desired_curvature - road_k) * lc_factor
           elif road_k * desired_curvature <= 0.0:
@@ -1011,8 +1020,11 @@ class StratosphereController:
         else:
           kappa_ref = desired_curvature * lc_factor
 
-    # 4. Stage 1: Straightaway Anti-Hunt Damper (road-curvature-aware, DC-preserving, 0 on curves)
-    ff_bypass = bool(CS.out.steeringPressed or self.lane_change or in_hard_sat or pscm_lim >= 1)
+    # 4. Stage 1: Straightaway Anti-Hunt Damper (road-curvature-aware, DC-preserving, 0 on curves & LCs)
+    damper_bypass = bool(CS.out.steeringPressed or self.lane_change or in_hard_sat or pscm_lim >= 1)
+    # Keep FOPDT model-horizon inverse active during lane changes so curved/highway lane changes
+    # track both the road curve and lane-change ramp without 0.4-0.5 s rack lag (Route 2c Seg 31/32).
+    ff_bypass = bool(CS.out.steeringPressed or in_hard_sat or pscm_lim >= 1)
     if CS.out.steeringPressed:
       self.smith.reset(current_curvature)
       self._post_override_fade_s = 0.60
@@ -1020,7 +1032,7 @@ class StratosphereController:
       self._post_override_fade_s = max(0.0, self._post_override_fade_s - self._steer_dt)
     ff_release_scale = 1.0 - (self._post_override_fade_s / 0.60)
     road_k_damper = self.fopdt_inverse.road_curvature_for_damper(v_ego, yaw_rates)
-    kappa_damped = self.damper.update(kappa_ref, v_ego, road_k_damper, enabled=(not ff_bypass))
+    kappa_damped = self.damper.update(kappa_ref, v_ego, road_k_damper, enabled=(not damper_bypass))
     hunt_intensity = self.damper.hunt_intensity
     self.last_hunt_intensity = hunt_intensity
 
@@ -1032,6 +1044,7 @@ class StratosphereController:
       lane_centering_enabled=self._lane_centering_enabled,
       ff_scale=ff_release_scale,
       road_k_damper=road_k_damper,
+      lane_change=self.lane_change,
     )
     self.last_fopdt_ff = self.fopdt_inverse.last_total_ff
 

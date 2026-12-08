@@ -472,6 +472,23 @@ def _damp_centering_reinforcement(correction: float, base: float, speed: float, 
   return correction * (1.0 - 0.80 * road_speed * centered * shallow)
 
 
+def _damp_highway_curve_resistance(correction: float, base: float, speed: float, position_error: float) -> float:
+  """Avoid fighting model turn-in on freeway curves while the car is still centered at x=0.
+
+  At 55-70 mph, static painted lane lines at 28-31 m lookahead lag the driving model's
+  anticipatory curve entry, creating outward disagreement even when |position_error| <= 6 cm
+  (Route 2c Seg 31/40). Smoothly damp outward (correction * base < 0) resistance up to 70%
+  inside the quiet zone (<= 6 cm), releasing completely by 9.5 cm so steady curve bias still
+  settles inside 10 cm and anti-corner-cutting stays at 100%.
+  """
+  if correction * base >= 0.0:
+    return correction
+  hwy = clip_scalar((speed - 21.0) / 5.0, 0.0, 1.0)
+  curved = clip_scalar((abs(base) - 0.00045) / 0.00035, 0.0, 1.0)
+  centered = clip_scalar((0.095 - abs(position_error)) / 0.035, 0.0, 1.0)
+  return correction * (1.0 - 0.70 * hwy * curved * centered)
+
+
 class LaneCenteringController:
   def __init__(self, *, body: BodyDimensions | None = None, body_required: bool = False,
                damp_centered_highway: bool = False, highway_center_damping: float | None = None,
@@ -939,6 +956,7 @@ class LaneCenteringController:
             straight = clip_scalar((0.0009 - abs(base)) / 0.0004, 0.0, 1.0)
             target *= 1.0 - self._highway_center_damping * highway * centered * straight
           target = _damp_centering_reinforcement(target, base, speed, position_error)
+          target = _damp_highway_curve_resistance(target, base, speed, position_error)
           if remaining_frac < 1.0 and target * position_error > 0.0:
             target *= remaining_frac
           if hunt > 0.0:

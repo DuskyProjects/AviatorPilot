@@ -94,7 +94,7 @@ class TestStratosphereController(unittest.TestCase):
     lk_str, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00025)
     lk_crv, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00150)
     self.assertAlmostEqual(lk_str, 28.30, delta=0.20)
-    self.assertAlmostEqual(lk_crv, 31.07, delta=0.20)
+    self.assertAlmostEqual(lk_crv, 31.40, delta=0.20)
     # Autobahn continuity (> 32 m/s)
     lk_fast_str, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00020)
     lk_fast_crv, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00150)
@@ -184,7 +184,7 @@ class TestStratosphereController(unittest.TestCase):
     self.assertAlmostEqual(lo_35, 18.00, delta=0.25)
     self.assertAlmostEqual(lo_55, 24.60, delta=0.25)
     self.assertAlmostEqual(hi_35, 19.78, delta=0.25)
-    self.assertAlmostEqual(hi_65, 30.80, delta=0.25)
+    self.assertAlmostEqual(hi_65, 31.20, delta=0.25)
     # Smooth straight->curve transition at suburban speed (matches measured M_plant curve/straight split)
     self.assertLess(hi_35 - lo_35, 2.0)
 
@@ -230,7 +230,7 @@ class TestStratosphereController(unittest.TestCase):
       ff_str.update(0.00030, v, yr_weave, 0.43, lane_centering_enabled=True)
     self.assertEqual(ff_str.last_total_ff, 0.0)
 
-    # 2. Highway curve entry ramp: FOPDT FF stays smoothly bounded below 0.18 m/s^2 and straight_lead stays 0 on curves
+    # 2. Highway curve entry ramp: FOPDT FF stays smoothly bounded below 0.28 m/s^2 and straight_lead stays 0 on curves
     ff_crv = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
     max_ff = 0.0
     for step in range(80):
@@ -239,8 +239,8 @@ class TestStratosphereController(unittest.TestCase):
       yr = [0.0014 * min(1.0, (t + 0.20 + tt) / 0.6) * v for tt in MODEL_T_IDXS]
       ff_crv.update(k_now, v, yr, 0.43, hunt_intensity=0.8, lane_centering_enabled=True)
       max_ff = max(max_ff, abs(ff_crv.last_total_ff))
-    self.assertGreater(max_ff, 0.00004)
-    self.assertLessEqual(max_ff, 0.18 / (v * v) + 1e-6)
+    self.assertGreater(max_ff, 0.00010)
+    self.assertLessEqual(max_ff, 0.28 / (v * v) + 1e-6)
     self.assertEqual(ff_crv.last_straight_lead, 0.0)
 
     # 3. Highway 0.18 Hz +/-0.00013 rad/m weave engages speed-scheduled highway damper threshold (0.00011)
@@ -561,7 +561,9 @@ class TestStratosphereController(unittest.TestCase):
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 22.0), 0.04, places=6)
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 24.0), 0.0, places=6)
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_MUSTANG_MACH_E_MK1, 16.0), 0.0, places=6)
-    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_F_150_LIGHTNING_MK1, 16.0), 0.0, places=6)
+    # Issue #13 PlantSysId v2 (+0.04 s measured subhwyDelayGapS on Lightning):
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_F_150_LIGHTNING_MK1, 16.0), 0.04, places=6)
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_F_150_LIGHTNING_MK1, 16.0, 0.0020), 0.0, places=6)
     # Curvature fade: full boost on straights (<=0.5/km), midpoint at 1.0/km, 0.0 in loaded curves (>=1.5/km) & NaN fail-closed
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 16.0, abs_curvature=0.0003), 0.08, places=6)
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 16.0, abs_curvature=0.0010), 0.04, places=6)
@@ -696,9 +698,9 @@ class TestStratosphereController(unittest.TestCase):
           peak = max(peak, abs(ff.last_straight_lead))
       peaks[name] = peak
     self.assertGreater(peaks["cd6"], peaks["c2"])
-    self.assertGreater(peaks["c2"], peaks["mache"])
-    self.assertGreater(peaks["mache"], peaks["bof"])
-    self.assertGreater(peaks["bof"], 0.000008)
+    self.assertGreater(peaks["c2"], peaks["bof"])
+    self.assertGreater(peaks["bof"], 0.000015)
+    self.assertGreater(peaks["mache"], 0.000015)
 
     # 3. Generalized sub-highway delay boost registry preserves CD6 + returns 0.0 for uncalibrated models
     self.assertIn(CAR.LINCOLN_AVIATOR_MK2, FORD_SUBHWY_DELAY_BOOST_S)
@@ -772,6 +774,49 @@ class TestStratosphereController(unittest.TestCase):
       realized = res.path_angle / max(ctrl.last_lookahead_m, 0.1)
       cmd_hist.append((t, realized))
     self.assertLessEqual(ctrl.autotuner.get_targets()["FordLowSpeedFactor_ang"], 1.00)
+
+  def test_route2c_freeway_curve_ff_and_curved_lane_change_responsiveness(self):
+    """Route 2c regression: crisp freeway FOPDT FF, curved lane-change delta boost + active FF, and centered curve guard."""
+    from openpilot.starpilot.lateral.lane_centering import _damp_highway_curve_resistance
+    from openpilot.starpilot.aviator_defaults import SHIPPED_LANE_CHANGE_POLICY
+
+    # 1. Shipped LaneChangePolicy pace (~3.83 s -> 8.5/10 slider) delivers ~50% lateral jerk instead of stock 14.6%
+    self.assertLess(SHIPPED_LANE_CHANGE_POLICY.duration_s, 4.0)
+    self.assertGreater(SHIPPED_LANE_CHANGE_POLICY.duration_s, 3.5)
+
+    # 2. Curved lane change against a right curve (road_k=+1.5/km, lc_dir=left(1), desired=+0.8/km):
+    #    boosts the left lane-change delta (-0.7 -> -0.77 -> +0.73/km) AND keeps FOPDT FF active while straight_lead=0.
+    v = 28.0
+    yr_lc = [(0.0015 - 0.0009 * min(1.0, tt / 0.5)) * v for tt in MODEL_T_IDXS]
+    ctrl = _make_ctrl(
+      CAR.LINCOLN_AVIATOR_MK2,
+      yaw_rates=yr_lc,
+      measured_fn=lambda _cs: 0.0012,
+      lc_state=2, lc_dir=1,
+    )
+    ctrl.autotuner = None
+    ctrl.lane_change_factor_high_ang = 1.10
+    cs = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+    )
+    cc = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc.actuators.curvature = 0.0008
+    for _ in range(15):
+      ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
+    # Must steer MORE left (< 0.0008) thanks to delta boost + active FOPDT FF (and straight_lead must stay 0.0)
+    self.assertLess(ctrl.bp_kappa_cmd, 0.00073)
+    self.assertLess(ctrl.last_fopdt_ff, -0.00003)
+    self.assertEqual(ctrl.fopdt_inverse.last_straight_lead, 0.0)
+
+    # 3. _damp_highway_curve_resistance: damps outward freeway curve resistance while centered (<= 6 cm),
+    #    preserves 100% anti-corner-cutting when drifted >= 9.5 cm, and leaves suburban/straights untouched.
+    self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 30.0, 0.03), -0.00006, places=6)
+    self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 30.0, 0.11), -0.00020, places=6)
+    self.assertAlmostEqual(_damp_highway_curve_resistance(+0.00020, +0.0010, 30.0, 0.03), +0.00020, places=6)
+    self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 18.0, 0.03), -0.00020, places=6)
+    self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0002, 30.0, 0.03), -0.00020, places=6)
 
 
 if __name__ == "__main__":

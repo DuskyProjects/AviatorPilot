@@ -3,17 +3,20 @@ from dataclasses import dataclass
 import math
 import time
 
-from opendbc.car.ford.values import FORD_CD6_CARS
+from opendbc.car.ford.values import CAR as FORD_CAR, FORD_CD6_CARS
 from openpilot.starpilot.lateral.torque_settings import DOCUMENT_KEY, MAX_DOCUMENT_BYTES, GeometryProfile, parse_document
 from openpilot.starpilot.saved_source import read_saved
 
 # Per-platform Ford sub-highway straightaway residual delay boost table (seconds):
-# lagd calibrates above 50 mph on curves, whereas slower PSCMs (e.g. CD6 Aviator/Explorer, measured via
-# 100 Hz PlantSysId at +0.08 s sub-highway residual) show extra lag on 22-45 mph straightaways while loaded
-# curves stay near lagd's baseline. New Ford models drop directly into FORD_SUBHWY_DELAY_BOOST_S once their
-# Galaxy PlantSysId report confirms a positive subhwyDelayGapS.
+# lagd calibrates above 50 mph on curves, whereas slower PSCMs show extra lag on 22-45 mph straightaways
+# while loaded curves stay near lagd's baseline:
+# - CD6 (Aviator/Explorer): +0.08 s measured via 100 Hz PlantSysId (Route 27/29)
+# - F-150 Lightning (RL38 CAN-FD BOF): +0.04 s measured via PlantSysId v2 (Issue #13, n=2,827, R^2=0.905)
 CD6_SUBHWY_DELAY_BOOST_S = 0.08
-FORD_SUBHWY_DELAY_BOOST_S: dict[str, float] = {fp: CD6_SUBHWY_DELAY_BOOST_S for fp in FORD_CD6_CARS}
+FORD_SUBHWY_DELAY_BOOST_S: dict[str, float] = {
+  **{fp: CD6_SUBHWY_DELAY_BOOST_S for fp in FORD_CD6_CARS},
+  FORD_CAR.FORD_F_150_LIGHTNING_MK1: 0.04,
+}
 CD6_SUBHWY_MAX_DELAY_S = 0.65
 CD6_SUBHWY_CURV_FADE_START = 0.0005
 CD6_SUBHWY_CURV_FADE_END = 0.0015
