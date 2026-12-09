@@ -1710,3 +1710,83 @@ class TestUniversalCurbGuard(unittest.TestCase):
     )
     TestCurvePositionFeedback.run_fresh(ctrl, src_rec, 10, following=False)
     self.assertLess(ctrl._position_trim, trim_built * 0.50)
+
+  def test_route2d_exit_ramp_flare_highway_encroachment_and_single_line_curb_overdrive(self):
+    from openpilot.starpilot.lateral.lane_tracking import SingleLineTracker
+
+    # 1. Exit-ramp width flare (Route 2d Seg 25): normal 3.6 m lane widens to 4.65 m at an exit gore
+    #    just before the right line drops out. Cached width MUST NOT be poisoned to 4.65 m (spacing=2.33 m).
+    tracker = SingleLineTracker()
+    for i in range(6):
+      tracker.target(model(left=-1.80, right=1.80), i + 1, 29.0, 0.05, 0.0)
+    self.assertAlmostEqual(tracker.width, 3.60, places=2)
+    for i in range(6, 10):
+      tracker.target(model(left=-1.95, right=2.70), i + 1, 29.0, 0.05, 0.0)
+    self.assertAlmostEqual(tracker.width, 3.60, places=2)
+    m_drop = single(missing_right=True, line=-2.10, edge=5.0)
+    tracker.target(m_drop, 11, 29.0, 0.05, 0.0)
+    self.assertIsNotNone(tracker.spacing)
+    self.assertLessEqual(tracker.spacing, 1.85)
+
+    # 2. Highway painted-line encroachment barrier (Route 2d Seg 19/21/22/32/34):
+    #    At 66 mph with e2e_authority=0.35 and crisp right line at 1.15 m (left at -2.45 m),
+    #    pulls decisively LEFT compared to unboosted raw, while e2e_authority=1.0 still stays 0.0
+    #    and centered highway straightaway stays 0.0.
+    m_enc = model(left=-2.45, right=1.15, path=0.0, prob=0.92, std=0.08)
+    raw_enc = raw_correction(m_enc, 29.5, 0.0, 0.35)
+    assert raw_enc is not None
+    res_enc = settled(
+      LaneCenteringController(highway_center_damping=0.45),
+      observation(m_enc, base_curvature=0.0, speed_mps=29.5,
+                  settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.35)),
+    )
+    self.assertLess(res_enc.correction, raw_enc * 0.30 * 1.35 * 1.40)
+    res_break = settled(
+      LaneCenteringController(highway_center_damping=0.45),
+      observation(m_enc, base_curvature=0.0, speed_mps=29.5,
+                  settings=LaneCenteringSettings(True, 0.0, 1.0, True, 1.35)),
+    )
+    self.assertAlmostEqual(res_break.correction, 0.0, places=10)
+    res_ctr = settled(
+      LaneCenteringController(highway_center_damping=0.45),
+      observation(model(left=-1.80, right=1.80), base_curvature=0.0, speed_mps=29.5,
+                  settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.35)),
+    )
+    self.assertAlmostEqual(res_ctr.correction, 0.0, places=10)
+
+    # 3. Single-line curbed same-sign overdrive guard (Route 2d Seg 45 Bookmark #2):
+    #    When base is already steering +1.0/km toward an unlined right curb at 2.20 m,
+    #    correction is strictly bounded (<= 0.22/km even when encroaching left line, 0.0 when clear).
+    m_curb_enc = single(missing_right=True, line=-1.05, edge=2.20)
+    m_curb_enc.roadEdgeStds = [0.50, 0.20]
+    res_curb_enc = settled(
+      LaneCenteringController(),
+      observation(m_curb_enc.as_reader(), base_curvature=0.0010, measured_curvature=0.0009,
+                  speed_mps=19.5, lateral_delay_s=0.40,
+                  settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.35)),
+      ticks=80,
+    )
+    self.assertLessEqual(res_curb_enc.correction, 0.00022 + 1e-6)
+    m_curb_clr = single(missing_right=True, line=-1.45, edge=2.20)
+    m_curb_clr.roadEdgeStds = [0.50, 0.20]
+    res_curb_clr = settled(
+      LaneCenteringController(),
+      observation(m_curb_clr.as_reader(), base_curvature=0.0010, measured_curvature=0.0009,
+                  speed_mps=19.5, lateral_delay_s=0.40,
+                  settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.35)),
+      ticks=80,
+    )
+    self.assertAlmostEqual(res_curb_clr.correction, 0.0, places=6)
+
+    # 4. Symmetric straightaway oscillation (+-1.5/km, abs_base_dc ~ 0) keeps ping-pong damper armed!
+    ctrl_pp = LaneCenteringController(highway_center_damping=0.45)
+    for step in range(1400):
+      t = step * 0.01
+      off = 0.20 * math.sin(2.0 * math.pi * 0.22 * t)
+      base_k = 0.0015 * math.sin(2.0 * math.pi * 0.22 * t)
+      ctrl_pp.update(observation(
+        model(left=-1.80 + off, right=1.80 + off),
+        model_sample_id=1 + step // 5, base_curvature=base_k, measured_curvature=base_k,
+        speed_mps=19.5, lateral_delay_s=0.40,
+      ))
+    self.assertGreater(ctrl_pp._pingpong_intensity, 0.50)

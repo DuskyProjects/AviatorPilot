@@ -63,7 +63,8 @@ MAX_LANE_WIDTH_M = 4.20
 CAMERA_Y_MIN_INTERVAL_S = 2.00  # 0.5 Hz max so 40-80 samples span multiple minutes/roads, not one 20 s stretch
 CAMERA_Y_WARMUP_SAMPLES = 40
 CAMERA_Y_FULL_SAMPLES = 80
-CAMERA_Y_MAX_IQR_M = 0.12       # reject noisy/inconsistent human lane-position drift
+CAMERA_Y_MAX_IQR_M = 0.18       # allow normal human lane spread while rejecting erratic weaving
+CAMERA_Y_MIN_SIGN_FRAC = 0.80   # require >= 80% same-sign consistency for non-zero mount offsets
 CAMERA_Y_MAX_HEADING_DRIFT_M = 0.15  # require parallel travel in lane (|mid(10m) - mid(0m)| <= 15 cm)
 CAMERA_Y_EMA_ALPHA = 0.008
 CAMERA_Y_HUBER_DELTA_M = 0.08
@@ -510,8 +511,13 @@ class MountGeometryLearner:
         ordered = sorted(self._cam_y_buf)
         q1 = ordered[len(ordered) // 4]
         q3 = ordered[(3 * len(ordered)) // 4]
-        if (q3 - q1) <= CAMERA_Y_MAX_IQR_M:
-          cam_y = _clip(float(statistics.median(ordered)), -MAX_CAMERA_Y_OFFSET_M, MAX_CAMERA_Y_OFFSET_M)
+        med = float(statistics.median(ordered))
+        same_sign_ok = True
+        if abs(med) >= 0.04:
+          same_cnt = sum(1 for v in ordered if (v > 0.0 if med > 0.0 else v < 0.0))
+          same_sign_ok = (same_cnt / len(ordered)) >= CAMERA_Y_MIN_SIGN_FRAC
+        if (q3 - q1) <= CAMERA_Y_MAX_IQR_M and same_sign_ok:
+          cam_y = _clip(med, -MAX_CAMERA_Y_OFFSET_M, MAX_CAMERA_Y_OFFSET_M)
           cam_n = CAMERA_Y_WARMUP_SAMPLES
         else:
           # Inconsistent weaving: keep sliding window until clean consistency is reached

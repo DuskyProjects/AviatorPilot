@@ -16,7 +16,16 @@ CRUISE_MIN_SPEED = 5.5
 CRUISE_BRAKE_RAMP_END_SPEED = 7.0
 CRUISE_MIN_DIST_M = 14.0
 CRUISE_COAST_MAX = 0.50
+CRUISE_TRUE_COAST = -0.15
 CRUISE_MAX_BRAKE = 1.45
+CRUISE_HIGH_CURV_LO = 0.0042
+CRUISE_HIGH_CURV_HI = 0.0060
+CRUISE_HIGH_CURV_MIN_SPEED = 7.0
+STEER_SHORTFALL_MIN_SPEED = 6.5
+STEER_SHORTFALL_MIN_CURV = 0.0020
+STEER_SHORTFALL_MIN_LAT_A = 1.10
+STEER_SHORTFALL_CONFIRM_S = 0.15
+STEER_SHORTFALL_SHAVE_S = 0.55
 CRUISE_LIFT_JERK = 1.60
 CRUISE_BRAKE_JERK = 0.85
 CRUISE_RELEASE_JERK = 0.95
@@ -48,12 +57,14 @@ class CurveSpeed:
     self.cruise_cap: float | None = None
     self._az_dc: float | None = None
     self.roughness_ema = 0.0
+    self._shortfall_s = 0.0
 
   def reset(self):
     self.accel_offset = 0.0
     self.cruise_cap = None
     self._az_dc = None
     self.roughness_ema = 0.0
+    self._shortfall_s = 0.0
 
   def observe_vertical_accel(self, az_mps2: float | None) -> float:
     """Track sustained road roughness via high-pass vertical accel EMA (rejects single joints & grade)."""
@@ -90,17 +101,29 @@ class CurveSpeed:
     self.accel_offset = float(np.clip(target, self.accel_offset - max_step, self.accel_offset + max_step))
     return self.accel_offset
 
-  def cruise_accel_cap(self, model, roll: float, v_ego: float, a_cruise: float) -> float | None:
-    """Progressive coast-and-brake cap for harsh/extreme curves in Chill Mode.
+  def cruise_accel_cap(
+    self,
+    model,
+    roll: float,
+    v_ego: float,
+    a_cruise: float,
+    *,
+    desired_curvature: float = 0.0,
+    measured_curvature: float = 0.0,
+    steer_limited: bool = False,
+    steering_pressed: bool = False,
+  ) -> float | None:
+    """Progressive coast-and-brake cap for harsh/extreme curves & steering-limited turns.
 
-    Stays completely inactive (returns None) on straights and gentle highway sweepers,
-    lifts throttle to coast on moderate-to-harsh curves approaching the comfort lateral limit,
-    and smoothly applies progressive braking on sharp/extreme curves (including tight <25 mph
-    turns below CurveSpeedController's minimum speed floor). Requires >= 2 consecutive horizon
-    points to reject single-point vision noise.
+    Stays completely inactive (returns None) on straights and gentle highway/suburban sweepers,
+    lifts throttle to true coast on tight turns approaching the comfort or steering authority limit
+    (Route 2d Seg 9/10/39/44), and smoothly applies progressive braking on sharp/extreme curves
+    (including tight <25 mph turns below CurveSpeedController's minimum speed floor). Requires >= 2
+    consecutive horizon points to reject single-point vision noise.
     """
     if not (np.isfinite(v_ego) and np.isfinite(roll) and np.isfinite(a_cruise)) or v_ego < CRUISE_MIN_SPEED:
       self.cruise_cap = None
+      self._shortfall_s = 0.0
       return None
 
     limit = self.max_lat_accel
@@ -110,9 +133,11 @@ class CurveSpeed:
     consec_lift = 0
     consec_coast = 0
     consec_brake = 0
+    consec_high_curv = 0
     best_lift_excess = 0.0
     best_coast_need = 0.0
     best_brake_need = 0.0
+    best_high_curv = 0.0
 
     xs = model.position.x
     ts = model.position.t
@@ -122,7 +147,7 @@ class CurveSpeed:
       if t >= CRUISE_LOOKAHEAD_TIME:
         break
       if not (np.isfinite(x) and np.isfinite(v) and np.isfinite(yaw_rate)) or x < 0.0 or v < 3.0:
-        consec_lift = consec_coast = consec_brake = 0
+        consec_lift = consec_coast = consec_brake = consec_high_curv = 0
         continue
       curv = min(abs(yaw_rate) / v, CRUISE_MAX_CURVATURE)
       # Use pure kinematic lateral demand (100% left/right symmetric, consistent with v_safe=sqrt(limit/curv),
@@ -131,11 +156,12 @@ class CurveSpeed:
       lat_mod = abs(v * yaw_rate)
       lat_demand = max(lat_ego, lat_mod)
 
-      # Twisty suburban/backroad curves (>= 2.8 /km) feel sharper than banked highway sweepers (<= 1.6 /km):
-      # leaves gentle 0.85-1.25 m/s^2 sweepers completely untouched while coasting/braking smoothly on real curves.
+      # Twisty suburban/backroad curves (>= 2.8 /km) push EPS authority well before banked highway
+      # sweepers (<= 1.6 /km): leaves gentle 0.95-1.15 m/s^2 sweepers untouched while lifting to true
+      # coast on real tight turns (1.15-1.35 m/s^2) instead of powering through the apex (Route 2d Seg 9/10/44).
       tight_blend = float(np.clip((curv - 0.0016) / (0.0028 - 0.0016), 0.0, 1.0))
-      lift_lat = (0.72 - 0.04 * tight_blend) * eff_limit    # 1.40 hwy -> 1.33 tight on 2300 kg SUV
-      coast_lat = (0.84 - 0.06 * tight_blend) * eff_limit   # 1.64 hwy -> 1.52 tight on 2300 kg SUV
+      lift_lat = (0.72 - 0.13 * tight_blend) * eff_limit    # 1.40 hwy -> 1.15 tight on 2300 kg SUV
+      coast_lat = (0.84 - 0.15 * tight_blend) * eff_limit   # 1.64 hwy -> 1.35 tight on 2300 kg SUV
       brake_lat = (1.04 - 0.08 * tight_blend) * eff_limit   # 2.03 hwy -> 1.87 tight on 2300 kg SUV
 
       if lat_demand >= lift_lat:
@@ -168,15 +194,55 @@ class CurveSpeed:
       else:
         consec_brake = 0
 
+      if v_ego >= CRUISE_HIGH_CURV_MIN_SPEED and curv >= CRUISE_HIGH_CURV_LO:
+        consec_high_curv += 1
+        if consec_high_curv >= 2:
+          best_high_curv = max(best_high_curv, curv)
+      else:
+        consec_high_curv = 0
+
     if best_brake_need < -CRUISE_COAST_MAX:
       # Extreme / sharp curve: smooth progressive braking up to -CRUISE_MAX_BRAKE (-1.45 m/s^2)
       raw_cap = float(np.clip(best_brake_need, -CRUISE_MAX_BRAKE, -CRUISE_COAST_MAX))
     elif best_coast_need < -0.05 or best_brake_need < -0.05:
-      # Harsher curve: lift throttle and coast smoothly (down to -CRUISE_COAST_MAX = -0.50 m/s^2)
-      raw_cap = float(np.clip(min(best_coast_need, best_brake_need), -CRUISE_COAST_MAX, 0.0))
+      # Harsher curve: lift throttle to true engine-off coast (-0.15..-0.50 m/s^2)
+      raw_cap = float(np.clip(min(best_coast_need, best_brake_need, CRUISE_TRUE_COAST), -CRUISE_COAST_MAX, CRUISE_TRUE_COAST))
     elif best_lift_excess > 0.0:
-      # Moderate curve approaching comfort limit: taper positive acceleration smoothly down to 0.0 (coast)
-      raw_cap = float(0.25 * (1.0 - best_lift_excess))
+      # Moderate curve approaching comfort/EPS limit: taper positive accel smoothly down to true coast (-0.15)
+      raw_cap = float(0.25 - (0.25 - CRUISE_TRUE_COAST) * best_lift_excess)
+
+    # High-curvature accel ceiling (Route 2d Seg 39: stops +1.60 m/s^2 mid-turn blast on >= 4.2 /km corners)
+    if best_high_curv >= CRUISE_HIGH_CURV_LO:
+      hc_frac = float(np.clip((best_high_curv - CRUISE_HIGH_CURV_LO) / (CRUISE_HIGH_CURV_HI - CRUISE_HIGH_CURV_LO), 0.0, 1.0))
+      hc_cap = float(1.10 - (1.10 - CRUISE_TRUE_COAST) * hc_frac)
+      raw_cap = hc_cap if raw_cap is None else min(raw_cap, hc_cap)
+
+    # Closed-loop steering-limit / curvature-shortfall coast guard: if the steering actuator is saturated
+    # or falling short of desired curvature during a real turn, coast off throttle (and gently shave speed
+    # if sustained) so lateral demand (curv * v^2) drops back inside steering authority.
+    des_abs = abs(float(desired_curvature)) if np.isfinite(desired_curvature) else 0.0
+    meas_abs = abs(float(measured_curvature)) if np.isfinite(measured_curvature) else 0.0
+    des_lat = des_abs * v_ego * v_ego
+    shortfall = (
+      not steering_pressed
+      and v_ego >= STEER_SHORTFALL_MIN_SPEED
+      and des_abs >= STEER_SHORTFALL_MIN_CURV
+      and (
+        bool(steer_limited)
+        or (des_lat >= STEER_SHORTFALL_MIN_LAT_A and meas_abs < 0.88 * des_abs and (des_abs - meas_abs) >= 0.00025)
+      )
+    )
+    if shortfall:
+      self._shortfall_s += self.dt
+    else:
+      self._shortfall_s = max(0.0, self._shortfall_s - 2.0 * self.dt)
+    if self._shortfall_s >= STEER_SHORTFALL_CONFIRM_S:
+      shave_ready = (
+        (bool(steer_limited) and self._shortfall_s >= 0.30)
+        or (meas_abs < 0.82 * des_abs and self._shortfall_s >= STEER_SHORTFALL_SHAVE_S)
+      )
+      sf_cap = -0.45 if shave_ready else -0.18
+      raw_cap = sf_cap if raw_cap is None else min(raw_cap, sf_cap)
 
     # Smoothly fade negative curve braking right above CRUISE_MIN_SPEED (12.3-15.7 mph) so accelerating
     # through a low-speed intersection turn never triggers an abrupt brake step at 12.4 mph (Route 2a Seg 9/13).

@@ -818,6 +818,47 @@ class TestStratosphereController(unittest.TestCase):
     self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 18.0, 0.03), -0.00020, places=6)
     self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0002, 30.0, 0.03), -0.00020, places=6)
 
+  def test_route2d_cd6_mid_speed_lookahead_and_sub_highway_oscillation_fopdt_gate(self):
+    # 1. CD6 44 mph lookahead knee matches empirical Route 2d PlantFit: calm ~20.1 m at 1.4/km
+    #    (no +16% premature M_hi overdrive during Seg 45 wobble), full 22.0 m on real 3.0/km curve.
+    look_mid, _, _, _ = MODEL_CD6_100HZ.lookahead_m(19.8, 0.0014)
+    look_crv, _, _, _ = MODEL_CD6_100HZ.lookahead_m(19.8, 0.0030)
+    self.assertLess(look_mid, 20.8)
+    self.assertGreater(look_crv, 21.7)
+
+    # 2. Sub-highway (40 mph) transient opposite-sign oscillation (k_adv=-1.5/km, k_far=+0.3/km):
+    #    FOPDT inverse FF stays strictly 0.0 instead of amplifying oscillation, while real curve
+    #    entry (same-sign k_mid & k_far) fires full crisp turn-in FF.
+    v = 18.0
+    ff_osc = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    yr_osc = [(-0.0015 if tt < 0.65 else 0.0003) * v for tt in MODEL_T_IDXS]
+    for _ in range(25):
+      ff_osc.update(-0.0015, v, yr_osc, 0.42, lane_centering_enabled=True)
+    self.assertEqual(ff_osc.last_total_ff, 0.0)
+
+    ff_crv = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    max_ff = 0.0
+    for step in range(40):
+      t = step * 0.01
+      k_now = 0.0020 * min(1.0, (t + 0.15) / 0.6)
+      yr = [0.0020 * min(1.0, (t + 0.15 + tt) / 0.6) * v for tt in MODEL_T_IDXS]
+      ff_crv.update(k_now, v, yr, 0.42, lane_centering_enabled=True)
+      max_ff = max(max_ff, abs(ff_crv.last_total_ff))
+    self.assertGreater(max_ff, 0.00025)
+
+    # 3. Highway anti-hunt straight_lead tapers extra_lead at 69 mph vs 40 mph to keep reversals calm.
+    ff_sub = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    ff_hwy = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    yr_zero = [0.0] * len(MODEL_T_IDXS)
+    max_sub = max_hwy = 0.0
+    for step in range(200):
+      k = 0.00025 * math.sin(2.0 * math.pi * 0.25 * (step * 0.01))
+      ff_sub.update(k, 18.0, yr_zero, 0.42, hunt_intensity=1.0, lane_centering_enabled=True)
+      ff_hwy.update(k, 30.8, yr_zero, 0.42, hunt_intensity=1.0, lane_centering_enabled=True)
+      max_sub = max(max_sub, abs(ff_sub.last_straight_lead))
+      max_hwy = max(max_hwy, abs(ff_hwy.last_straight_lead))
+    self.assertLess(max_hwy, max_sub * 0.75)
+
 
 if __name__ == "__main__":
   unittest.main()

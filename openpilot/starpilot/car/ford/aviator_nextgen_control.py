@@ -159,13 +159,13 @@ class AviatorPlantConfig:
   # while catching real straightaway hunting with 32% AC attenuation + 0.24 s phase-lead boost.
   damper_min_speed_mps: float = 8.0
   damper_max_road_kappa: float = 0.00035
-  damper_max_cmd_kappa: float = 0.00120
+  damper_max_cmd_kappa: float = 0.00240
   damper_dc_tau_s: float = 10.0
   damper_peak_thresh: float = 0.00016
   damper_peak_thresh_hwy: float = 0.00011  # catches +-10 cm 0.15-0.20 Hz highway weave (>= 26 m/s)
   damper_window_s: float = 14.0
   damper_min_spacing_s: float = 0.50
-  damper_max_atten: float = 0.15      # 15% AC calm on sustained straightaway ping-pong (outer loop damped in LaneCentering)
+  damper_max_atten: float = 0.24      # 24% AC calm on sustained straightaway ping-pong (zero effect on curves)
   damper_extra_lead_s: float = 0.10   # CD6 reserve anti-hunt phase-lead boost on top of continuous straightaway pole-zero cancellation
   damper_decay_tau_s: float = 3.5
   damper_curve_clear_s: float = 0.35  # ignore brief <350 ms horizon ripples before clearing reversal history

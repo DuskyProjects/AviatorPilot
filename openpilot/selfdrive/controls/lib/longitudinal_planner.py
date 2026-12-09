@@ -633,7 +633,7 @@ class LongitudinalPlanner:
       cs.canValid and not cs.canTimeout and not cs.gasPressed and not cs.brakePressed and math.isfinite(roll) and
       all(fresh_service(sm, name, drive_id, sample_now_ns) for name in ('modelV2', 'vehicleParameters'))
     )
-    if curve_slowdown_eligible and curve.effective_mps is None:
+    if curve_slowdown_eligible:
       vert_accel = None
       if fresh_service(sm, 'deviceMotion', drive_id, sample_now_ns):
         try:
@@ -645,12 +645,32 @@ class LongitudinalPlanner:
         except (AttributeError, KeyError, TypeError, ValueError):
           vert_accel = None
       self.curve_speed.observe_vertical_accel(vert_accel)
-    if curve_slowdown_eligible and e2e_active and curve.effective_mps is None:
-      curve_offset = self.curve_speed.update(sm['modelV2'], roll)
-      self.curve_speed.cruise_cap = None
-    elif curve_slowdown_eligible and not e2e_active and curve.effective_mps is None:
-      self.curve_speed.accel_offset = 0.0
-      cruise_curve_cap = self.curve_speed.cruise_accel_cap(sm['modelV2'], roll, v_ego, self.a_cruise)
+    if curve_slowdown_eligible:
+      ctrl_st = sm['controlsState']
+      des_curv = float(getattr(ctrl_st, 'desiredCurvature', 0.0))
+      meas_curv = float(getattr(ctrl_st, 'curvature', 0.0))
+      steer_lim = False
+      if not cs.steeringPressed:
+        lat_state = getattr(ctrl_st, 'lateralControlState', None)
+        if lat_state is not None:
+          try:
+            which = lat_state.which() if callable(getattr(lat_state, 'which', None)) else None
+            sub = getattr(lat_state, which, None) if which else None
+            steer_lim = bool(getattr(sub, 'saturated', False))
+          except (AttributeError, TypeError, ValueError):
+            steer_lim = False
+      if e2e_active and curve.effective_mps is None:
+        curve_offset = self.curve_speed.update(sm['modelV2'], roll)
+      else:
+        self.curve_speed.accel_offset = 0.0
+      # Keep tight-turn & steering-limit coasting active even when CurveSpeedController has an
+      # active ceiling or Experimental Mode is active (Route 2d Seg 9/10/39/44: CSC's 25 mph floor
+      # or E2E optimism must never disable apex throttle-lift / EPS-shortfall coasting!).
+      cruise_curve_cap = self.curve_speed.cruise_accel_cap(
+        sm['modelV2'], roll, v_ego, self.a_cruise,
+        desired_curvature=des_curv, measured_curvature=meas_curv,
+        steer_limited=steer_lim, steering_pressed=bool(cs.steeringPressed),
+      )
       if cruise_curve_cap is not None and cruise_curve_cap < self.a_cruise:
         self.a_cruise = cruise_curve_cap
     else:

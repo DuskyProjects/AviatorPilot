@@ -33,7 +33,16 @@ MAX_LANE_WIDTH = 4.8
 MAX_OFFSET = 0.3
 MIN_CENTER_TO_LINE = 1.1
 MAX_CORRECTION = 0.004 * 0.30
+MAX_SINGLE_LINE_CORRECTION = 0.00055
 MAX_CORRECTION_JERK = 1.0
+ENCROACH_START_CLEARANCE_M = 1.35
+ENCROACH_FULL_CLEARANCE_M = 1.10
+ENCROACH_OPP_CLEARANCE_M = 1.45
+ENCROACH_HWY_SPEED_LO = 21.0
+ENCROACH_HWY_SPEED_HI = 26.0
+ENCROACH_GAIN_BOOST = 0.85
+ENCROACH_MIN_PROB = 0.70
+ENCROACH_MAX_STD = 0.20
 CENTER_ERROR_DEADBAND = 0.08
 SINGLE_LINE_DEADBAND_MIN = 0.04
 E2E_MAX_PATH_STD = 0.35
@@ -64,6 +73,9 @@ CURB_INWARD_ESCAPE_CLEARANCE_M = 1.65
 CURB_SINGLE_OUTWARD_ESCAPE_MAX_STD = 0.50
 CURB_SINGLE_OUTWARD_ESCAPE_CLEARANCE_M = 1.75
 CURB_SINGLE_OUTWARD_ESCAPE_MAX_CURV = 0.0040
+CURB_SINGLE_OUTWARD_ESCAPE_MAX_CORR = 0.00045
+CURB_SINGLE_SAME_SIGN_EDGE_M = 2.80
+CURB_SINGLE_SAME_SIGN_ESCAPE_FLOOR = 0.00022
 
 # Memorized road-edge side-hold when painted lane markings disappear (LHD + RHD universal).
 # Memorizes whichever road edge the car was riding alongside while lane markings were visible
@@ -90,7 +102,7 @@ PINGPONG_MIN_SPEED = 11.5
 PINGPONG_MAX_BASE_CURV = 0.00035
 PINGPONG_CLEAR_CURV = 0.00042
 PINGPONG_INSTANT_CLEAR_CURV = 0.00095
-PINGPONG_BASE_DC_TAU_S = 2.5
+PINGPONG_BASE_DC_TAU_S = 4.5
 PINGPONG_CURVE_CLEAR_S = 0.35
 PINGPONG_SINGLE_LINE_GRACE_S = 1.5
 PINGPONG_ERR_THRESH_M = 0.08
@@ -372,10 +384,20 @@ def _limit_curb_push(model: Any, base: float, correction: float, speed: float, s
     if min_edge_gap >= CURB_SINGLE_LINE_CURVE_EDGE_M:
       return correction
 
+    # Single-line anti-overdrive toward a nearby unlined curb (Route 2d Seg 45 bookmark fix):
+    # if the model (`base`) is ALREADY steering toward the unlined side (`correction * base > 0`),
+    # never pile a huge additional +0.8..+1.1 /km push on top of it toward a < 2.80 m road edge,
+    # which triggers violent curb-avoidance limit cycles.
+    near_unlined_curb = single_side is not None and edge_index != single_side and min_edge_gap < CURB_SINGLE_SAME_SIGN_EDGE_M
+    same_sign_cap: float | None = None
+    if near_unlined_curb and correction * base > 0.0 and abs(base) > 0.00025:
+      same_sign_cap = max(0.0, 0.00040 - 0.35 * abs(base))
+
     # Safety escape: if the car is actually encroaching on the opposite visible painted line,
     # keep the line-avoidance correction active:
-    # - In single-line mode, restrict escape to straights / gentle curves (< 1.0/km) so sharp curves
-    #   never push blindly toward an unlined curb.
+    # - In single-line mode near an unlined curb (< 2.80 m), bound outward escape to
+    #   CURB_SINGLE_OUTWARD_ESCAPE_MAX_CORR and same-sign curb overdrive to a calm line-avoidance
+    #   ceiling so we never cross the visible centerline AND never trigger curb limit cycles.
     # - In both-lines mode (both painted lane boundaries validated), allow anti-corner-cutting even
     #   in curves whenever the car is encroaching on the inside line while the outside painted line
     #   and outside road edge still retain clear room.
@@ -389,13 +411,25 @@ def _limit_curb_push(model: Any, base: float, correction: float, speed: float, s
           opp_near = _at(opp_path, max(0.0, float(opp_path[0][0])))
           if opp_near is not None and (-sign) * opp_near < CURB_VISIBLE_LINE_SAFE_M:
             if abs(base) < CURB_ESCAPE_MAX_CURV:
+              if near_unlined_curb:
+                bound = CURB_SINGLE_OUTWARD_ESCAPE_MAX_CORR
+                if same_sign_cap is not None:
+                  bound = min(bound, max(CURB_SINGLE_SAME_SIGN_ESCAPE_FLOOR, same_sign_cap))
+                return clip_scalar(correction, -bound, bound)
               return correction
             if (correction * base > 0.0 and edge_std <= CURB_INWARD_ESCAPE_MAX_STD and
                 (min_edge_gap - edge_std) >= CURB_INWARD_ESCAPE_CLEARANCE_M):
+              if near_unlined_curb:
+                bound = CURB_SINGLE_OUTWARD_ESCAPE_MAX_CORR
+                if same_sign_cap is not None:
+                  bound = min(bound, max(CURB_SINGLE_SAME_SIGN_ESCAPE_FLOOR, same_sign_cap))
+                return clip_scalar(correction, -bound, bound)
               return correction
             if (single_side is not None and edge_std <= CURB_SINGLE_OUTWARD_ESCAPE_MAX_STD and
                 (min_edge_gap - edge_std) >= CURB_SINGLE_OUTWARD_ESCAPE_CLEARANCE_M and
                 abs(base) <= CURB_SINGLE_OUTWARD_ESCAPE_MAX_CURV):
+              if near_unlined_curb:
+                return clip_scalar(correction, -CURB_SINGLE_OUTWARD_ESCAPE_MAX_CORR, CURB_SINGLE_OUTWARD_ESCAPE_MAX_CORR)
               return correction
             if single_side is None and min_edge_gap >= CURB_BOTH_LINE_ENCROACH_MIN_EDGE_M:
               same_prob = _finite_number(model.laneLineProbs[same_idx])
@@ -403,6 +437,11 @@ def _limit_curb_push(model: Any, base: float, correction: float, speed: float, s
               same_near = _at(same_path, max(0.0, float(same_path[0][0]))) if same_path is not None else None
               if same_near is not None and sign * same_near >= CURB_BOTH_LINE_ENCROACH_SAME_LINE_M:
                 return correction
+
+    if same_sign_cap is not None and abs(correction) > same_sign_cap:
+      correction = math.copysign(same_sign_cap, correction)
+      if correction == 0.0:
+        return 0.0
 
     # Case A: single-line mode pushing toward the unlined/curbed side.
     if single_side is not None and edge_index != single_side:
@@ -712,7 +751,14 @@ class LaneCenteringController:
       alpha_bdc = dt / (PINGPONG_BASE_DC_TAU_S + dt)
       self._pingpong_base_dc += alpha_bdc * (base - self._pingpong_base_dc)
     abs_base_dc = abs(self._pingpong_base_dc)
-    if abs_base_dc > PINGPONG_CLEAR_CURV or abs(base) > PINGPONG_INSTANT_CLEAR_CURV or speed < PINGPONG_MIN_SPEED:
+    # Only treat large instantaneous base curvature as a curve when it aligns with non-zero road DC
+    # (a genuine tightening turn) or exceeds 2.5 /km; symmetric +-1.5 /km straight-road oscillations
+    # (Route 2d Seg 45) have abs_base_dc ~ 0 and must keep the ping-pong damper armed!
+    instant_curve = (
+      abs(base) > 0.0025
+      or (abs(base) > PINGPONG_INSTANT_CLEAR_CURV and abs_base_dc > 0.00030 and (base * self._pingpong_base_dc) > 0.0)
+    )
+    if abs_base_dc > PINGPONG_CLEAR_CURV or instant_curve or speed < PINGPONG_MIN_SPEED:
       self._pingpong_curve_s += dt
       if self._pingpong_curve_s >= PINGPONG_CURVE_CLEAR_S:
         self._pingpong_side = 0
@@ -721,7 +767,7 @@ class LaneCenteringController:
       return self._pingpong_intensity
     self._pingpong_curve_s = 0.0
     ac_err = position_error - self._pingpong_dc
-    if abs_base_dc <= PINGPONG_MAX_BASE_CURV and abs(base) <= PINGPONG_INSTANT_CLEAR_CURV and abs(ac_err) >= PINGPONG_ERR_THRESH_M:
+    if abs_base_dc <= PINGPONG_MAX_BASE_CURV and not instant_curve and abs(ac_err) >= PINGPONG_ERR_THRESH_M:
       side = 1 if ac_err > 0.0 else -1
       if (self._pingpong_side != 0 and side != self._pingpong_side
           and (self._position_clock - self._pingpong_last_flip_t) >= PINGPONG_MIN_SPACING_S):
@@ -900,9 +946,49 @@ class LaneCenteringController:
           return self._result(base, "clearance_limited" if curb_limited else "qualified")
       return self._fade(base, dt, "unqualified_model")
     self._observe_road_edge_memory(observation.model, base, speed, dt, has_lines=True)
-    target = clip_scalar(raw, -0.004, 0.004) * 0.30
+    eff_raw = raw
+    # Highway painted-line encroachment barrier (Route 2d Seg 19/21/22/32/34 fix):
+    # At freeway speeds (> 47 mph), 1/lookahead^2 cuts lane-centering authority >2x vs suburban
+    # roads while E2E authority (35%) lets model right-aiming drift < 1.35 m from a crisp painted
+    # lane line. Strictly when BOTH painted lines are validated, raw != 0 (preserving e2e=1.0 full
+    # breakaway), and the car encroaches < 1.35 m on a crisp line with >= 1.45 m opposite clearance,
+    # smoothly restore lane authority and compensate the 1/v^2 attenuation.
+    if self._tracker.side is None and raw != 0.0 and speed > ENCROACH_HWY_SPEED_LO:
+      hwy_enc = clip_scalar((speed - ENCROACH_HWY_SPEED_LO) / (ENCROACH_HWY_SPEED_HI - ENCROACH_HWY_SPEED_LO), 0.0, 1.0)
+      try:
+        push_left = raw < 0.0
+        enc_idx = 2 if push_left else 1
+        opp_idx = 1 if push_left else 2
+        enc_sign = 1.0 if push_left else -1.0
+        probs = observation.model.laneLineProbs
+        stds = observation.model.laneLineStds
+        if (float(probs[enc_idx]) >= ENCROACH_MIN_PROB and float(stds[enc_idx]) <= ENCROACH_MAX_STD and
+            float(probs[opp_idx]) >= MIN_LANE_PROB and float(stds[opp_idx]) <= MAX_LANE_STD):
+          enc_path = (paths[1] if push_left else paths[0]) if paths is not None else _path(observation.model.laneLines[enc_idx])
+          opp_path = (paths[0] if push_left else paths[1]) if paths is not None else _path(observation.model.laneLines[opp_idx])
+          if enc_path is not None and opp_path is not None:
+            enc_near = _at(enc_path, max(0.0, float(enc_path[0][0])))
+            opp_near = _at(opp_path, max(0.0, float(opp_path[0][0])))
+            if (enc_near is not None and opp_near is not None and
+                0.0 < enc_sign * enc_near < ENCROACH_START_CLEARANCE_M and
+                (-enc_sign) * opp_near >= ENCROACH_OPP_CLEARANCE_M):
+              encroach = clip_scalar(
+                (ENCROACH_START_CLEARANCE_M - enc_sign * enc_near) / (ENCROACH_START_CLEARANCE_M - ENCROACH_FULL_CLEARANCE_M),
+                0.0, 1.0,
+              ) * hwy_enc
+              if encroach > 0.0:
+                unatt = raw_correction(observation.model, speed, offset, 0.0, _paths=paths, _single_target=tracked.y)
+                if unatt is not None and unatt * raw > 0.0 and abs(unatt) > abs(raw):
+                  eff_raw = raw + (unatt - raw) * encroach
+                eff_raw *= 1.0 + ENCROACH_GAIN_BOOST * encroach
+      except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+        pass
+    target = clip_scalar(eff_raw, -0.004, 0.004) * 0.30
+    corr_ceiling = MAX_SINGLE_LINE_CORRECTION if self._tracker.side is not None else MAX_CORRECTION
     if strength != 1.0:
-      target = clip_scalar(target * strength, -MAX_CORRECTION, MAX_CORRECTION)
+      target = clip_scalar(target * strength, -corr_ceiling, corr_ceiling)
+    else:
+      target = clip_scalar(target, -corr_ceiling, corr_ceiling)
     measured = _finite_number(observation.measured_curvature)
     delay = _finite_number(observation.lateral_delay_s)
     closing_release = False
@@ -962,7 +1048,7 @@ class LaneCenteringController:
           if hunt > 0.0:
             target *= 1.0 - PINGPONG_MAX_ATTEN * hunt
             self._position_trim *= math.exp(-dt * PINGPONG_TRIM_BLEED_RATE * hunt)
-          target = clip_scalar(target + self._position_trim / speed / speed, -MAX_CORRECTION, MAX_CORRECTION)
+          target = clip_scalar(target + self._position_trim / speed / speed, -corr_ceiling, corr_ceiling)
           closing_release = (
             remaining_frac < CLOSING_RELEASE_FRAC
             and self._correction * position_error > 0.0
@@ -995,5 +1081,5 @@ class LaneCenteringController:
     step = (target - self._correction) * (1.0 - math.exp(-dt / tau))
     max_step = MAX_CORRECTION_JERK * dt / speed / speed
     self._correction += clip_scalar(step, -max_step, max_step)
-    self._correction = clip_scalar(self._correction, -MAX_CORRECTION, MAX_CORRECTION)
+    self._correction = clip_scalar(self._correction, -corr_ceiling, corr_ceiling)
     return self._result(base, "clearance_limited" if curb_limited else "qualified")

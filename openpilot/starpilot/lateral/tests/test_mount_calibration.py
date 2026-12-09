@@ -360,6 +360,42 @@ class TestMountCalibration(unittest.TestCase):
     vision_lead = log.RadarState.LeadData.new_message(**vision_dict)
     self.assertTrue(lead_horizon_matches(model_lead, vision_lead, 20.0, 20.0))
 
+  def test_consistent_offcenter_mount_with_realistic_iqr_converges_while_weaving_rejected(self):
+    # Route 2d mount_geometry.json regression: 39/40 consistent same-sign negative manual samples
+    # (median ~ -0.22 m, IQR ~ 0.14 m) must converge to bounded -0.12 m, while erratic 50/50 weaving
+    # with similar IQR stays rejected at 0.0 m.
+    learner_ok = MountGeometryLearner(fingerprint='LINCOLN_AVIATOR_MK2', vin='VIN_OK',
+                                      path=self.path, async_save=False)
+    t = 10.0
+    # 40 samples where centered driving sees lane_mid in [+0.14, +0.28] (sample = -lane_mid in [-0.28, -0.14],
+    # IQR ~ 0.14 m, 100% negative -> consistent left-of-center mount) -> converges to bounded -0.12 m.
+    for i in range(CAMERA_Y_FULL_SAMPLES):
+      t += CAMERA_Y_MIN_INTERVAL_S + 0.1
+      mid = 0.28 - 0.14 * ((i % 4) / 3.0)  # lane_mid in {0.28, 0.233, 0.187, 0.14} -> sample = -mid, IQR=0.14
+      learner_ok.observe_straight_lanes(
+        now_s=t, lat_active=False, v_ego=25.0, steering_angle_deg=0.1, yaw_rate=0.001,
+        left_blinker=False, right_blinker=False, lane_change_active=False,
+        left_y=mid - 1.80, right_y=mid + 1.80, left_prob=0.95, right_prob=0.95, left_std=0.06, right_std=0.06,
+      )
+    self.assertAlmostEqual(learner_ok.geometry.effective_camera_y_offset_m, -0.12, delta=0.01)
+
+    # Erratic weaving: alternating +/-0.09 m (50% positive / 50% negative -> fails 80% same-sign gate)
+    path_weave = self.path.parent / 'weave_mount.json'
+    learner_w = MountGeometryLearner(fingerprint='LINCOLN_AVIATOR_MK2', vin='VIN_W',
+                                     path=path_weave, async_save=False)
+    t = 10.0
+    for i in range(CAMERA_Y_FULL_SAMPLES):
+      t += CAMERA_Y_MIN_INTERVAL_S + 0.1
+      mid = -0.09 if (i % 2 == 0) else +0.06  # median = -0.045..0.0, split 50/50 sign -> rejected
+      if i % 3 == 0:
+        mid = -0.08  # 67% negative < 80% gate with median ~ -0.08 m, IQR = 0.14 m
+      learner_w.observe_straight_lanes(
+        now_s=t, lat_active=False, v_ego=25.0, steering_angle_deg=0.1, yaw_rate=0.001,
+        left_blinker=False, right_blinker=False, lane_change_active=False,
+        left_y=mid - 1.80, right_y=mid + 1.80, left_prob=0.95, right_prob=0.95, left_std=0.06, right_std=0.06,
+      )
+    self.assertAlmostEqual(learner_w.geometry.effective_camera_y_offset_m, 0.0, places=5)
+
 
 if __name__ == '__main__':
   unittest.main()

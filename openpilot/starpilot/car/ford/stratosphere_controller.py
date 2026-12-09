@@ -111,8 +111,8 @@ _CD6_LOOKAHEAD_V_MAX = 32.0
 _CD6_LOOKAHEAD_LO_T_S = 0.93
 _CD6_LOOKAHEAD_HI_T_S = 1.01
 _CD6_CURV_SPEED_BP = (20.0, 25.0)
-_CD6_CURV_LO_VALS = (0.00055, 0.00038)
-_CD6_CURV_HI_VALS = (0.00125, 0.00080)
+_CD6_CURV_LO_VALS = (0.00080, 0.00040)
+_CD6_CURV_HI_VALS = (0.00220, 0.00090)
 # Smooth symmetric filter on |kappa| feeding lookahead_m(): avoids cycle-to-cycle knee chatter
 # without latching elevated curve gain M_hi across straightaway zero-crossings (Route 2a fix).
 _LOOK_KAPPA_TAU_S = 0.20
@@ -326,9 +326,9 @@ MODEL_CD6_100HZ = FordPlatformModel(
   inv_max_abs_kappa=0.00080,
   inv_max_lat_accel=0.28,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000035,
+  inv_deadzone_hwy=0.000045,
   inv_lpf_city_s=0.055,
-  inv_lpf_hwy_s=0.055,
+  inv_lpf_hwy_s=0.065,
   # Route 27 & 29 100 Hz straightaway FOPDT fit (R^2 = 0.929-0.955, no wire-hold): CD6 Nexteer
   # PSCM slows its internal rack pole from ~130 ms in curves to 280-360 ms on straightaways.
   # Exact pole-zero cancellation (tau_zero*s + 1)/(tau_pole*s + 1) = 1 + T_lead*s/(tau_pole*s + 1)
@@ -619,14 +619,21 @@ class ExactFopdtInverseFF:
           dead_raw *= overcomp_scale
           pole_raw *= overcomp_scale
 
-      # Smoothly gate FOPDT inverse FF by upcoming road curve magnitude. On highways (>= 23 m/s),
-      # require sustained same-sign horizon curvature so alternating straightaway weaves never misfire FF.
+      # Smoothly gate FOPDT inverse FF by upcoming road curve magnitude.
+      # Require far-horizon same-sign continuity (k_mid & k_far same sign, k_adv not opposing k_far)
+      # above 11 m/s so transient straight-road oscillations (Route 2d Seg 45 where k_far is already
+      # returning toward 0 or reversing) never get amplified by FOPDT kick, while genuine curve
+      # entries (where k_mid & k_far build together in the same direction) keep 100% early turn-in FF.
+      k_mid = _interp_model_yaw_rate(0.55, yaw_rates) * inv_v
       k_far = _interp_model_yaw_rate(0.95, yaw_rates) * inv_v
       k_any = max(abs(k_now), abs(k_adv), abs(k_hi), abs(k_far))
-      k_sust = min(abs(k_adv), abs(k_far)) if (k_adv * k_far > 0.0) else 0.0
+      k_sust_mid = min(abs(k_mid), abs(k_far)) if (k_mid * k_far > 0.0 and k_adv * k_far >= 0.0) else 0.0
+      k_sust_hwy = min(abs(k_adv), abs(k_far)) if (k_adv * k_far > 0.0) else 0.0
       road_dc = abs(self._road_kappa_dc) if self._road_kappa_dc is not None else 0.0
+      mid_gate_blend = _clip((v_ego - 11.0) / 4.0, 0.0, 1.0)
       hwy_gate_blend = _clip((v_ego - 19.0) / 4.0, 0.0, 1.0)
-      k_curve = (1.0 - hwy_gate_blend) * k_any + hwy_gate_blend * max(k_sust, road_dc)
+      k_sub = (1.0 - mid_gate_blend) * k_any + mid_gate_blend * max(k_sust_mid, road_dc)
+      k_curve = (1.0 - hwy_gate_blend) * k_sub + hwy_gate_blend * max(k_sust_hwy, road_dc)
       curve_lo = _interp_1d(v_ego, (19.0, 25.0), (0.00035, 0.00036))
       curve_hi = _interp_1d(v_ego, (19.0, 25.0), (0.00070, 0.00078))
       cg = _clip((k_curve - curve_lo) / max(curve_hi - curve_lo, 1e-6), 0.0, 1.0)
@@ -694,7 +701,10 @@ class ExactFopdtInverseFF:
     straight_gate = 0.0 if lane_change else (road_straight_gate * cmd_straight_gate)
     lead_sched = _interp_1d(v_ego, (18.0, 25.0), (m.straight_lead_tau_s, m.straight_lead_tau_hwy_s))
     base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, m.straight_lead_e2e_cap_s)) * (1.0 - ff_activity)
-    net_lead_tau = (base_lead + cfg.damper_extra_lead_s * h) * straight_gate
+    # Taper anti-hunt derivative boost at freeway speeds (Route 2d Seg 30) so high-speed reversals
+    # never kick -0.14 /km straight_lead spikes into the next half-cycle.
+    extra_lead = cfg.damper_extra_lead_s * _interp_1d(v_ego, (20.0, 27.0), (1.0, 0.40))
+    net_lead_tau = (base_lead + extra_lead * h) * straight_gate
     # Exact pole-cancelled lead: kappa_ref passes through with ZERO lag on large steps/evasive maneuvers,
     # while ONLY the extra straightaway derivative lead bonus is bounded by lateral accel & max_abs.
     scale_lead = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0

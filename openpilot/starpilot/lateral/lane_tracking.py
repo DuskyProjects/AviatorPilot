@@ -17,6 +17,9 @@ class SingleLineTracker:
   MAX_SOURCE_GAP = 0.15
   WIDTH_MAX_AGE = 5.0
   WIDTH_MAX_DISTANCE = 75.0
+  MAX_REMEMBERED_WIDTH = 4.0
+  MAX_WIDTH_FLARE_STEP = 0.40
+  MAX_SINGLE_SPACING = 2.0
   MAX_PATH_DISAGREEMENT = 0.8
   MIN_CLEARANCE = 1.1
 
@@ -100,8 +103,16 @@ class SingleLineTracker:
         width = sorted(widths)[1]
         if not min_w <= width <= 4.8:
           raise ValueError
-        if width >= 2.6:
-          self.width, self.width_at, self.width_travel = width, self.clock, self.travel
+        if 2.6 <= width <= self.MAX_REMEMBERED_WIDTH:
+          # Never let an abrupt widening flare (highway exit ramp / merge gore, Route 2d Seg 25)
+          # overwrite the cached normal lane width right before the flaring line drops out.
+          recent_width = (
+            self.width is not None
+            and (self.clock - self.width_at) <= self.WIDTH_MAX_AGE
+            and (self.travel - self.width_travel) <= self.WIDTH_MAX_DISTANCE
+          )
+          if not (recent_width and self.width is not None and width > self.width + self.MAX_WIDTH_FLARE_STEP):
+            self.width, self.width_at, self.width_travel = width, self.clock, self.travel
         self._clear_line()
         left, right = valid_lines
         shared = (left[0] >= right[0][0]) & (left[0] <= right[0][-1])
@@ -156,7 +167,7 @@ class SingleLineTracker:
           and self.clock - self.width_at <= self.WIDTH_MAX_AGE
           and self.travel - self.width_travel <= self.WIDTH_MAX_DISTANCE
         ):
-          self.spacing = self.width * 0.5
+          self.spacing = min(self.width * 0.5, self.MAX_SINGLE_SPACING)
       elif self.spacing is None and sample_id != previous_id:
         # Confirm the line on a second distinct model frame. Its spacing target
         # is already known, so model-path drift must not restart acquisition.

@@ -772,6 +772,124 @@ class TestDeepAuditBatchD(unittest.TestCase):
     self.assertAlmostEqual(res["laneCenteringProfile"]["highway"]["centerMeanCm"], -9.0, places=1)
     self.assertAlmostEqual(res["laneCenteringProfile"]["highway"]["rollMeanDeg"], 3.0, places=1)
 
+  def test_route2d_rpm_guard_2nd_3rd_gear_wot_cap_eps_turn_coast_and_curve_shortfall(self):
+    from opendbc.car import gen_empty_fingerprint
+    from opendbc.car.ford.carcontroller import FordEpsTurnCoastGuard, FordIceRpmShiftGuard
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR, CarControllerParams
+    from openpilot.cereal import log
+    from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
+
+    kw = dict(long_active=True, stopping=False, gas_pressed=False, brake_pressed=False, dt=0.02)
+
+    # 1. FordIceRpmShiftGuard Route 2d fixes:
+    #    (a) 1st-gear WOT cap prevents +2.00 m/s^2 from tripping 4,200 RPM hold while keeping <= 1.85 crisp
+    rg = FordIceRpmShiftGuard()
+    self.assertAlmostEqual(rg.update(2.0, 2700.0, 7.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.85, places=4)
+    self.assertAlmostEqual(rg.update(2.0, 2400.0, 5.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 2.0, places=4)
+    #    (b) Normal 1st->4th acceleration & steep 45/55 mph hill climbs: ZERO false lifts
+    for v, rpm, g in ((6.0, 2630.0, 1.85), (11.0, 2890.0, 1.3), (20.1, 3100.0, 0.8), (24.6, 3250.0, 0.7)):
+      rg.reset()
+      for _ in range(40):
+        out = rg.update(g, rpm, v, CAR.LINCOLN_AVIATOR_MK2, **kw)
+        self.assertFalse(rg.lifting)
+        self.assertGreater(out, 0.0)
+    #    (c) Moderate-load 2nd-gear hang (Seg 15: 28 mph / 3,150 RPM under +0.80 m/s^2) triggers INACTIVE_GAS
+    #        after ~0.55 s and holds up to 0.95 s (past EcoBoost boost decay), exiting immediately on shift!
+    rg.reset()
+    lift_ticks = 0
+    for _ in range(80):  # 1.60 s @ 50 Hz
+      out = rg.update(0.80, 3150.0, 12.5, CAR.LINCOLN_AVIATOR_MK2, **kw)
+      if out == CarControllerParams.INACTIVE_GAS:
+        lift_ticks += 1
+    self.assertGreaterEqual(lift_ticks, 40)  # >= 0.80 s continuous lift window (up to 0.95 s)
+    #    (d) No < 4,300 RPM death-trap throttle taper after ramp-back; driver override & NaN bypass cleanly
+    rg.reset()
+    self.assertAlmostEqual(rg.update(1.5, 4200.0, 10.0, CAR.LINCOLN_AVIATOR_MK2,
+                                     long_active=True, stopping=False, gas_pressed=True, brake_pressed=False, dt=0.02),
+                           1.5, places=4)
+    self.assertAlmostEqual(rg.update(1.5, float("nan"), 10.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.5, places=4)
+
+    # 2. FordEpsTurnCoastGuard: pure coast (INACTIVE_GAS, zero braking) on lim=1/2 in turns, smooth ramp-back,
+    #    strictly ignores lim=3 (driver torque), steeringPressed, gasPressed, straightaways, low speed, non-angle cars
+    eg = FordEpsTurnCoastGuard()
+    ekw = dict(lat_active=True, long_active=True, stopping=False, gas_pressed=False, brake_pressed=False,
+               steering_pressed=False, dt=0.02)
+    for _ in range(20):
+      self.assertEqual(eg.update(1.0, 18.0, 0.004, 3, CAR.LINCOLN_AVIATOR_MK2, **ekw), 1.0)
+      self.assertEqual(eg.update(1.0, 18.0, 0.0005, 2, CAR.LINCOLN_AVIATOR_MK2, **ekw), 1.0)
+      self.assertEqual(eg.update(1.0, 5.0, 0.005, 2, CAR.LINCOLN_AVIATOR_MK2, **ekw), 1.0)
+      self.assertEqual(eg.update(1.0, 18.0, 0.004, 2, CAR.LINCOLN_AVIATOR_MK2, **{**ekw, "steering_pressed": True}), 1.0)
+    # lim=1 requires 0.12 s confirm (6 ticks @ 50 Hz) before coasting
+    for tick in range(5):
+      self.assertEqual(eg.update(1.0, 18.0, 0.0035, 1, CAR.LINCOLN_AVIATOR_MK2, **ekw), 1.0)
+    self.assertEqual(eg.update(1.0, 18.0, 0.0035, 1, CAR.LINCOLN_AVIATOR_MK2, **ekw), CarControllerParams.INACTIVE_GAS)
+    # After 0.40 s hold clears, propulsion ramps smoothly back over 0.25 s instead of snapping to 1.0
+    for _ in range(20):
+      eg.update(1.0, 18.0, 0.0035, 0, CAR.LINCOLN_AVIATOR_MK2, **ekw)
+    ramp1 = eg.update(1.0, 18.0, 0.0035, 0, CAR.LINCOLN_AVIATOR_MK2, **ekw)
+    self.assertGreater(ramp1, 0.0)
+    self.assertLess(ramp1, 0.35)
+    # Immediate driver gas override cancels coast/ramp cleanly
+    self.assertEqual(eg.update(1.0, 18.0, 0.0035, 2, CAR.LINCOLN_AVIATOR_MK2, **{**ekw, "gas_pressed": True}), 1.0)
+
+    # 3. CurveSpeed tight-turn true-coast, high-curvature ceiling (Seg 39), & closed-loop steering shortfall
+    cs = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
+    t_idx = [0.0, 0.5, 1.0, 1.5, 2.0]
+    def make_m(v, curv):
+      return SimpleNamespace(
+        position=SimpleNamespace(x=[v * t for t in t_idx], t=t_idx),
+        velocity=SimpleNamespace(x=[v] * len(t_idx)),
+        orientationRate=SimpleNamespace(z=[v * curv] * len(t_idx)),
+      )
+    # Seg 39: 28.5 mph (12.7 m/s), 6.5 /km corner -> caps +1.60 down to true coast <= -0.15
+    cap39 = None
+    for _ in range(30):
+      cap39 = cs.cruise_accel_cap(make_m(12.7, 0.0065), 0.0, 12.7, 1.60)
+    assert cap39 is not None
+    self.assertLessEqual(cap39, -0.14)
+    # Closed-loop steering saturation coasts & shaves while steering_pressed bypasses completely
+    cs.reset()
+    for _ in range(12):
+      self.assertIsNone(cs.cruise_accel_cap(
+        make_m(18.0, 0.0010), 0.0, 18.0, 0.5,
+        desired_curvature=0.0035, measured_curvature=0.0020, steer_limited=True, steering_pressed=True,
+      ))
+    cap_sat = None
+    for _ in range(24):
+      cap_sat = cs.cruise_accel_cap(
+        make_m(18.0, 0.0010), 0.0, 18.0, 0.5,
+        desired_curvature=0.0035, measured_curvature=0.0025, steer_limited=True, steering_pressed=False,
+      )
+    assert cap_sat is not None
+    self.assertLessEqual(cap_sat, -0.35)
+
+    # 4. LongitudinalPlanner extracts controlsState.lateralControlState.angleState.saturated (real capnp!)
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+    pl = LongitudinalPlanner(cp_av, init_v=18.0)
+    for tick in range(25):
+      now = NOW + tick * 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+      sm['carState'].vEgo = 18.0
+      sm['carState'].vCruise = 80.0
+      sm['carControl'].longActive = True
+      sm['selfdriveState'].experimentalMode = False
+      sm['controlsState'].desiredCurvature = 0.0035
+      sm['controlsState'].curvature = 0.0026
+      sm['controlsState'].lateralControlState.init('angleState')
+      sm['controlsState'].lateralControlState.angleState.saturated = True
+      sm['modelV2'].position.x = [float(i * 5) for i in range(33)]
+      sm['modelV2'].position.t = [float(i * 0.2) for i in range(33)]
+      sm['modelV2'].velocity.x = [18.0] * 33
+      sm['modelV2'].orientationRate.z = [18.0 * 0.0010] * 33
+      sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 1.0]
+      pl.update(sm, now_ns=now, drive_id=DRIVE)
+    self.assertLess(pl.output_a_target, 0.0)
+
 
 if __name__ == "__main__":
   unittest.main()
