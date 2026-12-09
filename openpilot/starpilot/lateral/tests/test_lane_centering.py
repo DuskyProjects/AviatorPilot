@@ -1949,6 +1949,40 @@ class TestUniversalCurbGuard(unittest.TestCase):
     ))
     self.assertLess(ctrl._position_trim, trim_before * 0.85)
 
+  def test_narrow_low_speed_encroachment_and_lane_center_anchored_edge_memory(self):
+    # 1. Narrow 2.70 m city street @ 22 mph (9.8 m/s) with model pulling +30 cm right:
+    #    both crisp painted lines visible -> low-speed lateral-accel ceiling opens above 0.0012 rad/m
+    #    (while staying <= 0.0024 rad/m and <= 0.30 m/s^2) so wide SUVs/trucks stay inside the white line.
+    ctrl = LaneCenteringController()
+    m_nar = model(left=-1.65, right=1.05, prob=0.95, std=0.07)
+    settings = LaneCenteringSettings(enabled=True, e2e_authority=0.45, strength=1.50)
+    res = None
+    for tick in range(80):
+      res = ctrl.update(observation(
+        m_nar, base_curvature=0.0, measured_curvature=0.0, speed_mps=9.8,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.25,
+      ))
+    assert res is not None
+    self.assertLess(res.correction, -MAX_CORRECTION)
+    self.assertGreaterEqual(res.correction, -0.0024 - 1e-9)
+
+    # 2. Road-edge side-hold memory anchors to true painted lane center (not drifted car offset!):
+    #    car is drifted -30 cm left (lines at -1.45 / +2.05, right edge at +2.35 -> true lane-center
+    #    to right-edge spacing is 2.05 m, NOT 2.35 m!).
+    ctrl_e = LaneCenteringController()
+    m_e = model(left=-1.45, right=2.05, prob=0.95, std=0.07)
+    m_e.init('roadEdges', 2)
+    m_e.roadEdges[0].x, m_e.roadEdges[0].y = XS, [-4.70] * len(XS)
+    m_e.roadEdges[1].x, m_e.roadEdges[1].y = XS, [2.35] * len(XS)
+    m_e.roadEdgeStds = [0.35, 0.35]
+    for tick in range(25):
+      ctrl_e.update(observation(
+        m_e, base_curvature=0.0, measured_curvature=0.0, speed_mps=17.0,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.25,
+      ))
+    self.assertEqual(ctrl_e._edge_side, 1)
+    self.assertAlmostEqual(ctrl_e._edge_spacing, 2.05, delta=0.06)
+
 
 class TestCenteredDamping(unittest.TestCase):
   def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):

@@ -561,6 +561,7 @@ class ExactFopdtInverseFF:
     hunt_intensity: float = 0.0,
     lane_centering_enabled: bool = False,
     ff_scale: float = 1.0,
+    inward_ff_scale: float = 1.0,
     road_k_damper: float | None = None,
     lane_change: bool = False,
   ) -> float:
@@ -587,11 +588,15 @@ class ExactFopdtInverseFF:
     tau_plant = _clip(tau_plant, 0.06, 0.30)
 
     # 2. Exact FOPDT model-horizon inverse: exp(+L_res*s) * (tau_plant*s + 1)
+    #    Skip spatial horizon preview during lane changes! During a lane change, modelV2's future
+    #    horizon decays from k_now back toward the road curve (k_adv < k_now), so spatial preview
+    #    has the OPPOSITE sign of the maneuver (fighting entry AND fighting counter-steer exit!).
+    #    Instead, lane changes use temporal rack-pole lead (tau_plant * df/dt) computed in step 3 below.
     raw_ff = 0.0
     dead_ff = 0.0
     pole_ff = 0.0
     k_curve = 0.0
-    if yaw_rates is not None and len(yaw_rates) >= 8:
+    if not lane_change and yaw_rates is not None and len(yaw_rates) >= 8:
       t0 = cfg.preview_t0_s
       hwy_boost = _interp_1d(v_ego, (21.0, 28.0), (0.0, 0.02))
       l_res = _clip(l_plant - cfg.mpc_compensated_delay_s + hwy_boost, 0.02, 0.18)
@@ -651,6 +656,11 @@ class ExactFopdtInverseFF:
       hwy_gate_blend = _clip((v_ego - 19.0) / 4.0, 0.0, 1.0)
       k_sub = (1.0 - mid_gate_blend) * k_any + mid_gate_blend * max(k_sust_mid, road_dc)
       k_curve = (1.0 - hwy_gate_blend) * k_sub + hwy_gate_blend * max(k_sust_hwy, road_dc)
+      # During active lane changes, near horizon (k_adv) turns into the target lane while far horizon
+      # (k_far) is already counter-steering to straighten out (k_adv * k_far < 0). Gate on k_any instead
+      # of same-sign far continuity so curved/highway lane changes keep crisp FOPDT lead & unwind!
+      if lane_change:
+        k_curve = max(k_any, road_dc)
       curve_lo = _interp_1d(v_ego, (19.0, 25.0), (0.00035, 0.00036))
       curve_hi = _interp_1d(v_ego, (19.0, 25.0), (0.00070, 0.00078))
       cg = _clip((k_curve - curve_lo) / max(curve_hi - curve_lo, 1e-6), 0.0, 1.0)
@@ -683,6 +693,11 @@ class ExactFopdtInverseFF:
         elif k_now > 0.0 and (kappa_ref + raw_ff) < 0.0:
           raw_ff = min(0.0, -kappa_ref)
       scale_ff = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
+      # Taper ONLY inward/growing FF near EPS limits while keeping unwinding FF (straightening out of a
+      # curve or settling a curved lane change) active so CD6 never suffers 0.36 s unwind lag/overshoot.
+      if not unwinding:
+        in_scale = _clip(float(inward_ff_scale), 0.0, 1.0) if math.isfinite(inward_ff_scale) else 1.0
+        scale_ff *= in_scale
       raw_ff *= scale_ff
       dead_ff = dead_raw * scale_ff
       pole_ff = pole_raw * scale_ff
@@ -694,8 +709,7 @@ class ExactFopdtInverseFF:
     if abs(self._ff_lpf) < 1e-7 and raw_ff == 0.0:
       self._ff_lpf = 0.0
 
-    # 3. Straightaway non-model residual lead (adds phase margin for LaneCentering on quiet straights;
-    #    tapers cleanly to zero whenever model FOPDT inverse is active -> zero double-leading!)
+    # 3. Straightaway non-model residual lead AND lane-change temporal rack-pole lead.
     if self._lead_filt is None:
       self._lead_filt = float(kappa_ref)
     pole_tau = _interp_1d(v_ego, (16.0, 24.0), (m.straight_pole_city_s, m.straight_pole_hwy_s))
@@ -704,6 +718,24 @@ class ExactFopdtInverseFF:
     filt = prev_f + alpha_p * (float(kappa_ref) - prev_f)
     df_dt = (filt - prev_f) / self.dt
     self._lead_filt = filt
+
+    if lane_change:
+      # Exact temporal rack-pole lead during lane changes: cancels CD6/PSCM steering lag on BOTH
+      # lane-change initiation (df_dt into target lane) AND counter-steer settle (df_dt returning),
+      # eliminating sluggish curved lane changes and opposite-side overshoot.
+      lc_unwinding = abs(kappa_ref) >= 0.0004 and (kappa_ref * df_dt < 0.0)
+      scale_lc = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
+      if not lc_unwinding:
+        in_scale = _clip(float(inward_ff_scale), 0.0, 1.0) if math.isfinite(inward_ff_scale) else 1.0
+        scale_lc *= in_scale
+      lc_cap = min(m.inv_max_abs_kappa, m.inv_max_lat_accel / max(v_ego * v_ego, 1.0))
+      lead_bonus = _clip(tau_plant * 0.80 * df_dt, -lc_cap, lc_cap) * scale_lc
+      straight_out = float(kappa_ref) + lead_bonus
+      self.last_dead_ff = 0.0
+      self.last_pole_ff = lead_bonus
+      self.last_total_ff = lead_bonus + self._ff_lpf
+      self.last_straight_lead = lead_bonus
+      return straight_out + self._ff_lpf
 
     # Net derivative lead = speed-scheduled straightaway lead + anti-hunt phase-margin boost.
     # Gate strictly on road curvature (road_dc / road_k_damper) plus a generous command ceiling so
@@ -715,7 +747,7 @@ class ExactFopdtInverseFF:
     road_eff = max(road_dc, k_curve, abs(float(road_k_damper)) if road_k_damper is not None else 0.0)
     road_straight_gate = _clip((0.00075 - road_eff) / 0.00040, 0.0, 1.0)
     cmd_straight_gate = _clip((0.00180 - abs(float(kappa_ref))) / 0.00060, 0.0, 1.0)
-    straight_gate = 0.0 if lane_change else (road_straight_gate * cmd_straight_gate)
+    straight_gate = road_straight_gate * cmd_straight_gate
     lead_sched = _interp_1d(v_ego, (18.0, 25.0), (m.straight_lead_tau_s, m.straight_lead_tau_hwy_s))
     base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, m.straight_lead_e2e_cap_s)) * (1.0 - ff_activity)
     # Taper anti-hunt derivative boost at freeway speeds (Route 2d Seg 30) so high-speed reversals
@@ -1049,9 +1081,11 @@ class StratosphereController:
 
     # 4. Stage 1: Straightaway Anti-Hunt Damper (road-curvature-aware, DC-preserving, 0 on curves & LCs)
     damper_bypass = bool(CS.out.steeringPressed or self.lane_change or in_hard_sat or pscm_lim >= 1)
-    # Keep FOPDT model-horizon inverse active during lane changes so curved/highway lane changes
-    # track both the road curve and lane-change ramp without 0.4-0.5 s rack lag (Route 2c Seg 31/32).
-    ff_bypass = bool(CS.out.steeringPressed or in_hard_sat or pscm_lim >= 1)
+    # Keep FOPDT model-horizon inverse active during lane changes and approaching EPS limits:
+    # taper inward FF cleanly near EPS walls (0.55x at lim=1, 0.0x at lim=2/hard-sat) while preserving
+    # unwinding FF so curved lane changes and tight corners exit crisply without 0.36 s lag/overshoot.
+    ff_bypass = bool(CS.out.steeringPressed)
+    inward_ff_scale = 0.0 if in_hard_sat else (0.55 if pscm_lim == 1 else 1.0)
     if CS.out.steeringPressed:
       self.smith.reset(current_curvature)
       self._post_override_fade_s = 0.60
@@ -1070,6 +1104,7 @@ class StratosphereController:
       hunt_intensity=hunt_intensity,
       lane_centering_enabled=self._lane_centering_enabled,
       ff_scale=ff_release_scale,
+      inward_ff_scale=inward_ff_scale,
       road_k_damper=road_k_damper,
       lane_change=self.lane_change,
     )

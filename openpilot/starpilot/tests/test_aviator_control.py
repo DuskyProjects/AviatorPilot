@@ -1233,6 +1233,36 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     self.assertIsNotNone(ctrl_me_at.autotuner)
     self.assertFalse(ctrl_me_at.autotuner._is_cd6)
 
+  def test_curved_lane_change_temporal_fopdt_ff_assists_entry_and_unwind(self):
+    # During a highway curved lane change, modelV2's future horizon decays toward road curvature
+    # (k_adv < k_now). ExactFopdtInverseFF must use temporal rack-pole lead (tau * df/dt) so FF
+    # ASSISTS lane-change entry (+FF when ramping right) and ASSISTS counter-steer exit (-FF when
+    # unwinding left), never fighting the maneuver with wrong-sign spatial preview.
+    from openpilot.starpilot.car.ford.stratosphere_controller import ExactFopdtInverseFF, MODEL_CD6_100HZ
+    ff = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    v_ego = 29.0
+    # Decaying spatial horizon (k_now=+0.0030 -> k_far=+0.0010 road curve)
+    yaw_decay = [v_ego * (0.0010 + 0.0020 * math.exp(-0.25 * i)) for i in range(33)]
+    # Prime at steady curve +0.0010, then ramp right into lane change (+0.0010 -> +0.0032)
+    for _ in range(20):
+      ff.update(0.0010, v_ego, yaw_decay, 0.35, lane_change=True)
+    for step in range(1, 35):
+      k_ref = 0.0010 + 0.0022 * (step / 34.0)
+      ff.update(k_ref, v_ego, yaw_decay, 0.35, lane_change=True, inward_ff_scale=1.0)
+    self.assertGreater(ff.last_total_ff, 0.00005, "Entry FF must assist right lane change, not fight it")
+
+    # Near EPS limit (inward_ff_scale=0.0):
+    # 1) Unwinding back toward 0 (+0.0032 -> +0.0006) stays active to prevent lane-change overshoot.
+    for step in range(1, 28):
+      k_ref = 0.0032 - 0.0026 * (step / 27.0)
+      ff.update(k_ref, v_ego, yaw_decay, 0.35, lane_change=True, inward_ff_scale=0.0)
+    self.assertLess(ff.last_total_ff, -0.00005, "Unwinding FF must stay active to prevent lane-change overshoot")
+    # 2) Pushing inward past 0 (-0.0006 -> -0.0020) is strictly zeroed when inward_ff_scale=0.0!
+    for step in range(1, 20):
+      k_ref = -0.0006 - 0.0014 * (step / 19.0)
+      ff.update(k_ref, v_ego, yaw_decay, 0.35, lane_change=True, inward_ff_scale=0.0)
+    self.assertAlmostEqual(ff.last_total_ff, 0.0, places=6)
+
 
 if __name__ == "__main__":
   unittest.main()
