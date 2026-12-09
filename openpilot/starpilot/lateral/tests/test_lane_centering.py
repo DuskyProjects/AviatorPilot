@@ -1790,3 +1790,50 @@ class TestUniversalCurbGuard(unittest.TestCase):
         speed_mps=19.5, lateral_delay_s=0.40,
       ))
     self.assertGreater(ctrl_pp._pingpong_intensity, 0.50)
+
+  def test_aviatortrack_suburban_narrow_encroachment_edge_hold_and_clearance_cache(self):
+    from openpilot.starpilot.lateral.lane_clearance import BodyDimensions, limit_correction, parse_road_edges
+
+    # 1. Suburban/narrow-lane painted-line encroachment (35 mph, 2.60 m lane, car crowding right line at 0.95 m):
+    #    restores full lane authority vs E2E attenuation while preserving e2e_authority=1.0 full breakaway
+    #    and leaving centered driving completely untouched.
+    m_narrow_enc = model(left=-1.65, right=0.95)
+    res_e2e_half = settled(
+      LaneCenteringController(),
+      observation(m_narrow_enc, base_curvature=0.0, speed_mps=15.5,
+                  settings=LaneCenteringSettings(True, 0.0, 0.50, True, 1.35)),
+    )
+    res_e2e_zero = settled(
+      LaneCenteringController(),
+      observation(m_narrow_enc, base_curvature=0.0, speed_mps=15.5,
+                  settings=LaneCenteringSettings(True, 0.0, 0.0, True, 1.35)),
+    )
+    self.assertLess(res_e2e_half.correction, -0.00055)
+    self.assertAlmostEqual(res_e2e_half.correction, res_e2e_zero.correction, places=5)
+    # Full e2e_authority=1.0 breakaway still yields 0.0 when error >= 0.50 m
+    res_break = settled(
+      LaneCenteringController(),
+      observation(model(left=-2.00, right=0.80), base_curvature=0.0, speed_mps=15.5,
+                  settings=LaneCenteringSettings(True, 0.0, 1.0, True, 1.35)),
+    )
+    self.assertAlmostEqual(res_break.correction, 0.0, places=10)
+
+    # 2. Cached road-edge parsing & guard_applied deduplication match uncached limit_correction bit-for-bit!
+    body = BodyDimensions(2.02, 5.06)
+    m_edge = model(left=-1.80, right=1.80)
+    m_edge.init('roadEdges', 2)
+    m_edge.roadEdges[0].x, m_edge.roadEdges[0].y = XS, [-3.6] * len(XS)
+    m_edge.roadEdges[1].x, m_edge.roadEdges[1].y = XS, [2.35] * len(XS)
+    m_edge.roadEdgeStds = [0.2, 0.2]
+    mr = m_edge.as_reader()
+    parsed = parse_road_edges(mr)
+    self.assertIsNotNone(parsed)
+    for corr in (-0.0008, -0.0003, 0.0003, 0.0008, 0.0012):
+      uncached = limit_correction(mr, 0.0005, corr, 0.0004, 24.0, 0.35, body)
+      cached = limit_correction(mr, 0.0005, corr, 0.0004, 24.0, 0.35, body, _edges=parsed)
+      self.assertAlmostEqual(cached, uncached, places=12)
+    ctrl_c = LaneCenteringController(body=body)
+    obs_c = observation(mr, base_curvature=0.0005, measured_curvature=0.0004, speed_mps=24.0, lateral_delay_s=0.35)
+    res_c = ctrl_c.update(obs_c)
+    g_same = ctrl_c.guard_applied(mr, 0.0005, res_c.candidate_curvature, 0.0004, 24.0, 0.35)
+    self.assertAlmostEqual(g_same, res_c.candidate_curvature, places=12)

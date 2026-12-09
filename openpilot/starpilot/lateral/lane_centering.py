@@ -17,7 +17,7 @@ import numpy as np
 from openpilot.cereal import log
 from openpilot.common.scalar_clip import clip_scalar
 from openpilot.starpilot.lateral.lane_tracking import SingleLineTracker
-from openpilot.starpilot.lateral.lane_clearance import BodyDimensions, limit_correction, limit_tracking
+from openpilot.starpilot.lateral.lane_clearance import BodyDimensions, limit_correction, limit_tracking, parse_road_edges
 
 
 STRENGTH_BASELINE = 1.5
@@ -41,6 +41,12 @@ ENCROACH_OPP_CLEARANCE_M = 1.45
 ENCROACH_HWY_SPEED_LO = 21.0
 ENCROACH_HWY_SPEED_HI = 26.0
 ENCROACH_GAIN_BOOST = 0.85
+ENCROACH_SUB_START_CLEARANCE_M = 1.24
+ENCROACH_SUB_FULL_CLEARANCE_M = 1.02
+ENCROACH_SUB_OPP_CLEARANCE_M = 1.22
+ENCROACH_SUB_ASYMMETRY_M = 0.14
+ENCROACH_SUB_MIN_SPEED = 7.0
+ENCROACH_SUB_GAIN_BOOST = 0.45
 ENCROACH_MIN_PROB = 0.70
 ENCROACH_MAX_STD = 0.20
 CENTER_ERROR_DEADBAND = 0.08
@@ -87,7 +93,7 @@ EDGE_HOLD_MIN_SPACING_M = 1.35
 EDGE_HOLD_MAX_MEM_SPACING_M = 2.65
 EDGE_HOLD_MAX_AGE_S = 30.0
 EDGE_HOLD_MAX_DIST_M = 500.0
-EDGE_HOLD_DEADBAND_M = 0.25
+EDGE_HOLD_DEADBAND_M = 0.12
 EDGE_HOLD_MAX_CORRECTION = 0.00050
 EDGE_HOLD_MAX_BASE_CURV = 0.0045
 EDGE_HOLD_MIN_ROAD_WIDTH_M = 4.6
@@ -346,7 +352,7 @@ def raw_correction(model: Any, speed_mps: float, offset_m: float, e2e_authority:
     return None
 
 
-def _limit_curb_push(model: Any, base: float, correction: float, speed: float, single_side: int | None) -> float:
+def _limit_curb_push(model: Any, base: float, correction: float, speed: float, single_side: int | None, *, _paths=None, _edge_paths=None) -> float:
   """Prevent Lane Centering from pushing toward an observed curb or outside a curbed curve.
 
   Applies universally to all vehicles (with or without explicit BodyDimensions).
@@ -364,10 +370,11 @@ def _limit_curb_push(model: Any, base: float, correction: float, speed: float, s
     edge_std = _finite_number(model.roadEdgeStds[edge_index])
     if edge_std is None or not 0.0 <= edge_std <= CURB_EDGE_MAX_STD:
       return correction
-    edge_path = _path(model.roadEdges[edge_index])
+    edge_path = (_edge_paths[edge_index] if (_edge_paths is not None and len(_edge_paths) > edge_index)
+                 else _path(model.roadEdges[edge_index]))
     if edge_path is None:
       return correction
-    model_path = _path(model.position)
+    model_path = _paths[2] if _paths is not None else _path(model.position)
     lookahead = clip_scalar(speed, 8.0, 35.0)
     gaps = []
     for dist in (0.0, lookahead * 0.25, lookahead * 0.5):
@@ -538,6 +545,8 @@ class LaneCenteringController:
     self._position_clock = 0.0
     self._command_history: deque[tuple[float, float, float]] = deque(maxlen=150)
     self._geometry_cache = None
+    self._edge_cache = None
+    self._last_clearance_verified = None
     self._tracker = SingleLineTracker()
     self._body = body
     self._body_required = body_required
@@ -584,6 +593,8 @@ class LaneCenteringController:
     self._position_clock = 0.0
     self._command_history.clear()
     self._geometry_cache = None
+    self._edge_cache = None
+    self._last_clearance_verified = None
     self._tracker.reset()
     self._pingpong_side = 0
     self._pingpong_dc = 0.0
@@ -598,7 +609,7 @@ class LaneCenteringController:
     self._clear_edge_memory()
 
   @staticmethod
-  def _sample_road_edges(model: Any, lookahead: float) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
+  def _sample_road_edges(model: Any, lookahead: float, *, _paths=None, _edge_paths=None) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
     """Return ((near_dist, look_dist, std) or None) for left (0) and right (1) road edges."""
     out: list[tuple[float, float, float] | None] = [None, None]
     try:
@@ -606,12 +617,13 @@ class LaneCenteringController:
       stds = model.roadEdgeStds
       if len(edges) < 2 or len(stds) < 2:
         return None, None
-      model_path = _path(model.position)
+      model_path = _paths[2] if _paths is not None else _path(model.position)
       for idx in (0, 1):
         estd = _finite_number(stds[idx])
         if estd is None or estd < 0.0 or estd > EDGE_HOLD_ACTIVE_MAX_STD:
           continue
-        epath = _path(edges[idx])
+        epath = (_edge_paths[idx] if (_edge_paths is not None and len(_edge_paths) > idx)
+                 else _path(edges[idx]))
         if epath is None:
           continue
         near_x = max(0.0, float(epath[0][0]))
@@ -650,12 +662,12 @@ class LaneCenteringController:
     except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
       return False
 
-  def _observe_road_edge_memory(self, model: Any, base: float, speed: float, dt: float, *, has_lines: bool) -> None:
+  def _observe_road_edge_memory(self, model: Any, base: float, speed: float, dt: float, *, has_lines: bool, _paths=None, _edge_paths=None) -> None:
     if abs(base) >= EDGE_HOLD_MAX_BASE_CURV:
       self._edge_unmarked_s = 0.0
       return
     lookahead = clip_scalar(speed, 8.0, 35.0)
-    left_e, right_e = self._sample_road_edges(model, lookahead)
+    left_e, right_e = self._sample_road_edges(model, lookahead, _paths=_paths, _edge_paths=_edge_paths)
     if left_e is not None and right_e is not None and (left_e[0] + right_e[0]) < EDGE_HOLD_MIN_ROAD_WIDTH_M:
       if not has_lines:
         self._edge_unmarked_s = 0.0
@@ -703,7 +715,7 @@ class LaneCenteringController:
         self._edge_mem_clock = self._position_clock
         self._edge_mem_travel = self._edge_travel
 
-  def _road_edge_side_hold_target(self, model: Any, base: float, speed: float, authority: float) -> float | None:
+  def _road_edge_side_hold_target(self, model: Any, base: float, speed: float, authority: float, *, _paths=None, _edge_paths=None) -> float | None:
     if self._edge_side is None or abs(base) >= EDGE_HOLD_MAX_BASE_CURV:
       return None
     if ((self._position_clock - self._edge_mem_clock) > EDGE_HOLD_MAX_AGE_S or
@@ -711,7 +723,7 @@ class LaneCenteringController:
       self._clear_edge_memory()
       return None
     lookahead = clip_scalar(speed, 8.0, 35.0)
-    left_e, right_e = self._sample_road_edges(model, lookahead)
+    left_e, right_e = self._sample_road_edges(model, lookahead, _paths=_paths, _edge_paths=_edge_paths)
     info = left_e if self._edge_side == 0 else right_e
     other = right_e if self._edge_side == 0 else left_e
     if info is None:
@@ -739,7 +751,7 @@ class LaneCenteringController:
     curv = 2.0 * err / (lookahead * lookahead)
     if not math.isfinite(curv):
       return None
-    return clip_scalar(curv * 0.30, -EDGE_HOLD_MAX_CORRECTION, EDGE_HOLD_MAX_CORRECTION)
+    return clip_scalar(curv * 0.42, -EDGE_HOLD_MAX_CORRECTION, EDGE_HOLD_MAX_CORRECTION)
 
   def _update_pingpong_intensity(self, position_error: float, speed: float, base: float, dt: float) -> float:
     """Track genuine multi-reversal straightaway sway; 0.0 on curves & one-sided drift."""
@@ -797,18 +809,39 @@ class LaneCenteringController:
     else:
       self._command_history.append(sample)
 
+  def _parsed_edges_for(self, model: Any, geometry: Any = None):
+    """Cache parsed/gradient road edges per 20 Hz model geometry for comma four 100 Hz efficiency."""
+    cached = self._edge_cache
+    if cached is not None and cached[0] is model and (geometry is not None and cached[1] == geometry):
+      return cached[2]
+    parsed = parse_road_edges(model)
+    if geometry is not None:
+      self._edge_cache = (model, geometry, parsed)
+    else:
+      self._edge_cache = None
+    return parsed
+
   def _result(self, base: float, reason: str) -> LaneCenteringResult:
+    self._last_clearance_verified = None
     if self._correction != 0.:
       source = self._clearance_observation
       if self._body is not None and self._correction != 0.:
         measured = _finite_number(source.measured_curvature) if source is not None else None
         delay = _finite_number(source.lateral_delay_s) if source is not None else None
-        guarded = (0. if source is None or measured is None or delay is None else
-                   limit_correction(source.model, base, self._correction, measured, source.speed_mps, delay, self._body))
+        if source is None or measured is None or delay is None:
+          guarded = 0.
+        else:
+          geom = self._geometry_cache[1][1] if (self._geometry_cache is not None and self._geometry_cache[0] is source.model) else None
+          edges = self._parsed_edges_for(source.model, geom)
+          guarded = 0. if edges is None else limit_correction(
+            source.model, base, self._correction, measured, source.speed_mps, delay, self._body, _edges=edges,
+          )
         if guarded != self._correction:
           self._position_trim *= abs(guarded / self._correction)
           self._correction = guarded
           reason = 'clearance_limited'
+        if source is not None and measured is not None and delay is not None:
+          self._last_clearance_verified = (source.model, base, self._correction, measured, source.speed_mps, delay)
     correction = self._correction
     self._remember_command(base + correction)
     return LaneCenteringResult(base + correction, correction, (correction > 0) - (correction < 0), reason)
@@ -853,7 +886,13 @@ class LaneCenteringController:
     if checked_delay is not None:
       allowed = self._tracking_correction(base, allowed, measured, speed, checked_delay)
       if self._body is not None:
-        allowed = limit_correction(model, base, allowed, measured, speed, checked_delay, self._body)
+        key = (model, base, allowed, measured, speed, checked_delay)
+        if self._last_clearance_verified != key:
+          geom = self._geometry_cache[1][1] if (self._geometry_cache is not None and self._geometry_cache[0] is model) else None
+          edges = self._parsed_edges_for(model, geom)
+          allowed = 0. if edges is None else limit_correction(
+            model, base, allowed, measured, speed, checked_delay, self._body, _edges=edges,
+          )
     if allowed != delta:
       self._correction *= abs(allowed / delta)
       self._position_trim = clip_scalar(self._position_trim, -abs(allowed) * speed * speed, abs(allowed) * speed * speed)
@@ -913,13 +952,16 @@ class LaneCenteringController:
     cache_key = (observation.model_sample_id, geometry)
     cached = self._geometry_cache
     paths = None
+    edge_paths = None
     if geometry is not None:
       if cached is not None and cached[0] is observation.model and cached[1] == cache_key:
         paths = cached[2]
+        edge_paths = cached[3]
       else:
         paths = (_path_xy(*geometry[2]), _path_xy(*geometry[3]),
                  _path_xy(geometry[4], geometry[5]), _path_xy(geometry[4], geometry[6]))
-        self._geometry_cache = (observation.model, cache_key, paths)
+        edge_paths = tuple(_path_xy(ex, ey) for ex, ey in geometry[8])
+        self._geometry_cache = (observation.model, cache_key, paths, edge_paths)
     else:
       self._geometry_cache = None
     tracked = self._tracker.target(observation.model, observation.model_sample_id, speed, dt, offset, revision=geometry)
@@ -927,8 +969,8 @@ class LaneCenteringController:
                                                      _paths=paths, _single_target=tracked.y)
     if raw is None or not math.isfinite(raw):
       if self._both_lines_missing(observation.model) and not observation.turn_signal_active:
-        self._observe_road_edge_memory(observation.model, base, speed, dt, has_lines=False)
-        edge_target = self._road_edge_side_hold_target(observation.model, base, speed, authority)
+        self._observe_road_edge_memory(observation.model, base, speed, dt, has_lines=False, _paths=paths, _edge_paths=edge_paths)
+        edge_target = self._road_edge_side_hold_target(observation.model, base, speed, authority, _paths=paths, _edge_paths=edge_paths)
         if edge_target is not None:
           self._position_trim = 0.0
           self._position_age = 0.0
@@ -936,7 +978,7 @@ class LaneCenteringController:
           self._pingpong_reversals.clear()
           self._pingpong_single_s = 0.0
           self._pingpong_intensity = 0.0
-          curb_allowed = _limit_curb_push(observation.model, base, edge_target, speed, None)
+          curb_allowed = _limit_curb_push(observation.model, base, edge_target, speed, None, _paths=paths, _edge_paths=edge_paths)
           curb_limited = curb_allowed != edge_target and edge_target != 0.0
           edge_target = curb_allowed
           step = (edge_target - self._correction) * (1.0 - math.exp(-dt / ACQUIRE_TAU))
@@ -945,15 +987,16 @@ class LaneCenteringController:
           self._correction = clip_scalar(self._correction, -EDGE_HOLD_MAX_CORRECTION, EDGE_HOLD_MAX_CORRECTION)
           return self._result(base, "clearance_limited" if curb_limited else "qualified")
       return self._fade(base, dt, "unqualified_model")
-    self._observe_road_edge_memory(observation.model, base, speed, dt, has_lines=True)
+    self._observe_road_edge_memory(observation.model, base, speed, dt, has_lines=True, _paths=paths, _edge_paths=edge_paths)
     eff_raw = raw
-    # Highway painted-line encroachment barrier (Route 2d Seg 19/21/22/32/34 fix):
-    # At freeway speeds (> 47 mph), 1/lookahead^2 cuts lane-centering authority >2x vs suburban
-    # roads while E2E authority (35%) lets model right-aiming drift < 1.35 m from a crisp painted
-    # lane line. Strictly when BOTH painted lines are validated, raw != 0 (preserving e2e=1.0 full
-    # breakaway), and the car encroaches < 1.35 m on a crisp line with >= 1.45 m opposite clearance,
-    # smoothly restore lane authority and compensate the 1/v^2 attenuation.
-    if self._tracker.side is None and raw != 0.0 and speed > ENCROACH_HWY_SPEED_LO:
+    # Painted-line encroachment barrier (highway + narrow-lane suburban, Route 2d + AviatorTrack):
+    # Strictly when BOTH painted lines are validated, raw != 0 (preserving e2e=1.0 full breakaway),
+    # and the car genuinely encroaches toward a crisp painted line with safe opposite-side room:
+    # - Highway (> 47 mph): < 1.35 m clearance (opp >= 1.45 m) restores full lane authority & compensates 1/v^2.
+    # - Suburban & narrow lanes (>= 16 mph, including 2.55-3.0 m lanes): < 1.24 m clearance (opp >= 1.22 m
+    #   and opp > enc + 0.14 m) restores full lane authority and adds bounded line-keeping recovery so E2E
+    #   never cuts lane authority in half right as a tire crosses a painted boundary.
+    if self._tracker.side is None and raw != 0.0 and speed >= ENCROACH_SUB_MIN_SPEED:
       hwy_enc = clip_scalar((speed - ENCROACH_HWY_SPEED_LO) / (ENCROACH_HWY_SPEED_HI - ENCROACH_HWY_SPEED_LO), 0.0, 1.0)
       try:
         push_left = raw < 0.0
@@ -969,18 +1012,30 @@ class LaneCenteringController:
           if enc_path is not None and opp_path is not None:
             enc_near = _at(enc_path, max(0.0, float(enc_path[0][0])))
             opp_near = _at(opp_path, max(0.0, float(opp_path[0][0])))
-            if (enc_near is not None and opp_near is not None and
-                0.0 < enc_sign * enc_near < ENCROACH_START_CLEARANCE_M and
-                (-enc_sign) * opp_near >= ENCROACH_OPP_CLEARANCE_M):
-              encroach = clip_scalar(
-                (ENCROACH_START_CLEARANCE_M - enc_sign * enc_near) / (ENCROACH_START_CLEARANCE_M - ENCROACH_FULL_CLEARANCE_M),
-                0.0, 1.0,
-              ) * hwy_enc
-              if encroach > 0.0:
+            if enc_near is not None and opp_near is not None:
+              enc_dist = enc_sign * enc_near
+              opp_dist = (-enc_sign) * opp_near
+              hwy_frac = 0.0
+              if hwy_enc > 0.0 and 0.0 < enc_dist < ENCROACH_START_CLEARANCE_M and opp_dist >= ENCROACH_OPP_CLEARANCE_M:
+                hwy_frac = clip_scalar(
+                  (ENCROACH_START_CLEARANCE_M - enc_dist) / (ENCROACH_START_CLEARANCE_M - ENCROACH_FULL_CLEARANCE_M),
+                  0.0, 1.0,
+                ) * hwy_enc
+              sub_frac = 0.0
+              if (0.0 < enc_dist < ENCROACH_SUB_START_CLEARANCE_M and
+                  opp_dist >= ENCROACH_SUB_OPP_CLEARANCE_M and
+                  opp_dist > enc_dist + ENCROACH_SUB_ASYMMETRY_M):
+                sub_frac = clip_scalar(
+                  (ENCROACH_SUB_START_CLEARANCE_M - enc_dist) / (ENCROACH_SUB_START_CLEARANCE_M - ENCROACH_SUB_FULL_CLEARANCE_M),
+                  0.0, 1.0,
+                )
+              restore_frac = max(hwy_frac, sub_frac)
+              if restore_frac > 0.0:
                 unatt = raw_correction(observation.model, speed, offset, 0.0, _paths=paths, _single_target=tracked.y)
                 if unatt is not None and unatt * raw > 0.0 and abs(unatt) > abs(raw):
-                  eff_raw = raw + (unatt - raw) * encroach
-                eff_raw *= 1.0 + ENCROACH_GAIN_BOOST * encroach
+                  eff_raw = raw + (unatt - raw) * restore_frac
+                boost = max(ENCROACH_GAIN_BOOST * hwy_frac, ENCROACH_SUB_GAIN_BOOST * sub_frac)
+                eff_raw *= 1.0 + boost
       except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
         pass
     target = clip_scalar(eff_raw, -0.004, 0.004) * 0.30
@@ -1071,7 +1126,7 @@ class LaneCenteringController:
     else:
       self._position_trim = 0.
       self._position_age = 0.
-    curb_allowed = _limit_curb_push(observation.model, base, target, speed, self._tracker.side)
+    curb_allowed = _limit_curb_push(observation.model, base, target, speed, self._tracker.side, _paths=paths, _edge_paths=edge_paths)
     curb_limited = False
     if curb_allowed != target and target != 0.:
       self._position_trim *= abs(curb_allowed / target)

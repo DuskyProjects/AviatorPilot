@@ -21,6 +21,8 @@ CRUISE_MAX_BRAKE = 1.45
 CRUISE_HIGH_CURV_LO = 0.0042
 CRUISE_HIGH_CURV_HI = 0.0060
 CRUISE_HIGH_CURV_MIN_SPEED = 7.0
+CRUISE_SHARP_CURV_START = 0.0075
+CRUISE_SHARP_CURV_LAT_A = 0.95
 STEER_SHORTFALL_MIN_SPEED = 6.5
 STEER_SHORTFALL_MIN_CURV = 0.0020
 STEER_SHORTFALL_MIN_LAT_A = 1.10
@@ -198,6 +200,13 @@ class CurveSpeed:
         consec_high_curv += 1
         if consec_high_curv >= 2:
           best_high_curv = max(best_high_curv, curv)
+          if curv >= CRUISE_SHARP_CURV_START:
+            # Tight 90-deg city corners & hairpins (>= 7.5 /km, < 133 m radius): slow smoothly before
+            # turn-in so steering rate & EPS curvature ceilings (~14 /km) keep clean margin without running wide.
+            v_sharp = math.sqrt(CRUISE_SHARP_CURV_LAT_A / curv)
+            if v_ego > v_sharp:
+              need = (v_sharp * v_sharp - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
+              best_brake_need = min(best_brake_need, max(-1.10, need))
       else:
         consec_high_curv = 0
 
@@ -241,7 +250,7 @@ class CurveSpeed:
         (bool(steer_limited) and self._shortfall_s >= 0.30)
         or (meas_abs < 0.82 * des_abs and self._shortfall_s >= STEER_SHORTFALL_SHAVE_S)
       )
-      sf_cap = -0.45 if shave_ready else -0.18
+      sf_cap = -0.65 if (bool(steer_limited) and self._shortfall_s >= 0.30) else (-0.45 if shave_ready else -0.18)
       raw_cap = sf_cap if raw_cap is None else min(raw_cap, sf_cap)
 
     # Smoothly fade negative curve braking right above CRUISE_MIN_SPEED (12.3-15.7 mph) so accelerating

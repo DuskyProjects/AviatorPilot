@@ -890,6 +890,43 @@ class TestDeepAuditBatchD(unittest.TestCase):
       pl.update(sm, now_ns=now, drive_id=DRIVE)
     self.assertLess(pl.output_a_target, 0.0)
 
+  def test_aviatortrack_10r60_extended_wot_cap_lift_window_and_sharp_corner_entry(self):
+    from opendbc.car.ford.carcontroller import FordIceRpmShiftGuard
+    from opendbc.car.ford.values import CAR, CarControllerParams
+    from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
+
+    kw = dict(long_active=True, stopping=False, gas_pressed=False, brake_pressed=False, dt=0.02)
+    rg = FordIceRpmShiftGuard()
+    # WOT cap stays active past 18.3 mph (up to 14.5 m/s ~ 32 mph) so 1st/2nd gear never snaps to +2.00 m/s^2
+    self.assertAlmostEqual(rg.update(2.0, 3100.0, 9.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.85, places=4)
+    self.assertAlmostEqual(rg.update(2.0, 2900.0, 12.5, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.85, places=4)
+    # Extended 1.25 s max lift window covers full EcoBoost boost decay + TCM swap, still exiting immediately on shift
+    rg.reset()
+    lift_ticks = 0
+    for _ in range(95):  # 1.90 s @ 50 Hz
+      if rg.update(1.85, 3600.0, 9.5, CAR.LINCOLN_AVIATOR_MK2, **kw) == CarControllerParams.INACTIVE_GAS:
+        lift_ticks += 1
+    self.assertGreaterEqual(lift_ticks, 55)  # >= 1.10 s continuous lift (1.25 s cap)
+
+    # Sharp 90-deg intersection corner (11.5 /km at 22 mph) smoothly slows entry speed without touching 5 /km turns
+    cs = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
+    t_idx = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+    def make_m(v, curv):
+      return SimpleNamespace(
+        position=SimpleNamespace(x=[v * t for t in t_idx], t=t_idx),
+        velocity=SimpleNamespace(x=[v] * len(t_idx)),
+        orientationRate=SimpleNamespace(z=[v * curv] * len(t_idx)),
+      )
+    cap90 = None
+    for _ in range(30):
+      cap90 = cs.cruise_accel_cap(make_m(9.9, 0.0115), 0.0, 9.9, 0.0)
+    assert cap90 is not None
+    self.assertLess(cap90, -0.50)
+    # Normal highway sweeper (1.5 /km at 65 mph = 29 m/s -> 1.26 m/s^2) remains untouched (None)
+    cs.reset()
+    for _ in range(20):
+      self.assertIsNone(cs.cruise_accel_cap(make_m(29.0, 0.0015), 0.0, 29.0, 0.2))
+
 
 if __name__ == "__main__":
   unittest.main()

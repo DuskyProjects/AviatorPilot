@@ -167,15 +167,15 @@ class FordIceRpmShiftGuard:
   4. Never throttle AccPrpl_A_Rq into the +0.25..+1.10 m/s^2 hang trap below 4,300 RPM between lifts.
   """
 
-  HANG_CONFIRM_HI_S = 0.35
+  HANG_CONFIRM_HI_S = 0.32
   HANG_CONFIRM_MOD_S = 0.55
-  LIFT_MAX_S = 0.95
+  LIFT_MAX_S = 1.25
   RAMP_BACK_S = 0.25
   COOLDOWN_S = 0.85
   RPM_SHIFT_DROP = 400.0
   MAX_SPEED_MPS = 28.0
   FIRST_GEAR_WOT_CAP = 1.85
-  FIRST_GEAR_WOT_MAX_V = 8.2
+  FIRST_GEAR_WOT_MAX_V = 14.5
   FIRST_GEAR_WOT_RPM = 2550.0
 
   def __init__(self) -> None:
