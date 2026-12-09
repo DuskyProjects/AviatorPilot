@@ -10,6 +10,7 @@ import numpy as np
 class TrackingTarget:
   y: float | None = None
   blocked: bool = False
+  gore_anchor: bool = False
 
 
 class SingleLineTracker:
@@ -43,10 +44,12 @@ class SingleLineTracker:
     self.last_slope = None
     self.path = None
     self.blocked = False
+    self.gore_anchor = False
 
   def _clear_line(self):
     self.side = self.spacing = self.pending = self.path = None
     self.last_near = self.last_slope = self.last_good_at = None
+    self.gore_anchor = False
 
   @staticmethod
   def _points(path, *, uncertainty=False):
@@ -103,15 +106,20 @@ class SingleLineTracker:
         width = sorted(widths)[1]
         if not min_w <= width <= 4.8:
           raise ValueError
+        recent_width = (
+          self.width is not None
+          and (self.clock - self.width_at) <= self.WIDTH_MAX_AGE
+          and (self.travel - self.width_travel) <= self.WIDTH_MAX_DISTANCE
+        )
+        flare_spread = widths[2] - widths[0]
         if 2.6 <= width <= self.MAX_REMEMBERED_WIDTH:
-          # Never let an abrupt widening flare (highway exit ramp / merge gore, Route 2d Seg 25)
-          # overwrite the cached normal lane width right before the flaring line drops out.
-          recent_width = (
-            self.width is not None
-            and (self.clock - self.width_at) <= self.WIDTH_MAX_AGE
-            and (self.travel - self.width_travel) <= self.WIDTH_MAX_DISTANCE
-          )
-          if not (recent_width and self.width is not None and width > self.width + self.MAX_WIDTH_FLARE_STEP):
+          # Never let a highway exit-ramp / merge-gore widening flare (abrupt step OR gradual divergence
+          # along the lookahead, Route 2d Seg 25) overwrite the established normal lane width.
+          if not (recent_width and self.width is not None and (
+            width > self.width + self.MAX_WIDTH_FLARE_STEP
+            or widths[2] > self.width + 0.30
+            or flare_spread > 0.22
+          )):
             self.width, self.width_at, self.width_travel = width, self.clock, self.travel
         self._clear_line()
         left, right = valid_lines
@@ -119,8 +127,38 @@ class SingleLineTracker:
         x = left[0][shared]
         if len(x) < 2:
           raise ValueError
+        left_y_s = left[1][shared]
+        right_y_s = np.interp(x, *right)
+        # Asymmetric highway exit-ramp / gore-flare anchor (LHD + RHD universal, right & left exits):
+        # When both painted lines remain visible as ONE line peels outward into an exit gore (> 0.30 m
+        # wider than established lane width), anchor to the continuing non-flaring line at 0.5 * width
+        # instead of averaging (left + right) * 0.5 into the widening gore.
+        gore_anchor_y = None
+        if recent_width and self.width is not None and (widths[2] > self.width + 0.28 or width > self.width + 0.28):
+          position = self._points(model.position)
+          if position is not None:
+            pos_la = self._at(position, lookahead)
+            l_la = self._at(left, lookahead)
+            r_la = self._at(right, lookahead)
+            if pos_la is not None and l_la is not None and r_la is not None:
+              l_dist = pos_la - l_la
+              r_dist = r_la - pos_la
+              half_w = 0.5 * self.width
+              if r_dist - l_dist >= 0.30 and 0.90 <= l_dist <= self.width * 0.78:
+                anchored = np.clip(left_y_s + half_w, left_y_s + self.MIN_CLEARANCE, right_y_s - self.MIN_CLEARANCE)
+                self.path = x, anchored
+                self.gore_anchor = True
+                gore_anchor_y = self._at(self.path, lookahead)
+              elif l_dist - r_dist >= 0.30 and 0.90 <= r_dist <= self.width * 0.78:
+                anchored = np.clip(right_y_s - half_w, left_y_s + self.MIN_CLEARANCE, right_y_s - self.MIN_CLEARANCE)
+                self.path = x, anchored
+                self.gore_anchor = True
+                gore_anchor_y = self._at(self.path, lookahead)
+        if gore_anchor_y is not None:
+          self.blocked = False
+          return TrackingTarget(y=gore_anchor_y, gore_anchor=True)
         # Both-line corrections must improve the observed center path too.
-        self.path = x, (left[1][shared] + np.interp(x, *right)) * 0.5
+        self.path = x, (left_y_s + right_y_s) * 0.5
         self.blocked = False
         return TrackingTarget()
       if not any(good):
@@ -216,4 +254,6 @@ class SingleLineTracker:
     if self.path is None or self.blocked:
       return TrackingTarget(blocked=self.blocked)
     value = self._at(self.path, lookahead)
+    if self.gore_anchor:
+      return TrackingTarget(None if value is None else value, gore_anchor=True)
     return TrackingTarget(None if value is None else value + max(-0.3, min(0.3, offset)))

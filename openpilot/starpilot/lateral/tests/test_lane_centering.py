@@ -1837,3 +1837,40 @@ class TestUniversalCurbGuard(unittest.TestCase):
     res_c = ctrl_c.update(obs_c)
     g_same = ctrl_c.guard_applied(mr, 0.0005, res_c.candidate_curvature, 0.0004, 24.0, 0.35)
     self.assertAlmostEqual(g_same, res_c.candidate_curvature, places=12)
+
+  def test_aviatortrack_asymmetric_exit_gore_anchor_and_curve_entry_trim_preservation(self):
+    # 1. Asymmetric highway exit-ramp gore flare (LHD right exit + symmetric left exit):
+    #    after establishing a 3.6 m lane, when ONE line peels outward by +0.9 m while the
+    #    other stays straight, anchor to the continuing line instead of pulling into the gore!
+    for side, l_flare, r_flare, exp_sign in (("right_exit", -1.80, 2.70, 0.0), ("left_exit", -2.70, 1.80, 0.0)):
+      with self.subTest(side=side):
+        ctrl = LaneCenteringController()
+        for tick in range(15):
+          ctrl.update(observation(model(left=-1.80, right=1.80), base_curvature=0.0, measured_curvature=0.0,
+                                  speed_mps=29.0, model_sample_id=tick + 1, elapsed_seconds=0.05))
+        self.assertAlmostEqual(ctrl._tracker.width, 3.6, places=2)
+        res_flare = ctrl.update(observation(
+          model(left=l_flare, right=r_flare), base_curvature=0.0, measured_curvature=0.0,
+          speed_mps=29.0, model_sample_id=20, elapsed_seconds=0.05,
+        ))
+        self.assertTrue(ctrl._tracker.gore_anchor)
+        # Anchored to continuing line (+-1.80 -> center 0.0): must NOT pull toward the flaring gore!
+        self.assertAlmostEqual(res_flare.correction, exp_sign, delta=1e-4)
+
+    # 2. Curve-entry steering lag (|base - measured| * v^2 > 0.25) preserves learned bias trim
+    #    in guard_applied() while still returning the strictly guarded output curvature!
+    ctrl_t = LaneCenteringController()
+    m_bias = model(left=-2.10, right=1.50)  # car 30 cm right of center
+    for tick in range(60):
+      obs = observation(m_bias, base_curvature=0.0, measured_curvature=0.0,
+                        speed_mps=29.0, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35)
+      r = ctrl_t.update(obs)
+      ctrl_t.guard_applied(m_bias, 0.0, r.candidate_curvature, 0.0, 29.0, 0.35)
+    trim_before = ctrl_t._position_trim
+    self.assertLess(trim_before, -0.05)
+    # Enter gentle right curve (base jumps +1.3/km while measured is transiently lagging at +0.4/km)
+    obs_ent = observation(m_bias, base_curvature=0.0013, measured_curvature=0.0004,
+                          speed_mps=29.0, model_sample_id=70, elapsed_seconds=0.05, lateral_delay_s=0.35)
+    r_ent = ctrl_t.update(obs_ent)
+    ctrl_t.guard_applied(m_bias, 0.0013, r_ent.candidate_curvature, 0.0004, 29.0, 0.35)
+    self.assertAlmostEqual(ctrl_t._position_trim, trim_before, delta=0.04)

@@ -40,13 +40,13 @@ ENCROACH_FULL_CLEARANCE_M = 1.10
 ENCROACH_OPP_CLEARANCE_M = 1.45
 ENCROACH_HWY_SPEED_LO = 21.0
 ENCROACH_HWY_SPEED_HI = 26.0
-ENCROACH_GAIN_BOOST = 0.85
+ENCROACH_GAIN_BOOST = 1.45
 ENCROACH_SUB_START_CLEARANCE_M = 1.24
 ENCROACH_SUB_FULL_CLEARANCE_M = 1.02
 ENCROACH_SUB_OPP_CLEARANCE_M = 1.22
 ENCROACH_SUB_ASYMMETRY_M = 0.14
 ENCROACH_SUB_MIN_SPEED = 7.0
-ENCROACH_SUB_GAIN_BOOST = 0.45
+ENCROACH_SUB_GAIN_BOOST = 0.95
 ENCROACH_MIN_PROB = 0.70
 ENCROACH_MAX_STD = 0.20
 CENTER_ERROR_DEADBAND = 0.08
@@ -58,7 +58,7 @@ ACQUIRE_TAU = 0.4
 RELEASE_TAU = 0.2
 POSITION_ACQUIRE_SECONDS = 0.5
 POSITION_GAIN = 0.5
-POSITION_MAX_JERK = 0.1
+POSITION_MAX_JERK = 0.16
 POSITION_TRACKING_ERROR = 0.1
 POSITION_TRACKING_ERROR_HWY = 0.25
 POSITION_ACQUIRE_ERROR = 0.2
@@ -265,7 +265,7 @@ def _single_boundary_target(model: Any, paths, qualified, lookahead: float, offs
   return target
 
 
-def raw_correction(model: Any, speed_mps: float, offset_m: float, e2e_authority: float, *, _paths=None, _single_target=None) -> float | None:
+def raw_correction(model: Any, speed_mps: float, offset_m: float, e2e_authority: float, *, _paths=None, _single_target=None, _gore_target=None) -> float | None:
   """Return a finite raw curvature correction, or None for unqualified model data."""
   speed = _finite_number(speed_mps)
   offset = _finite_number(offset_m)
@@ -310,7 +310,12 @@ def raw_correction(model: Any, speed_mps: float, offset_m: float, e2e_authority:
         safe_offset = 0.0
       else:
         return None
-      target_y = (left + right) * 0.5 + clip_scalar(offset, -safe_offset, safe_offset)
+      center_y = _gore_target if _gore_target is not None else (left + right) * 0.5
+      target_y = clip_scalar(
+        center_y + clip_scalar(offset, -safe_offset, safe_offset),
+        left + MIN_CENTER_TO_LINE,
+        right - MIN_CENTER_TO_LINE,
+      ) if _gore_target is not None else (center_y + clip_scalar(offset, -safe_offset, safe_offset))
     else:
       std_path = _path_xy(model.position.x, model.position.yStd) if _paths is None else _paths[3]
       if _single_target is not None:
@@ -895,7 +900,15 @@ class LaneCenteringController:
           )
     if allowed != delta:
       self._correction *= abs(allowed / delta)
-      self._position_trim = clip_scalar(self._position_trim, -abs(allowed) * speed * speed, abs(allowed) * speed * speed)
+      # Preserve learned road-crown / model-bias trim across brief curve-entry steering lag
+      # (|base - measured|*v^2 > 0.25 m/s^2) while still applying the strict guarded output `allowed`.
+      transient_turn_in = (
+        abs(base - measured) * speed * speed > 0.25
+        and self._position_trim != 0.0
+        and delta * self._position_trim > 0.0
+      )
+      if not transient_turn_in:
+        self._position_trim = clip_scalar(self._position_trim, -abs(allowed) * speed * speed, abs(allowed) * speed * speed)
     final = base + allowed
     self._remember_command(final)
     return final
@@ -965,8 +978,10 @@ class LaneCenteringController:
     else:
       self._geometry_cache = None
     tracked = self._tracker.target(observation.model, observation.model_sample_id, speed, dt, offset, revision=geometry)
+    gore_target = tracked.y if tracked.gore_anchor else None
+    single_target = None if tracked.gore_anchor else tracked.y
     raw = None if tracked.blocked else raw_correction(observation.model, speed, offset, authority,
-                                                     _paths=paths, _single_target=tracked.y)
+                                                     _paths=paths, _single_target=single_target, _gore_target=gore_target)
     if raw is None or not math.isfinite(raw):
       if self._both_lines_missing(observation.model) and not observation.turn_signal_active:
         self._observe_road_edge_memory(observation.model, base, speed, dt, has_lines=False, _paths=paths, _edge_paths=edge_paths)
@@ -1031,7 +1046,7 @@ class LaneCenteringController:
                 )
               restore_frac = max(hwy_frac, sub_frac)
               if restore_frac > 0.0:
-                unatt = raw_correction(observation.model, speed, offset, 0.0, _paths=paths, _single_target=tracked.y)
+                unatt = raw_correction(observation.model, speed, offset, 0.0, _paths=paths, _single_target=single_target, _gore_target=gore_target)
                 if unatt is not None and unatt * raw > 0.0 and abs(unatt) > abs(raw):
                   eff_raw = raw + (unatt - raw) * restore_frac
                 boost = max(ENCROACH_GAIN_BOOST * hwy_frac, ENCROACH_SUB_GAIN_BOOST * sub_frac)
@@ -1063,7 +1078,7 @@ class LaneCenteringController:
           acquire_error = max(CENTER_ERROR_DEADBAND, min(POSITION_ACQUIRE_ERROR, 2. * line_std))
           self._position_age = self._position_age + dt if abs(position_error) > acquire_error or self._position_trim != 0. else 0.
           error = math.copysign(max(0., abs(position_error) - CENTER_ERROR_DEADBAND), position_error)
-          unattenuated = raw_correction(observation.model, speed, offset, 0., _paths=paths, _single_target=tracked.y)
+          unattenuated = raw_correction(observation.model, speed, offset, 0., _paths=paths, _single_target=single_target, _gore_target=gore_target)
           weight = 1. if unattenuated == 0. else abs(raw / unattenuated) if unattenuated is not None else 0.
           if weight == 0. or raw * error < 0. or raw * self._position_trim < 0.:
             self._position_trim = 0.
@@ -1117,11 +1132,18 @@ class LaneCenteringController:
         self._position_age = 0.
       allowed = self._tracking_correction(base, target, measured, speed, delay, damp_recovery=True)
       if allowed != target and target != 0.:
-        # Clip _position_trim only against the undamped tracking objective (hard spacing rejection);
-        # never amputate learned road-crown bias trim just because damp_recovery moderated output
-        # while the vehicle is still offset on the same side (Route 2b Seg 18/27 fix).
-        trim_bound = self._tracking_correction(base, target, measured, speed, delay, damp_recovery=False)
-        self._position_trim = clip_scalar(self._position_trim, -abs(trim_bound) * speed * speed, abs(trim_bound) * speed * speed)
+        # Clip _position_trim only against the undamped tracking objective (hard spacing rejection),
+        # and preserve learned road-crown / model-bias trim across brief curve-entry steering lag
+        # (|base - measured|*v^2 > 0.25 m/s^2) while the car is still offset on the same side (Route 2d Seg 19).
+        transient_turn_in = (
+          abs(base - measured) * speed * speed > 0.25
+          and self._tracker.path is not None
+          and self._position_trim != 0.0
+          and raw * self._position_trim > 0.0
+        )
+        if not transient_turn_in:
+          trim_bound = self._tracking_correction(base, target, measured, speed, delay, damp_recovery=False)
+          self._position_trim = clip_scalar(self._position_trim, -abs(trim_bound) * speed * speed, abs(trim_bound) * speed * speed)
       target = allowed
     else:
       self._position_trim = 0.
