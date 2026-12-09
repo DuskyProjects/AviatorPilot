@@ -16,7 +16,7 @@ except ImportError:
 
 from openpilot.common.hardware import COMMA_HARDWARE
 from openpilot.starpilot.ui.camera_availability import CameraAvailability
-from openpilot.starpilot.ui.pip_shaders import PIP_CURVED_FRAGMENT_SHADER, PIP_FRAGMENT_SHADER, PIP_VERTEX_SHADER
+from openpilot.starpilot.ui.pip_shaders import COMPACT_CORNER_FRACTION, PIP_CURVED_FRAGMENT_SHADER, PIP_FRAGMENT_SHADER, PIP_VERTEX_SHADER
 from openpilot.starpilot.ui.pip_sidecam import Mask, PiPStream, Rect, Signals, bubble_rect, selected_sides
 from openpilot.system.ui.lib.egl import EGLImage, bind_egl_image_to_texture, create_egl_image, destroy_egl_image, init_egl
 
@@ -381,6 +381,7 @@ class PiPRenderer:
         if software:
           self._draw_software(frame, rect, crop, invert, warning, gain, saturation, side)
         else:
+          assert shader is not None and texture is not None
           self._draw(shader, texture, frame, rect, crop.x, crop.y, crop.size, invert, warning=warning, gain=gain,
                      saturation=saturation)
       if submit is None:
@@ -449,4 +450,4 @@ class PiPRenderer:
       rl.draw_ring(rl.Vector2(rect.x + radius, rect.y + radius), max(0, radius - 3), radius,
                    0, 360, 64, rl.Color(255, 60, 60, 255) if warning else rl.Color(94, 229, 238, 255))
     elif warning:
-      rl.draw_rectangle_rounded_lines_ex(target, 0.44, 16, 4, rl.Color(255, 60, 60, 255))
+      rl.draw_rectangle_rounded_lines_ex(target, 2 * COMPACT_CORNER_FRACTION, 16, 4, rl.Color(255, 60, 60, 255))

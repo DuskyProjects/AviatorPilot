@@ -9,8 +9,8 @@ from opendbc.car.structs import CarParams
 from openpilot.common.params import Params
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.starpilot.conditional_mode.stop_release import StoppedLeadRelease
-from openpilot.starpilot.longitudinal.force_stop import ForceStop, StopPlan, vehicle_tune
-from openpilot.starpilot.longitudinal.force_stop_runtime import ForceStopRuntime
+from openpilot.starpilot.longitudinal.enhanced_stop import EnhancedStop as ForceStop, StopPlan, vehicle_tune
+from openpilot.starpilot.longitudinal.enhanced_stop_runtime import EnhancedStopRuntime as ForceStopRuntime
 from openpilot.starpilot.longitudinal.ioniq6_start import StartEvidence
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
 from openpilot.starpilot.longitudinal.takeoffs import TakeoffStart
@@ -111,7 +111,7 @@ class StandstillLeadDepartureTests(unittest.TestCase):
         for tick in range(13):
           sm = _departing_runtime_frame(
             tick,
-            extent=25.0 if defect == 'short_extent' else 38.0,
+            extent=12.0 if defect == 'short_extent' else 38.0,
             d_rel=4.2,
             v_lead=0.8,
             a_lead=0.5,
@@ -211,18 +211,29 @@ class StandstillLeadDepartureTests(unittest.TestCase):
     self.assertFalse(stopped.manual_hold)
     self.assertFalse(stopped.forcing)
 
-    # AlwaysHoldEnhancedStops and confirmed stop signs still hold behind a close or departing lead.
-    for mode in ('always_hold', 'sign'):
-      with self.subTest(mode=mode):
-        owner = ForceStop()
-        for tick in range(15):
-          owner.step(stop_frame(tick, speed_mps=8.0, horizon_m=30.0,
-                                sign=mode == 'sign', always_hold=mode == 'always_hold'), tune)
-        held = owner.step(stop_frame(15, speed_mps=0.0, horizon_m=40.0, standstill=True,
-                                     lead_present=True, lead_distance_m=4.5, lead_speed_mps=1.5,
-                                     model_should_stop=False, always_hold=mode == 'always_hold'), tune)
-        self.assertTrue(held.manual_hold)
-        self.assertTrue(held.should_stop)
+    # Confirmed stop signs still hold behind a close or departing lead; AlwaysHoldEnhancedStops
+    # yields to an active departing lead before standstill (StarPilot 7.1.0 lead-priority policy)
+    # and holds once already in standstill manual hold.
+    owner = ForceStop()
+    for tick in range(15):
+      owner.step(stop_frame(tick, speed_mps=8.0, horizon_m=30.0, sign=True), tune)
+    held = owner.step(stop_frame(15, speed_mps=0.0, horizon_m=40.0, standstill=True,
+                                 lead_present=True, lead_distance_m=4.5, lead_speed_mps=1.5,
+                                 model_should_stop=False), tune)
+    self.assertTrue(held.manual_hold)
+    self.assertTrue(held.should_stop)
+
+    owner_ah = ForceStop()
+    for tick in range(15):
+      owner_ah.step(stop_frame(tick, speed_mps=8.0, horizon_m=30.0, always_hold=True), tune)
+    held_ah = owner_ah.step(stop_frame(15, speed_mps=0.0, horizon_m=0.3, standstill=True,
+                                       always_hold=True), tune)
+    self.assertTrue(held_ah.manual_hold)
+    still_held = owner_ah.step(stop_frame(16, speed_mps=0.0, horizon_m=40.0, standstill=True,
+                                          lead_present=True, lead_distance_m=4.5, lead_speed_mps=1.5,
+                                          model_should_stop=False, always_hold=True), tune)
+    self.assertTrue(still_held.manual_hold)
+    self.assertTrue(still_held.should_stop)
 
 
 if __name__ == '__main__':

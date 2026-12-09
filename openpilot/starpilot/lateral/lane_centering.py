@@ -513,6 +513,7 @@ def _closing_velocity_scale(position_error: float, heading_slope: float | None, 
   return clip_scalar(1.0 - closing_dist / max(abs(position_error), CLOSING_MIN_ERR_DENOM_M), 0.0, 1.0)
 
 
+
 def _damp_centering_reinforcement(correction: float, base: float, speed: float, position_error: float) -> float:
   if correction * base <= 0.0:
     return correction
@@ -538,6 +539,7 @@ def _damp_highway_curve_resistance(correction: float, base: float, speed: float,
   curved = clip_scalar((abs(base) - 0.00045) / 0.00035, 0.0, 1.0)
   centered = clip_scalar((0.095 - abs(position_error)) / 0.035, 0.0, 1.0)
   return correction * (1.0 - 0.70 * hwy * curved * centered)
+
 
 
 class LaneCenteringController:
@@ -893,19 +895,22 @@ class LaneCenteringController:
       return candidate
     checked_delay = _finite_number(delay)
     delta = candidate - base
-    allowed = 0. if checked_delay is None else delta
-    if checked_delay is not None:
-      allowed = self._tracking_correction(base, allowed, measured, speed, checked_delay)
-      if self._body is not None:
-        key = (model, base, allowed, measured, speed, checked_delay)
-        if self._last_clearance_verified != key:
-          geom = self._geometry_cache[1][1] if (self._geometry_cache is not None and self._geometry_cache[0] is model) else None
-          edges = self._parsed_edges_for(model, geom)
-          allowed = 0. if edges is None else limit_correction(
-            model, base, allowed, measured, speed, checked_delay, self._body, _edges=edges,
-          )
+    tracked = 0. if checked_delay is None else self._tracking_correction(base, delta, measured, speed, checked_delay)
+    allowed = tracked
+    if checked_delay is not None and self._body is not None:
+      key = (model, base, tracked, measured, speed, checked_delay)
+      if self._last_clearance_verified != key:
+        geom = self._geometry_cache[1][1] if (self._geometry_cache is not None and self._geometry_cache[0] is model) else None
+        edges = self._parsed_edges_for(model, geom)
+        allowed = 0. if edges is None else limit_correction(
+          model, base, tracked, measured, speed, checked_delay, self._body, _edges=edges,
+        )
     if allowed != delta:
-      self._correction *= abs(allowed / delta)
+      if checked_delay is None or not 0. <= checked_delay <= 1. or allowed != tracked:
+        self._correction *= abs(allowed / delta)
+      else:
+        retained = max(0., abs(self._correction) - abs(delta - allowed))
+        self._correction = math.copysign(retained, self._correction)
       # Preserve learned road-crown / model-bias trim across brief curve-entry steering lag
       # (|base - measured|*v^2 > 0.25 m/s^2) while still applying the strict guarded output `allowed`.
       transient_turn_in = (
@@ -1122,7 +1127,8 @@ class LaneCenteringController:
             centered = clip_scalar((0.22 - abs(position_error)) / 0.08, 0.0, 1.0)
             straight = clip_scalar((0.0009 - abs(base)) / 0.0004, 0.0, 1.0)
             target *= 1.0 - self._highway_center_damping * highway * centered * straight
-          target = _damp_centering_reinforcement(target, base, speed, position_error)
+          if self._tracker.side is None:
+            target = _damp_centering_reinforcement(target, base, speed, position_error)
           target = _damp_highway_curve_resistance(target, base, speed, position_error)
           if remaining_frac < 1.0 and target * position_error > 0.0:
             target *= remaining_frac

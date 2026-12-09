@@ -2,10 +2,9 @@ import numpy as np
 from openpilot.starpilot.ui.camera_selection import (selected_camera_stream, WIDE_CAM_MAX_SPEED as WIDE_CAM_MAX_SPEED,
                                                     ROAD_CAM_MIN_SPEED as ROAD_CAM_MIN_SPEED)
 from openpilot.starpilot.ui.raylib import rl
-from openpilot.cereal import log, messaging
+from openpilot.cereal import log
 from opendbc.car.structs import car
 from openpilot.cereal.visionipc import VisionStreamType
-from openpilot.common.hardware.usb import is_chestnut_usb_id
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.mici.onroad import SIDE_PANEL_WIDTH
 from openpilot.selfdrive.ui.mici.onroad.alert_renderer import AlertRenderer
@@ -222,8 +221,6 @@ class BookmarkIcon(Widget):
 
 
 class AugmentedRoadView(CameraView):
-  GNSS_DT = 0.1
-
   def __init__(self, bookmark_callback=None, stream_type: VisionStreamType = VisionStreamType.VISION_STREAM_NARROW_ROAD):
     super().__init__("camerad", stream_type)
     self._bookmark_callback = bookmark_callback
@@ -237,9 +234,6 @@ class AugmentedRoadView(CameraView):
     self._cached_matrix: np.ndarray | None = None
     self._content_rect = rl.Rectangle()
     self._last_click_time = 0.0
-    self._cn0_fast_filter = FirstOrderFilter(0.0, 0.5, self.GNSS_DT, initialized=False)
-    self._cn0_slow_filter = FirstOrderFilter(0.0, 10.0, self.GNSS_DT, initialized=False)
-    self._ublox_sock = None
 
     # Bookmark icon with swipe gesture
     self._bookmark_icon = BookmarkIcon(bookmark_callback)
@@ -307,52 +301,8 @@ class AugmentedRoadView(CameraView):
     """Check if currently swiping left (for scroller to disable)."""
     return self._bookmark_icon.is_swiping_left()
 
-  def _update_gnss_cn0(self) -> None:
-    if self._ublox_sock is None:
-      # own socket so no measurementReport is missed, ubloxd sends several ubloxGnss types per epoch
-      self._ublox_sock = messaging.sub_sock("ubloxGnss")
-    for msg in messaging.drain_sock(self._ublox_sock):
-      if msg.ubloxGnss.which() == "measurementReport":
-        cn0_values = [measurement.cno for measurement in msg.ubloxGnss.measurementReport.measurements if measurement.cno > 0]
-        if cn0_values:
-          mean_cn0 = sum(cn0_values) / len(cn0_values)
-          self._cn0_fast_filter.update(mean_cn0)
-          self._cn0_slow_filter.update(mean_cn0)
-
-  def render_gps_debug_overlay(self, rect: rl.Rectangle) -> None:
-    if not getattr(ui_state, "show_debug_info", False):
-      return
-    self._update_gnss_cn0()
-    gps_service = "gpsLocationExternal"
-    if not ui_state.sm.seen[gps_service] and ui_state.sm.seen["gpsLocation"]:
-      gps_service = "gpsLocation"
-    gps = ui_state.sm[gps_service]
-    chestnut = next((device for device in ui_state.sm["deviceState"].usbState.devices
-                     if is_chestnut_usb_id(device.vendorId, device.productId, include_bootloader=True)), None)
-    usb3_lane = "off"
-    if chestnut is not None and chestnut.speedMbps >= 5000 and str(chestnut.usb3Lane) in ("a", "b"):
-      usb3_lane = str(chestnut.usb3Lane).upper()
-
-    gps_debug_text = (
-      f"GPS sats: {gps.satelliteCount}",
-      f"GPS fix: {gps.hasFix}",
-      f"GPS hacc: {gps.horizontalAccuracy:.1f} m",
-      (f"CN0: {self._cn0_slow_filter.x:.1f} | {self._cn0_fast_filter.x:.1f}"
-       if self._cn0_slow_filter.initialized else "CN0: -- | --"),
-      f"USB3 lane: {usb3_lane}",
-    )
-    font = gui_app.font(FontWeight.SEMI_BOLD)
-    font_size = 26
-    shadow = rl.Color(0, 0, 0, 190)
-    for i, text in enumerate(gps_debug_text):
-      y = rect.y + 10 + i * font_size
-      rl.draw_text_ex(font, text, rl.Vector2(rect.x + 11, y + 1), font_size, 0, shadow)
-      rl.draw_text_ex(font, text, rl.Vector2(rect.x + 10, y), font_size, 0, rl.WHITE)
-
   def _update_state(self):
     super()._update_state()
-    if getattr(ui_state, "show_debug_info", False):
-      self._update_gnss_cn0()
 
   def render_offroad(self, rect: rl.Rectangle) -> None:
     if ui_state.panda_type == log.PandaState.PandaType.unknown:
@@ -449,11 +399,10 @@ class AugmentedRoadView(CameraView):
     # Use self._content_rect for positioning within camera bounds
     if show_navigation:
       self._navigation.render(rl.Rectangle(self._content_rect.x + self._content_rect.width, self.rect.y, PANEL_WIDTH, self.rect.height))
-    self._confidence_ball.set_hidden(show_navigation or (alert_to_render is not None and not not_animating_out))
+    self._confidence_ball.set_visible(not show_navigation and (alert_to_render is None or not_animating_out))
     self._confidence_ball.render(self.rect)
 
     self._bookmark_icon.render(self.rect)
-    self.render_gps_debug_overlay(self.rect)
 
   def close(self):
     self._navigation.close()

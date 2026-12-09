@@ -115,6 +115,8 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     bpi.pending_settings = (None, [])
     bpi.current_inputs_valid = False
     bpi._cached_frame = None
+    bpi._model_packet = None
+    bpi._model_arrays = {}
 
     f0 = bpi.update()
     self.assertTrue(bpi.current_inputs_valid)
@@ -374,8 +376,8 @@ class AviatorControlUpgradesTest(unittest.TestCase):
 
   def test_cd6_force_stop_distance_control_enabled_for_aviator_and_explorer(self):
     from types import SimpleNamespace
-    from openpilot.starpilot.longitudinal.force_stop import vehicle_tune
-    from openpilot.starpilot.longitudinal.force_stop_braking import eligible
+    from openpilot.starpilot.longitudinal.enhanced_stop import vehicle_tune
+    from openpilot.starpilot.longitudinal.enhanced_stop_braking import eligible
 
     for fp_name in ("LINCOLN_AVIATOR_MK2", "FORD_EXPLORER_MK6"):
       tune = vehicle_tune(fp_name)
@@ -481,7 +483,7 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     from types import SimpleNamespace
     from opendbc.car.ford.carcontroller import apply_brake_rate_limit
     from opendbc.car.ford.values import CAR
-    from openpilot.starpilot.longitudinal.force_stop_braking import eligible
+    from openpilot.starpilot.longitudinal.enhanced_stop_braking import eligible
 
     for fp, pcm in (("FORD_F_150_MK14", False), ("TOYOTA_COROLLA_TSS2", False), ("HONDA_CIVIC", True)):
       cp = SimpleNamespace(
@@ -677,7 +679,7 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     from opendbc.car.ford.values import CAR, DBC
     from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
     from openpilot.starpilot.lateral.lane_clearance import interface_dimensions
-    from openpilot.starpilot.longitudinal.force_stop import vehicle_tune
+    from openpilot.starpilot.longitudinal.enhanced_stop import vehicle_tune
 
     fp = {b: {} for b in range(7)}
     fp[0][0x5A] = 8

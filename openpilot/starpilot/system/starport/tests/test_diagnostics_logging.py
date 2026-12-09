@@ -1,8 +1,10 @@
 """On-device Android Auto diagnostics: richer session logs, readable reports and the renderer profile."""
 
 from collections import deque
+import errno
 import io
 import json
+import os
 import socket
 import ssl
 import sys
@@ -460,8 +462,42 @@ def test_log_reads_reject_replaced_symlinks_and_directories(tmp_path, monkeypatc
     compat_report.bundle(logs)
   session.unlink()
   session.mkdir()
+  opened = []
+  original_open = os.open
+
+  def track_open(*args, **kwargs):
+    fd = original_open(*args, **kwargs)
+    opened.append(fd)
+    return fd
+
+  monkeypatch.setattr(compat_report.os, "open", track_open)
   with pytest.raises(OSError):
     compat_report.read_log(session, compat_report.MAX_LOG_BYTES)
+  assert opened
+  for fd in opened:
+    with pytest.raises(OSError) as error:
+      os.fstat(fd)
+    assert error.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize("extra", [b"line", b"long line"])
+def test_log_growth_after_stat_obeys_read_limit(tmp_path, monkeypatch, extra):
+  session = tmp_path / "session-000001-test.jsonl"
+  session.write_bytes(b"old")
+  fstat = compat_report.os.fstat
+
+  def append_after_stat(fd):
+    info = fstat(fd)
+    with session.open("ab") as handle:
+      handle.write(extra)
+    return info
+
+  monkeypatch.setattr(compat_report.os, "fstat", append_after_stat)
+  if len(extra) == 4:
+    assert compat_report.read_log(session, 8) == b"oldline"
+  else:
+    with pytest.raises(OSError, match="exceeds the size limit"):
+      compat_report.read_log(session, 8)
 
 
 def test_log_and_bundle_reads_enforce_size_budgets(tmp_path, monkeypatch):
@@ -610,3 +646,13 @@ def test_focus_change_logs_progress_and_time_since_last_change():
   first, second = events[0][1], events[1][1]
   assert first["frames_sent"] == 12 and first["frames_acked"] == 10 and first["was_focused"] is False
   assert "since_last_s" not in first and second["since_last_s"] >= 0
+
+
+def test_report_shows_certificate_line():
+  events = [{"t": "2026-12-04T13:47:20+00:00", "event": "session_start", "receiver": "usb", "trigger": "manual",
+             "identity": {"installed": True, "sha256": "abcd1234abcd1234", "expires": "2026-12-23", "days_left": 18,
+                          "app_version": "15.8.1"}}]
+  report = compat_report.summarize(events)
+  assert report["certificate"]["sha256"] == "abcd1234abcd1234"
+  assert "Certificate: installed: True; sha256: abcd1234abcd1234; expires: 2026-12-23; days left: 18; app version: 15.8.1" in \
+    compat_report.render_text(report)

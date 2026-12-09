@@ -32,9 +32,9 @@ from opendbc.bluepilot_lateral.core.lateral_curv_ext import PrimaryLateralContro
 from opendbc.bluepilot_lateral.core.values_ext import BP_ANGLE_LIMITS, BP_ANGLE_LIMITS_100HZ
 from opendbc.bluepilot_lateral.core.lateral_angle_ext import LateralAngleExt
 from opendbc.bluepilot_lateral.core.lateral_inputs import lateral_inputs_complete
-from opendbc.bluepilot_lateral.can.fordcan_ext import lat_ctl2_checksum, create_lat_ctl_msg, create_lat_ctl2_msg
+from opendbc.bluepilot_lateral.can.fordcan_ext import BP_LKA_SHADOW_CURVATURE_SCALE, lat_ctl2_checksum, create_lat_ctl_msg, create_lat_ctl2_msg
 from opendbc.car.ford.values import CAR, CarControllerParams, FORD_ANGLE_CARS, FORD_NEXTEER_T3T6_CD6_CARS, FordFlags
-from openpilot.starpilot.car.ford.aol import qualified as qualified_aol
+from opendbc.car.ford.aol import qualified as qualified_aol
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.vehicle_model import calc_slip_factor
 from opendbc.bluepilot_lateral.core.carcontroller_ext import pinion_vehicle_model
@@ -52,6 +52,10 @@ _F32_0_01_KPH_TO_MS = np.float32(0.01 / 3.6)
 if TYPE_CHECKING:
   from openpilot.starpilot.car.ford.starpilot_controller import StarPilotFordController
   from openpilot.starpilot.car.ford.stratosphere_controller import StratosphereController
+
+
+NATIVE_CURVATURE_STEP = .00002
+MAX_SHADOW_CURVATURE_CAN = int(((1 << 15) - 1) * BP_LKA_SHADOW_CURVATURE_SCALE / NATIVE_CURVATURE_STEP)
 
 
 STARTUP_KEYS = ("FordPrefSteerAngleCurvature",)
@@ -245,6 +249,8 @@ class BluePilotInputs:
     self.cp = cp
     self.controller_choice = FordController.STARPILOT
     self.current_inputs_valid = False
+    self._model_packet = None
+    self._model_arrays: dict[str, list[float]] = {}
     self.auto_learn_enabled = False
     self.lane_centering_enabled = False
     self.lane_center_offset_m = 0.0
@@ -427,15 +433,22 @@ class BluePilotInputs:
                     len(md.laneLines) >= 3 and len(md.laneLineProbs) >= 3 and len(md.laneLineStds) >= 3)
     self.current_inputs_valid = bool(li.valid and self.sm.all_checks(["modelV2", "vehicleParameters"]))
     if li.valid:
-      li.pathYawRate = list(md.orientationRate.z)
-      li.pathX = list(md.position.x)
-      li.pathY = list(md.position.y)
-      li.laneLineLeftX = list(md.laneLines[1].x)
-      li.laneLineLeftY = list(md.laneLines[1].y)
-      li.laneLineRightX = list(md.laneLines[2].x)
-      li.laneLineRightY = list(md.laneLines[2].y)
-      li.laneLineProbs = list(md.laneLineProbs)
-      li.laneLineStds = list(md.laneLineStds)
+      if md is not self._model_packet:
+        left, right = md.laneLines[1], md.laneLines[2]
+        self._model_arrays = {
+          "pathYawRate": list(md.orientationRate.z),
+          "pathX": list(md.position.x),
+          "pathY": list(md.position.y),
+          "laneLineLeftX": list(left.x),
+          "laneLineLeftY": list(left.y),
+          "laneLineRightX": list(right.x),
+          "laneLineRightY": list(right.y),
+          "laneLineProbs": list(md.laneLineProbs),
+          "laneLineStds": list(md.laneLineStds),
+        }
+        self._model_packet = md
+      for name, values in self._model_arrays.items():
+        setattr(li, name, values.copy())
       li.laneChangeState = int(md.meta.laneChangeState.raw)
       li.laneChangeDirection = int(md.meta.laneChangeDirection.raw)
       li.steerRatio = vp.steerRatio
@@ -568,7 +581,7 @@ class FordBluePilotController(BluePilotLateral):
     if li is not self._cached_li_ref:
       self._cached_li_ref = li
       self._cached_li_complete = bool(li.valid and lateral_inputs_complete(li))
-    self.starpilot_frame_valid = bool(self._cached_li_complete and getattr(self.inputs_source, "current_inputs_valid", False))
+    self.starpilot_frame_valid = bool(selected and self._cached_li_complete and getattr(self.inputs_source, "current_inputs_valid", False))
     active = super().update(frame_inputs, frame)
     if (not self.starpilot_selected and self._bp_angle_autotuner is not None and
         self._bp_angle_autotuner.enabled and self.curv.primary_lateral_control == PrimaryLateralControl.angle):
@@ -667,6 +680,14 @@ class FordBluePilotController(BluePilotLateral):
       lane_error_m=lane_error_m,
     )
 
+  def _shadow_outside_native_range(self):
+    if not self.measured_seen or self.measured_speed <= 10_000:
+      return False
+    error = 150 if self.native_pinion_model is not None else round(CarControllerParams.CURVATURE_ERROR / NATIVE_CURVATURE_STEP)
+    # Panda allows the six-sample curvature window plus the configured error and one CAN unit.
+    limit = MAX_SHADOW_CURVATURE_CAN + error + 1
+    return min(self.measured_history) > limit or max(self.measured_history) < -limit
+
   def step_lateral(self, CC, CS, actuators, apply_curvature_last):
     if self._is_cd6:
       slippery = int(getattr(CS, "chassis_drive_mode", 0)) in FORD_SLIPPERY_MODES
@@ -692,7 +713,10 @@ class FordBluePilotController(BluePilotLateral):
     if self.starpilot_selected:
       angle = cast("StratosphereController | StarPilotFordController", self.angle)
       angle._pinion_cs_fault = self._pinion_cs_fault
-      if not self.starpilot_frame_valid or not angle.inputs_valid(CS, actuators):
+      shadow_unavailable = (self.CP.flags & FordFlags.CANFD and self.curv.primary_lateral_control == PrimaryLateralControl.angle and
+                            self._shadow_outside_native_range())
+      if shadow_unavailable or not self.starpilot_frame_valid or not angle.inputs_valid(CS, actuators):
+        # Send a neutral steering frame without changing the driver's AOL request.
         CC = structs.CarControl.new_message(latActive=False)
       angle.native_curvature_bounds = None
       if self.measured_seen and CS.out.vEgoRaw > 10.:

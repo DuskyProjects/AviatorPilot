@@ -9,6 +9,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
 from opendbc.car.ford.values import FORD_EV_CARS
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
+from opendbc.car.gm.values import NO_ACC_BOLT_CAR, bolt_pedal_regen_gear, is_bolt_pedal_profile
 from openpilot.starpilot.longitudinal.lead_takeoff_preferences import MAX_ACCEL as TAKEOFF_ACCEL_MAX
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -39,8 +40,8 @@ from openpilot.starpilot.longitudinal.throttle_gate import ModelThrottleGate
 from openpilot.starpilot.longitudinal.ioniq6_start import eligible as ioniq6_long_eligible
 from openpilot.starpilot.longitudinal.lane_change_gap import LaneChangeGap, project as project_lane_gap
 from openpilot.starpilot.longitudinal.experimental_release import ConditionalHandoff, ExperimentalRelease, project as project_release
-from openpilot.starpilot.longitudinal.force_stop import StopPlan
-from openpilot.starpilot.longitudinal.force_stop_braking import distance_target, eligible as distance_braking_eligible, kona_eligible
+from openpilot.starpilot.longitudinal.enhanced_stop import StopPlan
+from openpilot.starpilot.longitudinal.enhanced_stop_braking import distance_target, eligible as distance_braking_eligible, kona_eligible, model_approach_target
 from openpilot.starpilot.longitudinal.follow_jerk import FollowJerk
 from openpilot.starpilot.longitudinal.highlander_cruise import owner_for as highlander_cruise_owner
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
@@ -173,6 +174,7 @@ class LongitudinalPlanner:
     self.plan_drive_id = 0
     self.throttle_gate = ModelThrottleGate()
     self.ioniq6_throttle_gate_enabled = ioniq6_long_eligible(CP)
+    self.bolt_regen_preview = CP.carFingerprint in NO_ACC_BOLT_CAR and is_bolt_pedal_profile(CP)
     self.force_stop_distance_braking = distance_braking_eligible(CP)
     self.kona_distance_handoff = self.force_stop_distance_braking and kona_eligible(CP)
     self.distance_handoff_only = (self.force_stop_distance_braking and
@@ -191,6 +193,7 @@ class LongitudinalPlanner:
     self.previous_manual_cruise_kph: float | None = None
     self.manual_cruise_step_until_ns = 0
     self.output_a_target = init_a
+    self.extra_boost_mps2 = 0.
     self.output_should_stop = False
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
@@ -254,6 +257,7 @@ class LongitudinalPlanner:
       # and releasing full ACCEL_MAX (2.0 m/s^2) as 2nd gear engages (~13.5 mph).
       ford_launch_cap = float(np.interp(max(0.0, v_ego), [0.0, 2.5, 4.5, 6.2], [1.45, 1.75, 1.95, ACCEL_MAX]))
       accel_ceiling = min(accel_ceiling, ford_launch_cap)
+    cruise_takeoff_max = accel_ceiling
     if self.max_accel_override is not None:
       accel_ceiling = min(accel_ceiling, self.max_accel_override)
     sample_now_ns = self.clock_ns() if now_ns is None else now_ns
@@ -378,7 +382,7 @@ class LongitudinalPlanner:
     stopped_gap_trim_m = personality_stopped_gap_trim_m(
       sm['selfdriveState'].personality, radar_unavailable=radar_unavailable,
       extra_stopped_gap_m=extra_stopped_gap_m, follow_seconds=selected_follow)
-    mpc_accel_max = accel_ceiling if acceleration_cap is None else min(accel_ceiling, acceleration_cap)
+    mpc_accel_max = cruise_takeoff_max if acceleration_cap is None else min(cruise_takeoff_max, acceleration_cap)
     self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality,
                     follow_seconds=selected_follow,
                     acceleration_max=mpc_accel_max, faster_takeoffs=faster_takeoffs,
@@ -508,6 +512,8 @@ class LongitudinalPlanner:
     if coast_plan is not None and coast_plan.brake_floor is not None and not sm['controlsState'].forceDecel:
       global_floor = coast_plan.brake_floor
       cruise_profile = None
+    if sm['controlsState'].forceDecel:
+      global_floor = min(global_floor, A_FORCE_DECEL_MIN)
     if preap_acceleration_cap is not None:
       selected_acceleration = (preap_acceleration_cap if selected_acceleration is None else
                                min(selected_acceleration, preap_acceleration_cap))
@@ -606,7 +612,7 @@ class LongitudinalPlanner:
                                      ease_slc_braking=v_cruise == ceiling.effective_mps and not relevant_lead, speed_step=speed_step,
                                      downhill_error=downhill_error, gentle_settle=gentle_settle,
                                      predicted_speed=predicted_speed,
-                                     takeoff_max=accel_ceiling, takeoff_bp=ford_takeoff_bp)
+                                     takeoff_max=cruise_takeoff_max, takeoff_bp=ford_takeoff_bp)
     if self.button_cruise is not None:
       button_target = self.button_cruise.sample(
         sm, now_ns=sample_now_ns, drive_id=drive_id, target_speed=v_cruise,
@@ -699,7 +705,10 @@ class LongitudinalPlanner:
                    not (converge or traffic_mode is True) or self.personality_boost_scale == 0.0),
       scale=self.personality_boost_scale, converge=converge,
       follow_seconds=float(self.mpc.params[0, 4]) if converge else None,
-      uncapped=ceiling.effective_mps is None and navigation_target is None)
+      uncapped=ceiling.effective_mps is None and navigation_target is None,
+      slc_limited=ceiling.effective_mps is not None and navigation_target is None)
+    extra_boost_model = encouraged_model
+    personality_model = output_a_target_e2e
     if boost_blocked or relaxed or traffic_mode is True or self.personality_boost_scale == 0.0:
       self.personality_accel_boost.reset()
     else:
@@ -715,13 +724,31 @@ class LongitudinalPlanner:
     else:
       output_a_target_e2e = max(manual_model, encouraged_model)
 
+    # Start using regen while the model still has room in its slowing trajectory.
+    if (self.bolt_regen_preview and e2e_active and profile_eligible and not reset_state and
+        not self.force_stop_plan.forcing and not self.force_stop_plan.approach_distance_m and
+        not (self.fcw or sm['controlsState'].forceDecel or output_should_stop_e2e or output_should_stop_mpc or cruise_should_stop) and
+        bolt_pedal_regen_gear(self.CP, cs.gearShifter) and cs.canValid and
+        not (cs.canTimeout or cs.standstill or cs.gasPressed or cs.brakePressed or cs.regenBraking) and
+        math.isfinite(v_ego) and v_ego >= 8. and -1.7 < personality_model <= -.45 and
+        all(fresh_service(sm, service, drive_id, sample_now_ns) for service in ('carState', 'modelV2'))):
+      speeds = sm['modelV2'].velocity.x
+      if len(speeds) == ModelConstants.IDX_N:
+        preview_index = 18  # 3.2 seconds
+        initial_speed, preview_speed, terminal_speed = speeds[0], speeds[preview_index], speeds[-1]
+        if abs(initial_speed - v_ego) < 2. and 0. <= terminal_speed <= .35 * v_ego and terminal_speed < preview_speed < initial_speed:
+          preview_accel = (preview_speed - initial_speed) / ModelConstants.T_IDXS[preview_index]
+          regen_target = max(-1.7, personality_model - .4, a_prev - .7 * self.dt, preview_accel)
+          output_a_target_e2e = min(output_a_target_e2e, regen_target)
+
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
     if (self.force_stop_distance_braking and self.force_stop_plan.forcing and self.force_stop_plan.obstacle_m is not None and
         (not self.distance_handoff_only or self.force_stop_plan.should_stop)):
       use_existing_brake = not self.ioniq6_throttle_gate_enabled and str(self.CP.carFingerprint) != 'HYUNDAI_IONIQ_5_PE'
       stop_target = distance_target(max(0.0, v_ego), sm['carState'].aEgo, self.force_stop_plan.obstacle_m, action_t,
-                                    existing_brake=use_existing_brake)
+                                    existing_brake=use_existing_brake,
+                                    approach_decel=self.force_stop_plan.sign_approach_decel)
       if self.distance_handoff_only and not self.fcw:
         # At creeping speeds (< 2.5 m/s) with ample room ahead, soften distance_target's 1/remaining spike,
         # but never cap braking weaker than the kinematic deceleration required to reach 0.0 mph at the stop bar.
@@ -734,6 +761,13 @@ class LongitudinalPlanner:
         if stop_target > -2.4 or v_ego < 2.5:
           slew = 2.0 if (obs_m > 2.5 and stop_target > -2.4) else 4.0
           stop_target = max(stop_target, min(a_prev, 0.0) - slew * self.dt)
+      if (self.force_stop_plan.model_approach_age_s is not None and sm['selfdriveState'].experimentalMode and
+          not sm['controlsState'].forceDecel and not self.fcw and
+          not output_should_stop_mpc and not output_should_stop_e2e and output_a_target_e2e < 0. and not relevant_lead and
+          not sm['radarState'].leadTwo.present):
+        stop_target = model_approach_target(stop_target, a_prev, v_ego, sm['carState'].aEgo,
+                                            self.force_stop_plan.obstacle_m, action_t,
+                                            self.force_stop_plan.model_approach_age_s, self.dt)
       candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
       # Universal radar queue pull-up: when slowly closing right behind a vision+radar confirmed
@@ -776,6 +810,8 @@ class LongitudinalPlanner:
 
     mpc_source = self.mpc.source
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
+    extra_boost_ceiling = min(extra_boost_model, output_a_target)
+    without_extra_boost = max(manual_model, personality_model)
     # A curve candidate alone cannot own driver feedback. Lead/e2e braking and
     # an equal or lower SLC ceiling retain their own attribution.
     self.last_curve_ceiling_applied = (curve.effective_mps is not None and self.a_cruise < output_a_target_mpc and
@@ -864,6 +900,10 @@ class LongitudinalPlanner:
       output_a_target = min(output_a_target, max(0., a_prev) + J_CRUISE_VALS[0] * self.dt)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, 0. if downhill_error is not None else accel_ceiling)
 
+    self.extra_boost_mps2 = 0.
+    if (converge and traffic_mode is False and not boost_blocked and not self.output_should_stop and self.output_a_target > 0.):
+      self.extra_boost_mps2 = max(0., min(self.output_a_target, extra_boost_ceiling) - without_extra_boost)
+
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
   def publish(self, sm, pm):
@@ -904,5 +944,6 @@ class LongitudinalPlanner:
     hold.forceStopEpisodeMonoTime = self.force_stop_plan.episode_ns
     pm.send('longitudinalPlan', plan_send)
     hold.departureAlertKind, hold.departureAlertMonoTime = self.departure_notifications.sample(sm, self.CP, self)
+    hold.extraBoostMps2 = float(self.extra_boost_mps2)
     pm.send('starpilotLongitudinalPlan', companion)
 

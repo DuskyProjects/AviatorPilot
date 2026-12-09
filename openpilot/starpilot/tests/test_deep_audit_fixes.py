@@ -434,7 +434,7 @@ class TestDeepAuditBatchB(unittest.TestCase):
 
 class TestDeepAuditBatchC(unittest.TestCase):
   def test_force_stop_positive_offset_reaches_zero_and_rejects_moving_lead_yield(self):
-    from openpilot.starpilot.longitudinal.force_stop import ForceStop, vehicle_tune
+    from openpilot.starpilot.longitudinal.enhanced_stop import EnhancedStop as ForceStop, vehicle_tune
     from openpilot.starpilot.longitudinal.tests.test_force_stop import frame as stop_frame
 
     # 1. Camry (distance_bias_m = 6.0) / positive offset must count down past 0 so effective reaches 0.0!
@@ -461,7 +461,7 @@ class TestDeepAuditBatchC(unittest.TestCase):
     self.assertTrue(plan2.forcing, "Red-light ForceStop must NEVER yield to a fast moving red-light runner!")
 
   def test_force_stop_braking_existing_brake_never_releases_to_zero_while_moving(self):
-    from openpilot.starpilot.longitudinal.force_stop_braking import distance_target
+    from openpilot.starpilot.longitudinal.enhanced_stop_braking import distance_target
     # Moving at 0.5 m/s while already braking at -1.5 m/s^2 with 0.45 s delay (future_speed <= 0)
     cmd = distance_target(0.5, -1.5, 2.0, 0.45, existing_brake=True)
     self.assertLessEqual(cmd, -0.4)

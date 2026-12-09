@@ -5,12 +5,10 @@ from __future__ import annotations
 import errno
 import ipaddress
 import math
-import os
 import socket
 import ssl
 import threading
 import time
-import traceback
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -26,6 +24,12 @@ from openpilot.starpilot.system.starport.auto_connect import AutoConnectPolicy
 from openpilot.starpilot.system.starport.bootstrap import MODERN_MAJOR, NAMES, BootstrapError, BootstrapTimeout, WirelessBootstrap
 from openpilot.starpilot.system.starport.bugsink_report import PairingAttempt
 from openpilot.starpilot.system.starport.event_log import EventLog
+from openpilot.starpilot.system.starport.supervisor_link import (
+  LINK_CHECK_INTERVAL as LINK_CHECK_INTERVAL, LINK_CHECK_SLOW as LINK_CHECK_SLOW, LinkWatch,
+  NoLease, UsbLease, _where, LOCAL_SOCKET_ERRORS as LOCAL_SOCKET_ERRORS,
+  car_never_answered as car_never_answered, drops_cached_channel,
+  StrayLinkError, _stray_link,
+)
 from openpilot.starpilot.system.starport.frame_source import (DEFAULT_PATH as DEFAULT_FRAME_PATH, FLAG_ASYNC_READBACK, FLAG_NV12,
                                                                   FORMAT_NV12, FrameRequest, frame_brightness)
 from openpilot.starpilot.system.starport.projection_control import DEFAULT_CONTROL_SOCKET, NATIVE_FOCUS
@@ -66,8 +70,6 @@ WIRED_HFP_SETTLE = 1.0       # the car finishes its hands-free setup before it i
 NO_STARPORT_WAIT = 8.0    # a paired device must offer wireless projection within this long
 USB_HANDSHAKE_WAIT = 10.0    # the car connected but sent no AOA START this long -> present as an accessory directly
 USB_CONFIGURE_WAIT = 15.0    # slower receivers need time to enumerate after the AOA switch
-LINK_CHECK_INTERVAL = 1.0    # how often the link watcher asks whether the car's Wi-Fi is still up
-LINK_CHECK_SLOW = 1.0        # a link check slower than this is logged (NetworkManager answers over D-Bus)
 STREAM_STALL_LOG = 1.0       # a streaming loop pass slower than this is logged
 REPORTED_SETTINGS = ("connection", "usb_mode", "view", "encoder", "fps", "bitrate_kbps", "rate_control", "gpu_nv12",
                      "async_readback", "wifi_interface", "dedicated_wifi_interface", "verify_head_unit", "version_status",
@@ -143,55 +145,6 @@ class Cancelled(Exception):
   pass
 
 
-class StrayLinkError(RuntimeError):
-  """The controller holds a link to the car that the kernel lost; every new channel to the car fails with EALREADY."""
-
-
-def _stray_link(error: BaseException) -> bool:
-  return isinstance(error, OSError) and error.errno == errno.EALREADY
-
-
-class NoLease:
-  """Wired sessions use no car Wi-Fi network."""
-  local_ip = None
-
-  def release(self, restore: bool = False) -> None:
-    pass
-
-
-class UsbLease:
-  """The link of a wired session: the USB cable, via the accessory bridge."""
-  local_ip = None
-  lost = "The car's USB connection ended"
-
-  def __init__(self, bridge):
-    self.bridge = bridge
-
-  def still_connected(self) -> bool:
-    return not self.bridge.closed.is_set()
-
-
-def _wifi_dbm(interface: str = "wlan0") -> int | None:
-  """Signal level of the joined network from /proc/net/wireless (a plain file read, never D-Bus)."""
-  try:
-    with open("/proc/net/wireless") as handle:
-      for line in handle:
-        name, _, rest = line.partition(":")
-        if name.strip() == interface:
-          return int(float(rest.split()[2].rstrip(".")))
-  except (OSError, ValueError, IndexError):
-    pass
-  return None
-
-
-LOCAL_SOCKET_ERRORS = (errno.ENOSYS, errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT)
-
-
-def car_never_answered(error: BaseException) -> bool:
-  """False when this device's own Bluetooth stack failed, so the car's cached channel says nothing about the car."""
-  return not (isinstance(error, OSError) and error.errno in LOCAL_SOCKET_ERRORS)
-
-
 ADOPT_INTERVAL = 20.0         # how often housekeeping looks for a paired car that was never chosen
 
 
@@ -201,68 +154,6 @@ def choose_only_car(devices: list[dict]) -> tuple[dict | None, list[dict]]:
   Reads the cached BlueZ service list, so it never pages a device. Two candidates are never guessed between."""
   candidates = [device for device in devices if device.get("paired") and device.get("starport")]
   return (candidates[0] if len(candidates) == 1 else None), candidates
-
-
-def drops_cached_channel(stage: str, error: BaseException) -> bool:
-  """Forget the cached RFCOMM channel only when the car answered nothing there for a reason about the channel.
-
-  A sleeping car (page timeout, host down) or this comma's own busy Bluetooth says nothing about which channel is right."""
-  if stage not in ("rfcomm", "wifi_start") or not car_never_answered(error):
-    return False
-  return not reachability.keeps_cached_channel(reachability.classify(stage, type(error).__name__, str(error)))
-
-
-def _where(error: BaseException, depth: int = 4) -> list[str]:
-  """The innermost frames of a failure, so a bare exception still says which call raised it."""
-  frames = traceback.extract_tb(error.__traceback__)[-depth:]
-  return [f"{os.path.basename(frame.filename)}:{frame.lineno} {frame.name}" for frame in frames]
-
-
-class LinkWatch:
-  """Checks the lease off the streaming thread.
-
-  NetworkManager can take seconds to answer over D-Bus (a 5 s timeout ended three Toyota sessions on
-  2026-10-08 before the car granted focus). A slow or failed check must neither stall video nor end the
-  session; only a definite "not connected" does. The socket itself still fails fast on a real loss.
-  """
-
-  def __init__(self, lease, log: Callable[..., None], interval: float = LINK_CHECK_INTERVAL):
-    self.lease, self.log, self.interval = lease, log, interval
-    self.lost = ""
-    self.wifi_dbm: int | None = None
-    self._stop = threading.Event()
-    self._thread = threading.Thread(target=self._run, name="aa_link_watch", daemon=True)
-
-  def start(self) -> LinkWatch:
-    self._thread.start()
-    return self
-
-  def stop(self) -> None:
-    self._stop.set()  # a check stuck in D-Bus finishes on its own timeout; nothing waits for it
-
-  def _run(self) -> None:
-    check = getattr(self.lease, "still_connected", None)
-    wireless = not isinstance(self.lease, (NoLease, UsbLease))
-    while not self._stop.is_set():
-      if wireless:
-        self.wifi_dbm = _wifi_dbm(getattr(self.lease, "interface", "wlan0"))
-      if check is not None:
-        started = time.monotonic()
-        try:
-          connected = check()
-        except Exception as error:
-          connected = True  # unknown is not lost
-          self.log("link_check_failed", error=str(error) or type(error).__name__, kind=type(error).__name__,
-                   ms=round((time.monotonic() - started) * 1000), where=_where(error))
-        else:
-          spent = time.monotonic() - started
-          if spent > LINK_CHECK_SLOW:
-            self.log("link_check_slow", ms=round(spent * 1000), connected=connected)
-        if not connected and not self._stop.is_set():
-          self.lost = getattr(self.lease, "lost", "Lost the car's Wi-Fi network")
-          self.log("link_lost", reason=self.lost, wifi_dbm=self.wifi_dbm)
-          return
-      self._stop.wait(self.interval)
 
 
 class Supervisor:
@@ -457,7 +348,7 @@ class Supervisor:
     self.log("usb_phone_selected", enabled=bool(enabled))
 
   def set_head_unit_experiments(self, enabled: bool) -> None:
-    """The master switch for car and dongle fixes; off gives the standard connection to every car from the next session."""
+    """Enable or disable opt-in car and dongle fixes for future sessions."""
     with self._lock:
       self.config["head_unit_experiments"] = bool(enabled)
       identity_store.save_config(self.config)
@@ -1500,7 +1391,8 @@ class Supervisor:
              settings={key: self.config.get(key) for key in REPORTED_SETTINGS},
              # What the owner chose, so a report can tell a built-in unit from a dongle and say which profile applied.
              setup={"type": {"wired": "usb", "headunitpad": "app", "openheadunit": "app"}.get(connection) or self.car_type(),
-                    "profile": profile, "profile_source": profile_source})
+                    "profile": profile, "profile_source": profile_source},
+             identity=identity_store.identity_summary())
     self._flush_reset_note()   # a handshake reset made while nothing was running
     lease = self._lease() if wireless else NoLease()
     attempt = 0
@@ -2111,10 +2003,13 @@ class Supervisor:
     tuning = car_profiles.tuning(config)
     session.max_window = tuning["max_window"]
     session.phone_frames = tuning["phone_frames"]
+    session.phone_focus = tuning["phone_focus"]
     session.allow_hevc = bool(config["allow_hevc"])
     session.keyframe_test = bool(config["keyframe_test"])
     session.tall_hevc = bool(config["tall_hevc"])
     session.unacked_video = bool(config["unacked_video"])
+    if tuning["ack_timeout_s"] and self._unofficial_dongle():
+      session.ack_timeout = tuning["ack_timeout_s"]
     if tuning["phone_services"]:
       session.phone_services = True
       session.phone_address = self._adapter_address()
@@ -2128,6 +2023,7 @@ class Supervisor:
     self._stage("negotiating")
     self._fix_context = None
     session.on_discovered = self._choose_fixes
+    session.own_address = self._adapter_address
     if config["connection"] == "wired" and config["wired_handsfree"]:
       session.connect_handsfree = self._wired_handsfree
     session.touch_units = dict(config.get("touch_units_cache", {}))
@@ -2409,7 +2305,8 @@ class Supervisor:
         stats = {**session.stats(), **audio_stats, "fps": round(len(window) / 5.0, 1), "encode_ms": round(encoder.last_encode_ms, 1),
                  "encode_peak_ms": round(encode_peak, 1), "encoder_recoveries": len(recoveries),
                  "frame_age_p95_ms": round(ordered[int(len(ordered) * 0.95) - 1] * 1000) if ordered else None,
-                 "uptime_s": round(now - started), "frames_from_view": source.frames, "wifi_dbm": watch.wifi_dbm}
+                 "uptime_s": round(now - started), "frames_from_view": source.frames, "wifi_dbm": watch.wifi_dbm,
+                 "wifi_signal": watch.wifi_signal}
         self._set(stats=stats)
         if int(now - started) % 30 == 0:
           picture = {"frame_bytes_avg": sizes["bytes"] // sizes["frames"] if sizes["frames"] else None,

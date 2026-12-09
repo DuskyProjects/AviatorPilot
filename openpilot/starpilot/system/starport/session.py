@@ -717,9 +717,12 @@ class ProjectionSession(Session):
   ACK_GRACE_TIMEOUT = 8.0
   ACK_DRAIN_SECONDS = 0.1  # before calling an ACK late, read what already arrived, for at most this long
   MAX_WINDOW = 2
+  ack_timeout = ACK_TIMEOUT  # longer for unofficial dongles, which relay acks from the car
   nav = None
   grace_frame: float | None = None  # send time of the frame whose late ack is being waited out
   grace_focus_lost = False
+  phone_focus = False  # stop video on focus loss and ask for the screen back on touch (unofficial dongle profile)
+  focus_reclaimed = False
 
   # Replaced by the supervisor: whether the comma's other Wi-Fi joined or roamed in the last few seconds.
   radio_change: Callable[..., bool] = staticmethod(lambda: False)
@@ -769,6 +772,7 @@ class ProjectionSession(Session):
     self.phone_services = False  # open the car-data and Bluetooth channels like a phone (adapter profile)
     self.phone_frames = False  # send picture NAL units only (adapter profile)
     self.phone_address = ""  # this comma's Bluetooth address, for the pairing request
+    self.own_address: Callable[[], str] | None = None
     self.sensor_channel: int | None = None
     self.sensor_events: dict[int, int] = {}
     self.bluetooth_channel: int | None = None
@@ -943,6 +947,8 @@ class ProjectionSession(Session):
       elif action == "unacked_video":
         self.unacked_video = done = True
       elif action == "request_bt_pairing":
+        if not self.phone_address and self.own_address is not None:
+          self.phone_address = self.own_address()
         if self.bluetooth_channel is not None and self.phone_address:
           bluetooth = next((ch for ch in self.channels if ch.get("id") == self.bluetooth_channel), {})
           self._send_pairing_request((bluetooth.get("bluetooth") or {}).get("pairing_methods") or [])
@@ -1047,6 +1053,11 @@ class ProjectionSession(Session):
         self.input_events += 1
         mapped = []
         disposition = "no_mapper" if self.touch is None else "unfocused" if not self.focused else "no_touch_event"
+        if not self.focused and self.phone_focus and self.media_started and not self.focus_reclaimed:
+          # The car shows Android Auto again without granting focus
+          self.focus_reclaimed = True
+          self.event("focus_reclaim", after_s=round(time.monotonic() - self.focus_changed_at, 1) if self.focus_changed_at else None)
+          self.request_projection()
         if self.touch is not None and self.focused:
           try:
             calibrating = self.touch.calibrating
@@ -1054,7 +1065,7 @@ class ProjectionSession(Session):
             if calibrating and not self.touch.calibrating:
               units = self.touch.calibrated
               self.event("touch_setup_done", channel=channel, units=units, key=self.touch.key)
-              if self.on_touch_units is not None:
+              if self.on_touch_units is not None and units is not None:
                 self.on_touch_units(self.touch.key, units)
               mapped = [TouchEvent("setup", 0.0, 1.0)]  # setup done: show the confirmation
             self.touch_events.extend(mapped)
@@ -1120,6 +1131,10 @@ class ProjectionSession(Session):
       self.grace_focus_lost = True  # the car gave up on the stalled video: reconnect rather than wait unfocused
     if was_focused and not self.focused and self.touch is not None:
       self.touch_events.extend(self.touch.reset())
+    if was_focused and not self.focused and self.phone_focus and self.mode is not None:
+      self.focus_reclaimed = False
+      self.send(self.mode.channel, AV_STOP_INDICATION)
+      self.event("video_stopped", session=self.session_id)
     if self.focused and not was_focused:
       assert self.mode is not None
       if self.media_started:
@@ -1205,7 +1220,7 @@ class ProjectionSession(Session):
     return self.focused and self.unacked < self.window
 
   def _ack_overdue(self, now: float) -> bool:
-    return bool(self.focused and self.pending and now - self.pending[0] > self.ACK_TIMEOUT)
+    return bool(self.focused and self.pending and now - self.pending[0] > self.ack_timeout)
 
   def check_progress(self, now: float | None = None) -> None:
     measured = now is None
@@ -1252,14 +1267,14 @@ class ProjectionSession(Session):
     return now
 
   def _wait_out_radio_change(self, now: float) -> None:
-    """The oldest frame is past ACK_TIMEOUT: give up, unless the comma's other Wi-Fi just changed networks."""
+    """The oldest frame is past ack_timeout: give up, unless the comma's other Wi-Fi just changed networks."""
     oldest = self.pending[0]
     if self.grace_frame != oldest:
       if not self.radio_change():
         if not self.acked and not self.video_confirmed:
           self.event("video_never_acknowledged", frames_sent=self.frames_sent,
                      last_rx_ms=round((time.monotonic() - self.last_rx) * 1000))
-        raise TimeoutError(f"Video acknowledgement older than {self.ACK_TIMEOUT:.1f} s")
+        raise TimeoutError(f"Video acknowledgement older than {self.ack_timeout:.1f} s")
       self.grace_frame = oldest
       self.event("ack_grace", after_ms=round((now - oldest) * 1000))
       self.radio_stalled()

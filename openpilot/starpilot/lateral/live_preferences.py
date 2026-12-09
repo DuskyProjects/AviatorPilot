@@ -25,8 +25,9 @@ class SteeringPreferences:
 class LiveSteeringPreferences:
   INTERVAL = 1.0
 
-  def __init__(self, params, *, fingerprint: str = ""):
+  def __init__(self, params, cp=None, *, fingerprint: str = ""):
     self.params = params
+    self.cp = cp
     self._fingerprint = str(fingerprint or "")
     self.current = self._read()
     self._stop = threading.Event()
@@ -40,7 +41,7 @@ class LiveSteeringPreferences:
     safe_mode = bool(not safe_ok or safe_raw not in (None, b"0"))
     auto_ok = bool(not safe_mode and off_ok and off_raw in (None, b"0"))
     return SteeringPreferences(
-      read_gain(self.params),
+      read_gain(self.params, self.cp),
       lane_centering,
       read_saved(self.params),
       lane_strength_raw=raw_str if raw_ok else None,

@@ -342,16 +342,16 @@ class TestWave2MultiVehicle(unittest.TestCase):
     from opendbc.car.honda.values import CAR as HONDA_CAR
     from openpilot.common.params import Params
     from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
-    from openpilot.starpilot.longitudinal.force_stop import ForceStop, MODEL_APPROACH_DECEL, StopPlan, vehicle_tune
-    from openpilot.starpilot.longitudinal.force_stop_braking import STOP_RESERVE_M
-    from openpilot.starpilot.longitudinal.force_stop_runtime import ForceStopRuntime
+    from openpilot.starpilot.longitudinal.enhanced_stop import EnhancedStop as ForceStop, MODEL_APPROACH_DECEL, StopPlan, vehicle_tune
+    from openpilot.starpilot.longitudinal.enhanced_stop_braking import STOP_RESERVE_M
+    from openpilot.starpilot.longitudinal.enhanced_stop_runtime import EnhancedStopRuntime as ForceStopRuntime
     from openpilot.starpilot.longitudinal.tests.test_force_stop import BASE, frame as stop_frame
     from openpilot.starpilot.longitudinal.tests.test_force_stop_runtime import DRIVE, Frame as RuntimeFrame
 
     # 1. Smooth handoff on Ford uses camera-to-bumper stop_reserve_m (2.3 m = 1.8 m hood + 0.5 m line)
     #    with fixed-world odometry countdown (NOT moving_preview reset) so a hesitating E2E stop-sign
     #    horizon never pushes the committed stop line back out.
-    from openpilot.starpilot.longitudinal.force_stop import SMOOTH_HANDOFF_BUMPER_BACKOFF_M, SMOOTH_HANDOFF_RESERVE_M
+    from openpilot.starpilot.longitudinal.enhanced_stop import SMOOTH_HANDOFF_BUMPER_BACKOFF_M, SMOOTH_HANDOFF_RESERVE_M
     ford_tune = vehicle_tune(str(FORD_CAR.LINCOLN_AVIATOR_MK2))
     self.assertTrue(ford_tune.distance_handoff and ford_tune.smooth_handoff)
     self.assertAlmostEqual(ford_tune.handoff_m, 4.5)

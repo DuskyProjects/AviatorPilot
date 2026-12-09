@@ -597,7 +597,7 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     from opendbc.car.ford.carcontroller import CarController as FordCarController
     from opendbc.car.ford.interface import CarInterface as FordInterface
     from opendbc.car.ford.values import CAR as FORD_CAR, DBC as FORD_DBC, FORD_ANGLE_CARS, FORD_EV_CARS
-    from openpilot.starpilot.longitudinal.force_stop import vehicle_tune
+    from openpilot.starpilot.longitudinal.enhanced_stop import vehicle_tune
 
     fp = gen_empty_fingerprint()
     captured = {}
