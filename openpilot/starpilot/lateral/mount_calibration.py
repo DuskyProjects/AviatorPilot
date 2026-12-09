@@ -60,9 +60,9 @@ MAX_CAMERA_Y_OFFSET_M = 0.12  # +-12 cm (~4.7 in)
 RAW_LANE_MID_MAX_M = 0.30
 MIN_LANE_WIDTH_M = 2.90
 MAX_LANE_WIDTH_M = 4.20
-CAMERA_Y_MIN_INTERVAL_S = 2.00  # 0.5 Hz max so 40-80 samples span multiple minutes/roads, not one 20 s stretch
-CAMERA_Y_WARMUP_SAMPLES = 40
-CAMERA_Y_FULL_SAMPLES = 80
+CAMERA_Y_MIN_INTERVAL_S = 1.50  # 0.67 Hz max so 25-50 samples span multiple roads without starving engaged drivers
+CAMERA_Y_WARMUP_SAMPLES = 25
+CAMERA_Y_FULL_SAMPLES = 50
 CAMERA_Y_MAX_IQR_M = 0.18       # allow normal human lane spread while rejecting erratic weaving
 CAMERA_Y_MIN_SIGN_FRAC = 0.80   # require >= 80% same-sign consistency for non-zero mount offsets
 CAMERA_Y_MAX_HEADING_DRIFT_M = 0.15  # require parallel travel in lane (|mid(10m) - mid(0m)| <= 15 cm)
@@ -312,9 +312,33 @@ class MountGeometryLearner:
           self._dx_buf.append(float(v))
     cam_y_buf = raw.get('cam_y_buf')
     if isinstance(cam_y_buf, list):
-      for v in cam_y_buf[-CAMERA_Y_WARMUP_SAMPLES:]:
-        if _finite(v) and abs(float(v)) <= RAW_LANE_MID_MAX_M:
-          self._cam_y_buf.append(float(v))
+      valid_cam = [float(v) for v in cam_y_buf if _finite(v) and abs(float(v)) <= RAW_LANE_MID_MAX_M]
+      for v in valid_cam[-CAMERA_Y_WARMUP_SAMPLES:]:
+        self._cam_y_buf.append(v)
+      # If an existing persisted warmup buffer already meets the consistency gate (e.g. saved under a
+      # higher warmup threshold with camera_y_offset_m still 0.0), promote immediately.
+      if ((self._geometry.camera_y_samples < CAMERA_Y_WARMUP_SAMPLES or self._geometry.camera_y_offset_m == 0.0)
+          and len(valid_cam) >= CAMERA_Y_WARMUP_SAMPLES):
+        ordered = sorted(valid_cam)
+        q1 = ordered[len(ordered) // 4]
+        q3 = ordered[(3 * len(ordered)) // 4]
+        med = float(statistics.median(ordered))
+        same_sign_ok = True
+        if abs(med) >= 0.04:
+          same_cnt = sum(1 for v in ordered if (v > 0.0 if med > 0.0 else v < 0.0))
+          same_sign_ok = (same_cnt / len(ordered)) >= CAMERA_Y_MIN_SIGN_FRAC
+        if (q3 - q1) <= CAMERA_Y_MAX_IQR_M and same_sign_ok:
+          g = self._geometry
+          self._geometry = MountGeometry(
+            version=g.version, fingerprint=g.fingerprint, vin=g.vin,
+            calib_pitch_rad=g.calib_pitch_rad, calib_yaw_rad=g.calib_yaw_rad,
+            radar_to_camera_m=g.radar_to_camera_m, radar_to_camera_samples=g.radar_to_camera_samples,
+            radar_y_offset_m=g.radar_y_offset_m, radar_yaw_rad=g.radar_yaw_rad,
+            radar_align_samples=g.radar_align_samples,
+            camera_y_offset_m=_clip(med, -MAX_CAMERA_Y_OFFSET_M, MAX_CAMERA_Y_OFFSET_M),
+            camera_y_samples=len(valid_cam),
+          )
+          self._dirty = True
 
   @property
   def geometry(self) -> MountGeometry:

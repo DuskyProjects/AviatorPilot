@@ -36,6 +36,7 @@ LANE_PINGPONG_AMP_M = 0.10     # >= 10 cm alternating excursion past center
 LANE_PINGPONG_WINDOW_S = 14.0
 LANE_PINGPONG_MIN_REVERSALS = 4
 LANE_PINGPONG_MIN_SPACING_S = 0.50
+LANE_PINGPONG_MIN_DWELL_S = 0.20  # reject 1-2 frame 10 cm freeway line-jitter blips
 LANE_PINGPONG_STEP_DOWN = -0.075  # -5%
 LANE_DROPOUT_GRACE_S = 1.5
 LANE_DRIFT_ERR_M = 0.15
@@ -108,6 +109,8 @@ class UniversalLaneStrengthAutoTuner:
     self._persist_inflight: bool = False
 
     self._osc_side: int = 0
+    self._osc_pending_side: int = 0
+    self._osc_pending_s: float = 0.0
     self._osc_last_flip_t: float = -1e9
     self._osc_reversals: deque[float] = deque(maxlen=16)
     self._dropout_s: float = 0.0
@@ -139,6 +142,8 @@ class UniversalLaneStrengthAutoTuner:
 
   def _clear_detectors(self) -> None:
     self._osc_side = 0
+    self._osc_pending_side = 0
+    self._osc_pending_s = 0.0
     self._osc_reversals.clear()
     self._dropout_s = 0.0
     self._drift_side = 0
@@ -223,6 +228,8 @@ class UniversalLaneStrengthAutoTuner:
 
       if lane_error_m is None or not math.isfinite(lane_error_m):
         self._dropout_s += dt
+        self._osc_pending_side = 0
+        self._osc_pending_s = 0.0
         self._drift_s = 0.0
         self._drift_side = 0
         while self._osc_reversals and (self._t - self._osc_reversals[0]) > LANE_PINGPONG_WINDOW_S:
@@ -235,16 +242,25 @@ class UniversalLaneStrengthAutoTuner:
       self._dropout_s = 0.0
       if abs(lane_error_m) >= LANE_PINGPONG_AMP_M:
         side = 1 if lane_error_m > 0.0 else -1
-        if (self._osc_side != 0 and side != self._osc_side
-            and (self._t - self._osc_last_flip_t) >= LANE_PINGPONG_MIN_SPACING_S):
-          self._osc_reversals.append(self._t)
-          self._osc_last_flip_t = self._t
-          self._osc_side = side
-          self._drift_s = 0.0
-          self._drift_side = 0
-        elif self._osc_side == 0:
-          self._osc_side = side
-          self._osc_last_flip_t = self._t
+        if self._osc_pending_side == side:
+          self._osc_pending_s += dt
+        else:
+          self._osc_pending_side = side
+          self._osc_pending_s = dt
+        if self._osc_pending_s >= LANE_PINGPONG_MIN_DWELL_S:
+          if (self._osc_side != 0 and side != self._osc_side
+              and (self._t - self._osc_last_flip_t) >= LANE_PINGPONG_MIN_SPACING_S):
+            self._osc_reversals.append(self._t)
+            self._osc_last_flip_t = self._t
+            self._osc_side = side
+            self._drift_s = 0.0
+            self._drift_side = 0
+          elif self._osc_side == 0:
+            self._osc_side = side
+            self._osc_last_flip_t = self._t
+      else:
+        self._osc_pending_side = 0
+        self._osc_pending_s = 0.0
 
       while self._osc_reversals and (self._t - self._osc_reversals[0]) > LANE_PINGPONG_WINDOW_S:
         self._osc_reversals.popleft()

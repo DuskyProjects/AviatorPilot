@@ -717,6 +717,26 @@ class AviatorAutoTuneTest(unittest.TestCase):
     )
     self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 1.0)
 
+  def test_route2e_seg21_brief_10cm_jitter_never_triggers_lane_pingpong(self):
+    """Route 2e Seg 21: brief 0.10 s 11 cm lane-line jitter blips must not drop LaneCenteringStrength."""
+    tuner = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.50})
+    for i in range(400):  # 20 s @ 20 Hz
+      phase = i % 50
+      if phase in (10, 11):
+        err = +0.11  # 0.10 s (2 frames) brief jitter spike
+      elif 20 <= phase <= 35:
+        err = -0.18  # steady right bias
+      else:
+        err = -0.06
+      tuner.observe(
+        dt=0.05, lat_active=True, v_ego=30.8, a_ego=0.0, kappa_cmd=0.0001, measured_curvature=0.0001,
+        lateral_delay_s=0.35, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=err,
+      )
+    self.assertEqual(tuner.get_targets()[KEY_LANE_STRENGTH], 1.50)
+
 
 if __name__ == "__main__":
   unittest.main()

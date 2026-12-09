@@ -108,7 +108,7 @@ PINGPONG_MIN_SPEED = 11.5
 PINGPONG_MAX_BASE_CURV = 0.00035
 PINGPONG_CLEAR_CURV = 0.00042
 PINGPONG_INSTANT_CLEAR_CURV = 0.00095
-PINGPONG_BASE_DC_TAU_S = 4.5
+PINGPONG_BASE_DC_TAU_S = 2.8
 PINGPONG_CURVE_CLEAR_S = 0.35
 PINGPONG_SINGLE_LINE_GRACE_S = 1.5
 PINGPONG_ERR_THRESH_M = 0.08
@@ -773,7 +773,8 @@ class LaneCenteringController:
     # (Route 2d Seg 45) have abs_base_dc ~ 0 and must keep the ping-pong damper armed!
     instant_curve = (
       abs(base) > 0.0025
-      or (abs(base) > PINGPONG_INSTANT_CLEAR_CURV and abs_base_dc > 0.00030 and (base * self._pingpong_base_dc) > 0.0)
+      or (abs(base) * speed * speed > 0.75)
+      or (abs(base) > PINGPONG_INSTANT_CLEAR_CURV and abs_base_dc > 0.00035 and (base * self._pingpong_base_dc) > 0.0)
     )
     if abs_base_dc > PINGPONG_CLEAR_CURV or instant_curve or speed < PINGPONG_MIN_SPEED:
       self._pingpong_curve_s += dt
@@ -786,14 +787,19 @@ class LaneCenteringController:
     ac_err = position_error - self._pingpong_dc
     if abs_base_dc <= PINGPONG_MAX_BASE_CURV and not instant_curve and abs(ac_err) >= PINGPONG_ERR_THRESH_M:
       side = 1 if ac_err > 0.0 else -1
-      if (self._pingpong_side != 0 and side != self._pingpong_side
-          and (self._position_clock - self._pingpong_last_flip_t) >= PINGPONG_MIN_SPACING_S):
-        self._pingpong_reversals.append(self._position_clock)
-        self._pingpong_last_flip_t = self._position_clock
-        self._pingpong_side = side
-      elif self._pingpong_side == 0:
-        self._pingpong_side = side
-        self._pingpong_last_flip_t = self._position_clock
+      # Reject one-sided road-crown breathing where the car recovers partway toward center
+      # without meaningfully crossing onto the opposite side (-2 cm suburban -> +4 cm at 60+ mph;
+      # Route 2e Seg 25: +19 cm -> +7.5 cm right or +2.6 cm blip must not trip highway ping-pong).
+      min_cross = -0.02 + 0.06 * clip_scalar((speed - 22.0) / 4.0, 0.0, 1.0)
+      if side * position_error >= min_cross:
+        if (self._pingpong_side != 0 and side != self._pingpong_side
+            and (self._position_clock - self._pingpong_last_flip_t) >= PINGPONG_MIN_SPACING_S):
+          self._pingpong_reversals.append(self._position_clock)
+          self._pingpong_last_flip_t = self._position_clock
+          self._pingpong_side = side
+        elif self._pingpong_side == 0:
+          self._pingpong_side = side
+          self._pingpong_last_flip_t = self._position_clock
     while self._pingpong_reversals and (self._position_clock - self._pingpong_reversals[0]) > PINGPONG_WINDOW_S:
       self._pingpong_reversals.popleft()
     n_rev = len(self._pingpong_reversals)
@@ -1062,6 +1068,8 @@ class LaneCenteringController:
     measured = _finite_number(observation.measured_curvature)
     delay = _finite_number(observation.lateral_delay_s)
     closing_release = False
+    position_error_now: float | None = None
+    remaining_frac_now = 1.0
     if measured is not None and delay is not None:
       spacing = (self._tracker.width * .5 if self._tracker.side is None and self._tracker.width is not None
                  else self._tracker.spacing)
@@ -1071,8 +1079,10 @@ class LaneCenteringController:
         if near is not None:
           bound = min(MAX_OFFSET, max(0., spacing - MIN_CENTER_TO_LINE))
           position_error = near + clip_scalar(offset, -bound, bound)
+          position_error_now = position_error
           heading_slope = _path_heading_slope(self._tracker.path, near_x, speed)
           remaining_frac = _closing_velocity_scale(position_error, heading_slope, speed, delay)
+          remaining_frac_now = remaining_frac
           indices = (1, 2) if self._tracker.side is None else (self._tracker.side + 1,)
           line_std = max(float(observation.model.laneLineStds[i]) for i in indices)
           acquire_error = max(CENTER_ERROR_DEADBAND, min(POSITION_ACQUIRE_ERROR, 2. * line_std))
@@ -1100,7 +1110,8 @@ class LaneCenteringController:
           track_err_limit = (POSITION_TRACKING_ERROR +
                              (POSITION_TRACKING_ERROR_HWY - POSITION_TRACKING_ERROR) *
                              clip_scalar((speed - 22.0) / 8.0, 0.0, 1.0))
-          if (hunt <= 0.2 and remaining_frac >= CLOSING_TRIM_PAUSE_FRAC and
+          dc_crown_stuck = (abs(self._pingpong_dc) > CENTER_ERROR_DEADBAND and error * self._pingpong_dc > 0.0)
+          if ((hunt <= 0.2 or dc_crown_stuck) and remaining_frac >= CLOSING_TRIM_PAUSE_FRAC and
               self._position_age >= POSITION_ACQUIRE_SECONDS and tracking_error is not None and
               (error * tracking_error <= 0. or abs(tracking_error) <= track_err_limit)):
             limit = MAX_CORRECTION * speed * speed
@@ -1117,7 +1128,10 @@ class LaneCenteringController:
             target *= remaining_frac
           if hunt > 0.0:
             target *= 1.0 - PINGPONG_MAX_ATTEN * hunt
-            self._position_trim *= math.exp(-dt * PINGPONG_TRIM_BLEED_RATE * hunt)
+            # Only bleed DC _position_trim on genuine centered ping-pong; preserve steady crown trim
+            # while the vehicle's DC average remains displaced outside the deadband on the same side.
+            if not (abs(self._pingpong_dc) > CENTER_ERROR_DEADBAND and self._position_trim * self._pingpong_dc > 0.0):
+              self._position_trim *= math.exp(-dt * PINGPONG_TRIM_BLEED_RATE * hunt)
           target = clip_scalar(target + self._position_trim / speed / speed, -corr_ceiling, corr_ceiling)
           closing_release = (
             remaining_frac < CLOSING_RELEASE_FRAC
@@ -1143,7 +1157,22 @@ class LaneCenteringController:
         )
         if not transient_turn_in:
           trim_bound = self._tracking_correction(base, target, measured, speed, delay, damp_recovery=False)
-          self._position_trim = clip_scalar(self._position_trim, -abs(trim_bound) * speed * speed, abs(trim_bound) * speed * speed)
+          trim_bound_acc = abs(trim_bound) * speed * speed
+          # While still displaced > deadband on the same side (Route 2e Seg 18: +11..24 cm right on
+          # a crowned freeway), relax _position_trim smoothly instead of instantaneously zeroing the
+          # learned crown integrator on a single 50 ms frame where limit_tracking momentarily pauses;
+          # once centered (<= deadband) or on the opposite side, clip immediately to zero overshoot.
+          still_displaced_same_side = (
+            position_error_now is not None
+            and abs(position_error_now) > CENTER_ERROR_DEADBAND
+            and position_error_now * self._position_trim > 0.0
+            and remaining_frac_now >= 0.50
+          )
+          if still_displaced_same_side and abs(self._position_trim) > trim_bound_acc:
+            relaxed = max(trim_bound_acc, abs(self._position_trim) * math.exp(-dt / 1.5))
+            self._position_trim = math.copysign(relaxed, self._position_trim)
+          else:
+            self._position_trim = clip_scalar(self._position_trim, -trim_bound_acc, trim_bound_acc)
       target = allowed
     else:
       self._position_trim = 0.

@@ -207,6 +207,7 @@ LANE_PINGPONG_AMP_M = 0.10         # >= 10 cm alternating excursion past lane ce
 LANE_PINGPONG_WINDOW_S = 14.0      # 4 half-cycles at 0.20 Hz (5 s period) take ~10 s
 LANE_PINGPONG_MIN_REVERSALS = 4    # >= 4 alternating left/right swings in 14 s
 LANE_PINGPONG_MIN_SPACING_S = 0.50
+LANE_PINGPONG_MIN_DWELL_S = 0.20   # reject 1-2 frame 10 cm freeway line-jitter blips (Route 2e Seg 21)
 LANE_PINGPONG_STEP_DOWN = -0.075   # -5% on Galaxy Lane Centering Strength
 LANE_DROPOUT_GRACE_S = 1.5         # hold reversal history across brief dashed-line dropouts
 LANE_DRIFT_ERR_M = 0.15            # persistent >= 15 cm off-center on one side
@@ -327,6 +328,8 @@ class AviatorAngleAutoTuner:
 
     # Lateral lane-position ping-pong & drift tracker (LaneCenteringStrength)
     self._lane_osc_side: int = 0
+    self._lane_osc_pending_side: int = 0
+    self._lane_osc_pending_s: float = 0.0
     self._lane_osc_last_flip_t: float = -1e9
     self._lane_osc_reversals: deque[float] = deque(maxlen=16)
     self._lane_dropout_s: float = 0.0
@@ -377,6 +380,8 @@ class AviatorAngleAutoTuner:
         self._osc_meas_dc = 0.0
         self._lane_osc_reversals.clear()
         self._lane_osc_side = 0
+        self._lane_osc_pending_side = 0
+        self._lane_osc_pending_s = 0.0
         self._lane_dropout_s = 0.0
         self._lane_drift_side = 0
         self._lane_drift_s = 0.0
@@ -477,6 +482,8 @@ class AviatorAngleAutoTuner:
       self._osc_cmd_dc = 0.0
       self._osc_meas_dc = 0.0
       self._lane_osc_side = 0
+      self._lane_osc_pending_side = 0
+      self._lane_osc_pending_s = 0.0
       self._lane_osc_reversals.clear()
       self._lane_dropout_s = 0.0
       self._lane_drift_side = 0
@@ -686,6 +693,8 @@ class AviatorAngleAutoTuner:
         self._osc_cmd_dc = 0.0
         self._osc_meas_dc = 0.0
         self._lane_osc_side = 0
+        self._lane_osc_pending_side = 0
+        self._lane_osc_pending_s = 0.0
         self._lane_osc_reversals.clear()
         self._lane_dropout_s = 0.0
         self._lane_drift_side = 0
@@ -706,6 +715,8 @@ class AviatorAngleAutoTuner:
       elif lane_regime_ok:
         # Hold oscillation history across brief dashed/faded lane-line dropouts.
         self._lane_dropout_s += dt
+        self._lane_osc_pending_side = 0
+        self._lane_osc_pending_s = 0.0
         self._lane_drift_s = 0.0
         self._lane_drift_side = 0
         while self._lane_osc_reversals and (self._t - self._lane_osc_reversals[0]) > LANE_PINGPONG_WINDOW_S:
@@ -716,6 +727,8 @@ class AviatorAngleAutoTuner:
       else:
         self._lane_dropout_s = 0.0
         self._lane_osc_side = 0
+        self._lane_osc_pending_side = 0
+        self._lane_osc_pending_s = 0.0
         self._lane_osc_reversals.clear()
         self._lane_drift_side = 0
         self._lane_drift_s = 0.0
@@ -829,16 +842,25 @@ class AviatorAngleAutoTuner:
 
     if abs(lane_error_m) >= LANE_PINGPONG_AMP_M:
       side = 1 if lane_error_m > 0.0 else -1
-      if (self._lane_osc_side != 0 and side != self._lane_osc_side
-          and (self._t - self._lane_osc_last_flip_t) >= LANE_PINGPONG_MIN_SPACING_S):
-        self._lane_osc_reversals.append(self._t)
-        self._lane_osc_last_flip_t = self._t
-        self._lane_osc_side = side
-        self._lane_drift_s = 0.0
-        self._lane_drift_side = 0
-      elif self._lane_osc_side == 0:
-        self._lane_osc_side = side
-        self._lane_osc_last_flip_t = self._t
+      if self._lane_osc_pending_side == side:
+        self._lane_osc_pending_s += dt
+      else:
+        self._lane_osc_pending_side = side
+        self._lane_osc_pending_s = dt
+      if self._lane_osc_pending_s >= LANE_PINGPONG_MIN_DWELL_S:
+        if (self._lane_osc_side != 0 and side != self._lane_osc_side
+            and (self._t - self._lane_osc_last_flip_t) >= LANE_PINGPONG_MIN_SPACING_S):
+          self._lane_osc_reversals.append(self._t)
+          self._lane_osc_last_flip_t = self._t
+          self._lane_osc_side = side
+          self._lane_drift_s = 0.0
+          self._lane_drift_side = 0
+        elif self._lane_osc_side == 0:
+          self._lane_osc_side = side
+          self._lane_osc_last_flip_t = self._t
+    else:
+      self._lane_osc_pending_side = 0
+      self._lane_osc_pending_s = 0.0
 
     while self._lane_osc_reversals and (self._t - self._lane_osc_reversals[0]) > LANE_PINGPONG_WINDOW_S:
       self._lane_osc_reversals.popleft()

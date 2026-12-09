@@ -396,6 +396,25 @@ class TestMountCalibration(unittest.TestCase):
       )
     self.assertAlmostEqual(learner_w.geometry.effective_camera_y_offset_m, 0.0, places=5)
 
+  def test_restored_warmup_buffer_promotes_immediately_above_warmup(self):
+    # Reproduces Route 2e mount_geometry.json (39 clean negative samples saved under older warmup=40):
+    # restoring with warmup=25 immediately promotes the consistent buffer without throwing away real samples.
+    import json
+    payload = {
+      'version': 1,
+      'fingerprint': 'LINCOLN_AVIATOR_MK2',
+      'vin': '5LM5J7XCXLGL23388',
+      'camera_y_offset_m': 0.0,
+      'camera_y_samples': 39,
+      'cam_y_buf': [-0.24 + 0.06 * ((i % 4) - 1.5) / 1.5 for i in range(39)],
+    }
+    self.path.write_text(json.dumps(payload), encoding='utf-8')
+    learner = MountGeometryLearner(fingerprint='LINCOLN_AVIATOR_MK2', vin='5LM5J7XCXLGL23388',
+                                   path=self.path, async_save=False)
+    self.assertEqual(learner.geometry.camera_y_samples, 39)
+    self.assertAlmostEqual(learner.geometry.camera_y_offset_m, -0.12, places=3)
+    self.assertLess(learner.geometry.effective_camera_y_offset_m, -0.06)
+
 
 if __name__ == '__main__':
   unittest.main()

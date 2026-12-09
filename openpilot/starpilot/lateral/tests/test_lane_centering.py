@@ -1896,3 +1896,35 @@ class TestUniversalCurbGuard(unittest.TestCase):
     self.assertEqual(r_enc.reason, "qualified")
     self.assertLess(r_enc.correction, -0.00045)  # strong leftward pull away from double-white back to lane center
     self.assertAlmostEqual(r_ctr.correction, 0.0, places=6)  # zero false push toward double-yellow when centered
+
+  def test_route2e_freeway_right_crown_no_false_hunt_and_preserves_trim(self):
+    """Route 2e Seg 18/25 regression: one-sided right-crown breathing never false-triggers hunt or instant-wipes trim."""
+    # 1. Seg 25: 69 mph (+2.5 deg right crown), car breathes between +4 cm and +22 cm RIGHT (pos_err in [-0.22, -0.04])
+    #    without ever crossing center -> hunt MUST stay 0.0 and _position_trim must stay negative (pulling left).
+    ctrl = LaneCenteringController(highway_center_damping=0.45, center_damping_min_speed=13.5)
+    settings = LaneCenteringSettings(enabled=True, e2e_authority=0.35, strength=1.50)
+    for tick in range(360):  # 18 s @ 20 Hz
+      t = tick * 0.05
+      pos_err = -0.14 - 0.09 * math.sin(2.0 * math.pi * 0.22 * t)  # always [-0.23, -0.05] (right of center)
+      m = model(left=-1.80 + pos_err, right=1.80 + pos_err, std=0.06)
+      ctrl.update(observation(
+        m, base_curvature=0.0001, measured_curvature=0.0001, speed_mps=30.8,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.32,
+      ))
+    self.assertEqual(ctrl._pingpong_intensity, 0.0)
+    self.assertLess(ctrl._position_trim, -0.08)
+
+    # 2. Seg 18: after building crown trim on +22 cm right offset, a brief 50 ms frame where limit_tracking pauses
+    #    while car is STILL +20 cm right must relax trim gently instead of instant-zeroing to 0.0!
+    trim_before = ctrl._position_trim
+    xs = np.asarray(XS, dtype=float)
+    m_pause = model(std=0.06)
+    center = -0.20 + 0.005 * xs  # still +20 cm right at x=0, momentarily closing slightly
+    for idx, shift in ((1, -1.80), (2, +1.80)):
+      m_pause.laneLines[idx].y = (center + shift).tolist()
+    m_pause.position.y = (0.0 * xs).tolist()
+    ctrl.update(observation(
+      m_pause, base_curvature=-0.00028, measured_curvature=-0.00040, speed_mps=30.8,
+      settings=settings, model_sample_id=400, elapsed_seconds=0.05, lateral_delay_s=0.32,
+    ))
+    self.assertLess(ctrl._position_trim, trim_before * 0.85)
