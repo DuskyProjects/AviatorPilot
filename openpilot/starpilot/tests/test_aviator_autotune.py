@@ -703,6 +703,20 @@ class AviatorAutoTuneTest(unittest.TestCase):
       )
     self.assertEqual(tuner_blk.get_targets()[KEY_LANE_STRENGTH], 1.50)
 
+  def test_issue14_curved_freeway_never_triggers_straight_oscillation_backoff(self):
+    """Issue #14: gentle freeway curves (road_straight=False) must never drop FordHighSpeedDampening_ang."""
+    tuner = AviatorAngleAutoTuner(is_cd6=False, rack_lpf_tau_s=0.06)
+    _feed(
+      tuner,
+      seconds=16.0,
+      v_ego=29.5,
+      delay_s=0.18,
+      cmd_fn=lambda t: 0.00050 + 0.00014 * math.sin(2.0 * math.pi * 0.25 * t),
+      meas_fn=lambda t: 0.00050 + 0.00022 * math.sin(2.0 * math.pi * 0.25 * (t - 0.55)),
+      road_straight=False,
+    )
+    self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+
 
 if __name__ == "__main__":
   unittest.main()

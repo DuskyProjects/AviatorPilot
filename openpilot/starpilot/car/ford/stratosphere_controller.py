@@ -275,13 +275,30 @@ class FordPlatformModel:
       hi_scale = _interp_1d(v_ego, _GAIN_SPEED_BP, (low_speed_factor, high_speed_factor))
       m_lo_base = ((lo_t_s * v_ego) if v_ego > v_max else _interp_1d(v_ego, v_bp, lo_m_tbl))
       m_hi_base = ((hi_t_s * v_ego) if v_ego > v_max else _interp_1d(v_ego, v_bp, hi_m_tbl))
-      m_lo = m_lo_base * damp_scale
-      m_hi = m_hi_base * hi_scale
       curv_lo = _interp_1d(v_ego, _CD6_CURV_SPEED_BP, _CD6_CURV_LO_VALS)
       curv_hi = _interp_1d(v_ego, _CD6_CURV_SPEED_BP, _CD6_CURV_HI_VALS)
       k_frac = _clip((abs_kappa - curv_lo) / (curv_hi - curv_lo), 0.0, 1.0)
       k_smooth = k_frac * k_frac * (3.0 - 2.0 * k_frac)
-      look_m = m_lo + k_smooth * (m_hi - m_lo)
+      m_phys = m_lo_base + k_smooth * (m_hi_base - m_lo_base)
+      # Decouple straightaway on-center dampening from the physical curve lookahead table via
+      # an exact C1 integral of marginal gain g(k): damp_scale for |k| <= 0.25 /km, ramping
+      # monotonically to 1.0 across 0.25 -> 0.95 /km. Because d(k * eff_damp)/dk == g(k) <= 1.0,
+      # low dampening (e.g. 0.86x, Issue #14) NEVER creates a mid-curve incremental gain spike!
+      k_d0 = 0.00025
+      k_d1 = 0.00095
+      if abs_kappa <= k_d0 or abs(damp_scale - 1.0) <= 1e-9:
+        eff_damp = damp_scale
+      elif abs_kappa < k_d1:
+        dk = abs_kappa - k_d0
+        eff_k = damp_scale * abs_kappa + 0.5 * (1.0 - damp_scale) * (dk * dk) / (k_d1 - k_d0)
+        eff_damp = eff_k / abs_kappa
+      else:
+        eff_k = abs_kappa - 0.5 * (1.0 - damp_scale) * (k_d0 + k_d1)
+        eff_damp = eff_k / abs_kappa
+      eff_hi = 1.0 + k_smooth * (hi_scale - 1.0)
+      look_m = m_phys * eff_damp * eff_hi
+      m_lo = m_lo_base * damp_scale
+      m_hi = m_hi_base * hi_scale
       inv_v = (1.0 / v_ego) if v_ego > 0.5 else 1.0
       return look_m, m_lo * inv_v, m_lo * inv_v, m_hi * inv_v
 

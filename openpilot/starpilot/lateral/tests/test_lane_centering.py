@@ -1874,3 +1874,25 @@ class TestUniversalCurbGuard(unittest.TestCase):
     r_ent = ctrl_t.update(obs_ent)
     ctrl_t.guard_applied(m_bias, 0.0013, r_ent.candidate_curvature, 0.0004, 29.0, 0.35)
     self.assertAlmostEqual(ctrl_t._position_trim, trim_before, delta=0.04)
+
+  def test_issue14_narrow_city_street_truck_asymmetric_double_white_protection(self):
+    """Issue #14 follow-up: narrow 2.40 m city street at 13 mph (5.8 m/s) protects right line when model shies from double-yellow."""
+    ctrl_enc = LaneCenteringController()
+    ctrl_ctr = LaneCenteringController()
+    # Narrow 2.40 m lane: left double-yellow at -1.36 m, right double-white at +1.04 m (truck +16 cm right of center)
+    m_enc = model(left=-1.36, right=1.04)
+    m_enc.laneLineProbs = [0.0, 0.95, 0.95, 0.0]
+    m_enc.laneLineStds = [0.5, 0.08, 0.08, 0.5]
+    # Perfectly centered in the same 2.40 m narrow lane (-1.20 / +1.20): must stay quiet!
+    m_ctr = model(left=-1.20, right=1.20)
+    m_ctr.laneLineProbs = [0.0, 0.95, 0.95, 0.0]
+    m_ctr.laneLineStds = [0.5, 0.08, 0.08, 0.5]
+    settings = LaneCenteringSettings(enabled=True, e2e_authority=0.5)
+    for tick in range(10):
+      r_enc = ctrl_enc.update(observation(m_enc, base_curvature=0.0, measured_curvature=0.0, speed_mps=5.8,
+                                          settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05))
+      r_ctr = ctrl_ctr.update(observation(m_ctr, base_curvature=0.0, measured_curvature=0.0, speed_mps=5.8,
+                                          settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05))
+    self.assertEqual(r_enc.reason, "qualified")
+    self.assertLess(r_enc.correction, -0.00045)  # strong leftward pull away from double-white back to lane center
+    self.assertAlmostEqual(r_ctr.correction, 0.0, places=6)  # zero false push toward double-yellow when centered

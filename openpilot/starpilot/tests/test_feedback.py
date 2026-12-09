@@ -606,6 +606,21 @@ class TestStratosphereFeedback(unittest.TestCase):
       finally:
         mgr.close()
 
+  def test_issue14_long_route_prioritization_samples_mid_route_highway_segments(self):
+    """Issue #14: 70-segment highway drive must sample mid-route anchors right after bookmarks + newest seg."""
+    from unittest import mock
+    from openpilot.starpilot.galaxy.feedback import _prioritize_feedback_segments
+
+    seg_rows = [(i, Path(f"/tmp/route--{i}/rlog.zst"), 1700000000.0 + i * 60.0) for i in range(70)]
+    with mock.patch("openpilot.starpilot.galaxy.feedback._is_preserved_segment", return_value=False):
+      ordered = [num for num, _ in _prioritize_feedback_segments(seg_rows)]
+    self.assertEqual(len(ordered), 70)
+    self.assertEqual(ordered[0], 69)  # newest segment first
+    self.assertEqual(ordered[-1], 0)  # seg 0 last
+    # Top 4 scanned segments must span the route (e.g. 69, ~35, ~52, ~18) instead of 69, 68, 67, 66!
+    self.assertTrue(any(25 <= n <= 45 for n in ordered[:4]), f"Expected mid-route segment in top 4: {ordered[:6]}")
+    self.assertTrue(any(45 < n <= 60 for n in ordered[:4]), f"Expected 3/4-route segment in top 4: {ordered[:6]}")
+
 
 if __name__ == "__main__":
   unittest.main()

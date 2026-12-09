@@ -760,17 +760,21 @@ class AviatorAngleAutoTuner:
         self._observe_gain_bucket(KEY_HIGH_SPEED, cmd_f, measured_curvature, dt)
         return
 
-      # 4. High-speed straightaway / gentle curve regime (FordHighSpeedDampening_ang)
-      if v_d >= HIGH_SPEED_MIN_MPS and abs_cmd <= 0.00065:
-        # Compare measured curvature against FOPDT-aligned cmd_f (L + RACK_LPF_TAU_S) so normal
-        # EPS rack lag never mimics straightaway hunting, while real oscillation still fires.
+      # 4. High-speed straightaway regime (FordHighSpeedDampening_ang)
+      if v_d >= HIGH_SPEED_MIN_MPS and road_straight and abs_cmd <= 0.00050:
+        # Compare measured curvature against FOPDT-aligned cmd_f (L + RACK_LPF_TAU_S) ONLY on true
+        # straightaways (road_straight=True, <=0.50 /km) so gentle freeway curves never false-trigger
+        # straightaway oscillation backoffs (Issue #14).
         self._observe_straight_oscillation(cmd_f, measured_curvature, dt)
         # Keep the full continuous straightaway waveform (no zero-crossing or same-sign chopping)
         # so road-crown DC removal computes exact unbiased AC covariance; restrict gain-ratio
         # learning to genuine straightaways (road_straight=True, <=0.00042 rad/m) so gentle
         # highway sweepers / curve transitions never ratchet straightaway dampening upward.
-        if not damper_active and road_straight and abs_cmd <= 0.00042:
+        if not damper_active and abs_cmd <= 0.00042:
           self._observe_gain_bucket(KEY_HIGH_DAMPENING, cmd_f, measured_curvature, dt)
+      elif not road_straight or abs_cmd > 0.00055:
+        self._osc_reversals.clear()
+        self._osc_side = 0
 
   def _observe_straight_oscillation(self, cmd_d: float, meas: float, dt: float) -> None:
     alpha_dc = 1.0 - math.exp(-dt / OSC_ERR_DC_TAU_S)

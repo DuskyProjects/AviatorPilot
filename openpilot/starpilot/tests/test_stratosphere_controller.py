@@ -859,6 +859,23 @@ class TestStratosphereController(unittest.TestCase):
       max_hwy = max(max_hwy, abs(ff_hwy.last_straight_lead))
     self.assertLess(max_hwy, max_sub * 0.75)
 
+  def test_issue14_low_dampening_smooth_curve_slope_without_midcurve_cliff(self):
+    """Issue #14: low FordHighSpeedDampening_ang (0.86x) must transition smoothly across freeway curves."""
+    for fp in (CAR.FORD_F_150_LIGHTNING_MK1, CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_MUSTANG_MACH_E_MK1):
+      pm = platform_model_for(fp)
+      v = 29.0
+      ks = [i * 0.0001 for i in range(18)]
+      m_nom = [pm.lookahead_m(v, k, dampening_factor=1.00)[0] for k in ks]
+      m_low = [pm.lookahead_m(v, k, dampening_factor=0.86)[0] for k in ks]
+      # Full dampening remains active on dead-straightaways (<= 0.25 /km)
+      self.assertAlmostEqual(m_low[2], m_nom[2] * 0.86, places=4, msg=fp)
+      # Incremental slope d(path_angle)/dk must stay strictly smooth (no +42.8% digital mid-curve cliff!)
+      pas_low = [k * m for k, m in zip(ks, m_low)]
+      max_slope_low = max((pas_low[i + 1] - pas_low[i]) / (ks[i + 1] - ks[i]) for i in range(len(ks) - 1))
+      pas_nom = [k * m for k, m in zip(ks, m_nom)]
+      max_slope_nom = max((pas_nom[i + 1] - pas_nom[i]) / (ks[i + 1] - ks[i]) for i in range(len(ks) - 1))
+      self.assertLessEqual(max_slope_low, max(max_slope_nom, m_nom[-1]) * 1.02, msg=f"Mid-curve gain cliff on {fp}")
+
 
 if __name__ == "__main__":
   unittest.main()

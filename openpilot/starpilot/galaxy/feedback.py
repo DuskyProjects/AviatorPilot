@@ -637,6 +637,23 @@ def _prioritize_feedback_segments(seg_rows: list[tuple[int, Path, float]]) -> li
   preserved.sort(key=lambda item: item[0], reverse=True)
   recent_nonzero.sort(key=lambda item: item[0], reverse=True)
   seg_zero.sort(key=lambda item: item[0])
+  # On long routes (> 8 non-zero segments, e.g. 70-min highway drives ending in a parking lot),
+  # interleave evenly spaced mid-route anchors right after the newest segment so bounded feedback
+  # scans always capture engaged highway telemetry instead of only the final unengaged minutes (Issue #14).
+  if len(recent_nonzero) > 8:
+    n = len(recent_nonzero)
+    anchor_fracs = (0.0, 0.5, 0.25, 0.75, 0.125, 0.375, 0.625, 0.875)
+    picked_idxs: list[int] = []
+    seen_idxs: set[int] = set()
+    for frac in anchor_fracs:
+      idx = min(n - 1, max(0, int(round(frac * (n - 1)))))
+      if idx not in seen_idxs:
+        seen_idxs.add(idx)
+        picked_idxs.append(idx)
+    prioritized_nonzero = [recent_nonzero[i] for i in picked_idxs] + [
+      item for i, item in enumerate(recent_nonzero) if i not in seen_idxs
+    ]
+    return [*preserved, *prioritized_nonzero, *seg_zero]
   return [*preserved, *recent_nonzero, *seg_zero]
 
 
