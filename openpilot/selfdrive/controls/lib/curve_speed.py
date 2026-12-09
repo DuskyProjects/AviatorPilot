@@ -22,7 +22,7 @@ CRUISE_HIGH_CURV_LO = 0.0042
 CRUISE_HIGH_CURV_HI = 0.0060
 CRUISE_HIGH_CURV_MIN_SPEED = 7.0
 CRUISE_SHARP_CURV_START = 0.0075
-CRUISE_SHARP_CURV_LAT_A = 0.95
+CRUISE_SHARP_CURV_LAT_A = 0.62
 STEER_SHORTFALL_MIN_SPEED = 6.5
 STEER_SHORTFALL_MIN_CURV = 0.0020
 STEER_SHORTFALL_MIN_LAT_A = 1.10
@@ -206,7 +206,7 @@ class CurveSpeed:
             v_sharp = math.sqrt(CRUISE_SHARP_CURV_LAT_A / curv)
             if v_ego > v_sharp:
               need = (v_sharp * v_sharp - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
-              best_brake_need = min(best_brake_need, max(-1.10, need))
+              best_brake_need = min(best_brake_need, max(-1.25, need))
       else:
         consec_high_curv = 0
 

@@ -18,6 +18,8 @@ class SingleLineTracker:
   MAX_SOURCE_GAP = 0.15
   WIDTH_MAX_AGE = 5.0
   WIDTH_MAX_DISTANCE = 75.0
+  GORE_MAX_AGE = 12.0
+  GORE_MAX_DISTANCE = 350.0
   MAX_REMEMBERED_WIDTH = 4.0
   MAX_WIDTH_FLARE_STEP = 0.40
   MAX_SINGLE_SPACING = 2.0
@@ -95,24 +97,31 @@ class SingleLineTracker:
         min_w = 2.15 if narrow_ok else 2.6
         samples = (lookahead * 0.25, lookahead * 0.5, lookahead)
         widths = []
+        over_wide = False
         for distance in samples:
           left, right = (self._at(line, distance) for line in lines)
-          if left is None or right is None or not min_w <= right - left <= 4.8:
+          if left is None or right is None or right - left < min_w:
             raise ValueError
+          if right - left > 4.8:
+            over_wide = True
           slope = sum(float(np.interp(distance, x, np.gradient(y, x))) for x, y in valid_lines) * 0.5
           widths.append((right - left) / math.hypot(1.0, slope))
         if not all(math.isfinite(value) for value in widths):
           raise ValueError
         width = sorted(widths)[1]
-        if not min_w <= width <= 4.8:
+        if width < min_w:
           raise ValueError
+        max_age = self.GORE_MAX_AGE if self.gore_anchor else self.WIDTH_MAX_AGE
+        max_dist = self.GORE_MAX_DISTANCE if self.gore_anchor else self.WIDTH_MAX_DISTANCE
         recent_width = (
           self.width is not None
-          and (self.clock - self.width_at) <= self.WIDTH_MAX_AGE
-          and (self.travel - self.width_travel) <= self.WIDTH_MAX_DISTANCE
+          and (self.clock - self.width_at) <= max_age
+          and (self.travel - self.width_travel) <= max_dist
         )
+        if (over_wide or width > 4.8) and not recent_width:
+          raise ValueError
         flare_spread = widths[2] - widths[0]
-        if 2.6 <= width <= self.MAX_REMEMBERED_WIDTH:
+        if not over_wide and 2.6 <= width <= self.MAX_REMEMBERED_WIDTH:
           # Never let a highway exit-ramp / merge-gore widening flare (abrupt step OR gradual divergence
           # along the lookahead, Route 2d Seg 25) overwrite the established normal lane width.
           if not (recent_width and self.width is not None and (
@@ -130,11 +139,11 @@ class SingleLineTracker:
         left_y_s = left[1][shared]
         right_y_s = np.interp(x, *right)
         # Asymmetric highway exit-ramp / gore-flare anchor (LHD + RHD universal, right & left exits):
-        # When both painted lines remain visible as ONE line peels outward into an exit gore (> 0.30 m
-        # wider than established lane width), anchor to the continuing non-flaring line at 0.5 * width
-        # instead of averaging (left + right) * 0.5 into the widening gore.
+        # When both painted lines remain visible as ONE line peels outward into an exit gore (> 0.28 m
+        # wider than established lane width, even past 4.8 m), anchor to the continuing non-flaring line
+        # at 0.5 * width instead of averaging into the gore or dropping out mid-ramp.
         gore_anchor_y = None
-        if recent_width and self.width is not None and (widths[2] > self.width + 0.28 or width > self.width + 0.28):
+        if recent_width and self.width is not None and (over_wide or widths[2] > self.width + 0.28 or width > self.width + 0.28):
           position = self._points(model.position)
           if position is not None:
             pos_la = self._at(position, lookahead)
@@ -157,6 +166,8 @@ class SingleLineTracker:
         if gore_anchor_y is not None:
           self.blocked = False
           return TrackingTarget(y=gore_anchor_y, gore_anchor=True)
+        if over_wide or width > 4.8:
+          raise ValueError
         # Both-line corrections must improve the observed center path too.
         self.path = x, (left_y_s + right_y_s) * 0.5
         self.blocked = False

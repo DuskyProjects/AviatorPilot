@@ -176,7 +176,7 @@ class FordIceRpmShiftGuard:
   MAX_SPEED_MPS = 28.0
   FIRST_GEAR_WOT_CAP = 1.85
   FIRST_GEAR_WOT_MAX_V = 14.5
-  FIRST_GEAR_WOT_RPM = 2550.0
+  FIRST_GEAR_WOT_RPM = 2450.0
 
   def __init__(self) -> None:
     self.reset()

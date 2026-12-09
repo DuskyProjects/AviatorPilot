@@ -596,7 +596,7 @@ class ExactFopdtInverseFF:
     dead_ff = 0.0
     pole_ff = 0.0
     k_curve = 0.0
-    if not lane_change and yaw_rates is not None and len(yaw_rates) >= 8:
+    if yaw_rates is not None and len(yaw_rates) >= 8:
       t0 = cfg.preview_t0_s
       hwy_boost = _interp_1d(v_ego, (21.0, 28.0), (0.0, 0.02))
       l_res = _clip(l_plant - cfg.mpc_compensated_delay_s + hwy_boost, 0.02, 0.18)
@@ -612,20 +612,25 @@ class ExactFopdtInverseFF:
       k_hi = _interp_model_yaw_rate(t_hi, yaw_rates) * inv_v
       dk_dt = (k_hi - k_lo) / max(t_hi - t_lo, 1e-3)
 
+      # During lane changes, reject spatial horizon preview whenever it opposes the lane-change
+      # delta (kappa_ref - k_now), so S-curve horizon unwind never fights entry/exit; temporal
+      # rack-pole lead in step 3 handles curved lane-change dynamics instead.
+      lc_horizon_opposes = lane_change and ((k_adv - k_now) * (float(kappa_ref) - k_now) <= 0.0)
+
       # Speed-scheduled dead-time shift + rack-pole cancellation:
       # crisp turn-in on low-speed city corners (<= 29 mph), progressive taper across 29-54 mph so
       # 40 mph local roads avoid 0.30-0.45 Hz overgain, and smooth zero-overshoot highway turn-in.
       dead_scale = _interp_1d(v_ego, (13.0, 24.0), (m.inv_deadtime_scale, m.inv_deadtime_scale_hwy))
       entry_scale = _interp_1d(v_ego, (13.0, 24.0), (m.inv_entry_scale, m.inv_entry_scale_hwy))
       exit_scale = _interp_1d(v_ego, (13.0, 24.0), (m.inv_exit_scale, m.inv_exit_scale_hwy))
-      dead_raw = (k_adv - k_now) * dead_scale
+      dead_raw = 0.0 if lc_horizon_opposes else (k_adv - k_now) * dead_scale
       # Asymmetric entry vs exit shaping on rack-pole cancellation: explicitly detect curve unwind
       # (k_now != 0 returning toward 0) before the entry check so exiting a curve near k_adv ~ 0
       # never falsely triggers full entry_scale and kicks opposite into the curb (Issues #9 & #10).
       unwinding = abs(k_now) >= 0.0004 and (k_now * dk_dt < 0.0)
       entering = (not unwinding) and ((k_adv * dk_dt > 0.0) or (abs(k_now) < 0.0004 and abs(k_adv) > abs(k_now)))
       pole_scale = entry_scale if entering else exit_scale
-      pole_raw = tau_plant * dk_dt * pole_scale
+      pole_raw = 0.0 if lc_horizon_opposes else tau_plant * dk_dt * pole_scale
       # Exit dead-time attenuation matches pole exit shaping for clean apex-to-straight transition
       if not entering:
         dead_raw *= (exit_scale / max(entry_scale, 1e-3))
@@ -695,8 +700,8 @@ class ExactFopdtInverseFF:
       scale_ff = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
       # Taper ONLY inward/growing FF near EPS limits while keeping unwinding FF (straightening out of a
       # curve or settling a curved lane change) active so CD6 never suffers 0.36 s unwind lag/overshoot.
-      if not unwinding:
-        in_scale = _clip(float(inward_ff_scale), 0.0, 1.0) if math.isfinite(inward_ff_scale) else 1.0
+      in_scale = _clip(float(inward_ff_scale), 0.0, 1.0) if math.isfinite(inward_ff_scale) else 1.0
+      if (not unwinding) or (lane_change and float(kappa_ref) * raw_ff > 0.0):
         scale_ff *= in_scale
       raw_ff *= scale_ff
       dead_ff = dead_raw * scale_ff
@@ -706,6 +711,9 @@ class ExactFopdtInverseFF:
     lpf_tau = _interp_1d(v_ego, (16.0, 24.0), (m.inv_lpf_city_s, m.inv_lpf_hwy_s))
     alpha_ff = self.dt / (max(lpf_tau, 1e-3) + self.dt)
     self._ff_lpf += alpha_ff * (raw_ff - self._ff_lpf)
+    # Never leak a decaying inward LPF tail into an EPS-saturated direction (inward_ff_scale == 0.0).
+    if math.isfinite(inward_ff_scale) and inward_ff_scale <= 0.0 and float(kappa_ref) * self._ff_lpf > 0.0:
+      self._ff_lpf = 0.0
     if abs(self._ff_lpf) < 1e-7 and raw_ff == 0.0:
       self._ff_lpf = 0.0
 
@@ -722,19 +730,20 @@ class ExactFopdtInverseFF:
     if lane_change:
       # Exact temporal rack-pole lead during lane changes: cancels CD6/PSCM steering lag on BOTH
       # lane-change initiation (df_dt into target lane) AND counter-steer settle (df_dt returning),
-      # eliminating sluggish curved lane changes and opposite-side overshoot.
+      # fading smoothly whenever agreeing spatial horizon FF is already active.
       lc_unwinding = abs(kappa_ref) >= 0.0004 and (kappa_ref * df_dt < 0.0)
       scale_lc = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
       if not lc_unwinding:
         in_scale = _clip(float(inward_ff_scale), 0.0, 1.0) if math.isfinite(inward_ff_scale) else 1.0
         scale_lc *= in_scale
+      ff_act = _clip(abs(self._ff_lpf) / 0.00015, 0.0, 1.0)
       lc_cap = min(m.inv_max_abs_kappa, m.inv_max_lat_accel / max(v_ego * v_ego, 1.0))
-      lead_bonus = _clip(tau_plant * 0.80 * df_dt, -lc_cap, lc_cap) * scale_lc
+      lead_bonus = _clip(tau_plant * 0.80 * df_dt, -lc_cap, lc_cap) * scale_lc * (1.0 - ff_act)
       straight_out = float(kappa_ref) + lead_bonus
-      self.last_dead_ff = 0.0
-      self.last_pole_ff = lead_bonus
+      self.last_dead_ff = dead_ff
+      self.last_pole_ff = pole_ff + lead_bonus
       self.last_total_ff = lead_bonus + self._ff_lpf
-      self.last_straight_lead = lead_bonus
+      self.last_straight_lead = 0.0
       return straight_out + self._ff_lpf
 
     # Net derivative lead = speed-scheduled straightaway lead + anti-hunt phase-margin boost.

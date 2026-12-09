@@ -441,6 +441,16 @@ class TestAviatorNextGenControl(unittest.TestCase):
       ng.condition_command(cmd, v, yr, 0.40, bypass=False, lane_centering_enabled=True)
     self.assertEqual(ng.last_hunt_intensity, 0.0)
 
+    # One-sided crosswind/crown gusts (command pulses -0.00055..-0.00018, never crossing zero):
+    # damper must stay strictly 0.0 so gust/crown recovery is never attenuated!
+    damper = AviatorPingPongDamper(dt=0.01)
+    for step in range(2000):
+      t = step * 0.01
+      cmd = -0.00036 + 0.00018 * math.sin(2.0 * math.pi * 0.22 * t)
+      out = damper.update(cmd, 29.5, road_kappa_max=0.00010, enabled=True)
+      self.assertEqual(out, cmd)
+    self.assertEqual(damper.hunt_intensity, 0.0)
+
 
 if __name__ == "__main__":
   unittest.main()

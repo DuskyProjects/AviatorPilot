@@ -1964,7 +1964,7 @@ class TestUniversalCurbGuard(unittest.TestCase):
       ))
     assert res is not None
     self.assertLess(res.correction, -MAX_CORRECTION)
-    self.assertGreaterEqual(res.correction, -0.0024 - 1e-9)
+    self.assertGreaterEqual(res.correction, -0.0036 - 1e-9)
 
     # 2. Road-edge side-hold memory anchors to true painted lane center (not drifted car offset!):
     #    car is drifted -30 cm left (lines at -1.45 / +2.05, right edge at +2.35 -> true lane-center
@@ -1982,6 +1982,63 @@ class TestUniversalCurbGuard(unittest.TestCase):
       ))
     self.assertEqual(ctrl_e._edge_side, 1)
     self.assertAlmostEqual(ctrl_e._edge_spacing, 2.05, delta=0.06)
+
+  def test_disturbance_estimator_wide_gore_anchor_and_low_speed_single_line_escape(self):
+    # 1. Steady road-crown / crosswind disturbance estimator: car rides parallel to straight lane
+    #    (+25 cm right, lines at -2.05/+1.55) while steering -0.00040/m left to hold against a right
+    #    crown/crosswind -> _disturbance_accel learns +0.35 m/s^2 and prevents limit_tracking from
+    #    falsely zeroing leftward centering correction!
+    ctrl_d = LaneCenteringController()
+    settings = LaneCenteringSettings(enabled=True, e2e_authority=0.35, strength=1.50)
+    res_d = None
+    for tick in range(80):  # 4.0 s @ 20 Hz with realistic 1 mm camera ripple around +25 cm right
+      rip = 0.002 * math.sin(0.5 * tick)
+      m_d = model(left=-2.05 + rip, right=1.55 + rip, prob=0.95, std=0.06)
+      res_d = ctrl_d.update(observation(
+        m_d, base_curvature=0.0, measured_curvature=-0.00040, speed_mps=30.0,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    assert res_d is not None
+    self.assertGreater(ctrl_d._disturbance_accel, 0.25)
+    self.assertLess(res_d.correction, -0.00015)
+
+    # 2. Long (> 150 m) and wide (> 4.8 m) freeway exit-ramp gore anchor holds continuing left line
+    #    without expiring after 75 m or dropping LaneCentering when the right exit line flares past 4.8 m!
+    ctrl_g = LaneCenteringController()
+    for tick in range(12):
+      ctrl_g.update(observation(
+        model(left=-1.80, right=1.80, prob=0.95, std=0.06),
+        base_curvature=0.0, measured_curvature=0.0, speed_mps=30.0,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.30,
+      ))
+    self.assertAlmostEqual(ctrl_g._tracker.width, 3.60, places=2)
+    res_g = None
+    for tick in range(12, 132):  # 6.0 s * 30 m/s = 180 m (> 75 m normal width expiry!)
+      # Right line flares to +3.60 m (total width 5.40 m > 4.80 m!) while left line stays at -1.80 m
+      res_g = ctrl_g.update(observation(
+        model(left=-1.80, right=3.60, prob=0.95, std=0.06),
+        base_curvature=0.0, measured_curvature=0.0, speed_mps=30.0,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.30,
+      ))
+    assert res_g is not None
+    self.assertTrue(ctrl_g._tracker.gore_anchor)
+    self.assertEqual(res_g.reason, "qualified")
+    self.assertAlmostEqual(res_g.correction, 0.0, delta=1e-4)
+
+    # 3. Low-speed (< 33.5 mph) single-line visible-line escape: crowding left line (-0.98 m) at 19 mph
+    #    with generous verified right road-edge clearance (+2.75 m) opens single-line authority above 0.00055/m.
+    ctrl_sl = LaneCenteringController()
+    m_sl = single(missing_right=True, line=-0.98, edge=2.75)
+    m_sl.roadEdgeStds = [0.40, 0.20]
+    res_sl = None
+    for tick in range(40):
+      res_sl = ctrl_sl.update(observation(
+        m_sl.as_reader(), base_curvature=0.0, measured_curvature=0.0, speed_mps=8.7,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.22,
+      ))
+    assert res_sl is not None
+    self.assertGreater(res_sl.correction, 0.00055)
+    self.assertLessEqual(res_sl.correction, 0.00105 + 1e-9)
 
 
 class TestCenteredDamping(unittest.TestCase):
