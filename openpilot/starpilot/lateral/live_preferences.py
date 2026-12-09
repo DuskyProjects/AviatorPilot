@@ -8,7 +8,6 @@ from openpilot.starpilot.lateral.lane_runtime import read_settings
 from openpilot.starpilot.lateral.lane_centering import LaneCenteringSettings
 from openpilot.starpilot.lateral.lane_change_preferences import read_saved, SavedLaneChange
 from openpilot.starpilot.lateral.lane_strength_autotune import KEY_LANE_STRENGTH
-from openpilot.starpilot.lateral.mount_calibration import CachedMountOffsetReader
 from openpilot.starpilot.saved_source import read_saved as read_saved_param
 
 
@@ -29,14 +28,12 @@ class LiveSteeringPreferences:
   def __init__(self, params, *, fingerprint: str = ""):
     self.params = params
     self._fingerprint = str(fingerprint or "")
-    self._mount_reader = CachedMountOffsetReader()
     self.current = self._read()
     self._stop = threading.Event()
     self._thread: threading.Thread | None = None
 
   def _read(self):
-    mount_offset = self._mount_reader.read(fingerprint=self._fingerprint or None).effective_camera_y_offset_m
-    lane_centering = read_settings(self.params, mount_offset_m=mount_offset)
+    lane_centering = read_settings(self.params)
     raw_str, raw_ok = read_saved_param(self.params, KEY_LANE_STRENGTH, 16)
     safe_raw, safe_ok = read_saved_param(self.params, "SafeMode", 8)
     off_raw, off_ok = read_saved_param(self.params, "ForceAutoTuneOff", 8)

@@ -411,41 +411,6 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
       for key in (KEY_LOW_SPEED, KEY_HIGH_SPEED, KEY_HIGH_DAMPENING, KEY_LANE_CHANGE)
     }
 
-  # Mount & Radar calibration (reads real mount_geometry.json schema via snapshot_geometry; strictly VIN-free)
-  mount_path = storage_root / "mount_geometry.json"
-  if mount_path.is_file():
-    try:
-      from openpilot.starpilot.lateral.mount_calibration import snapshot_geometry
-
-      snap = snapshot_geometry(mount_path, fingerprint=fp or None)
-      cam = snap["cameraMount"]
-      radar_align = snap["radarAlignment"]
-      radar_dx = snap["radarToCamera"]
-      total_samples = int(cam["samples"]) + int(radar_align["samples"]) + int(radar_dx["samples"])
-      info["mountCalibration"] = {
-        "hasData": bool(snap["hasData"]),
-        "cameraOffsetCm": cam["effectiveYOffsetCm"],
-        "cameraLearnedCm": cam["yOffsetCm"],
-        "cameraSamples": cam["samples"],
-        "cameraBlendPct": cam["blendPercent"],
-        "radarOffsetCm": radar_align["yOffsetCm"],
-        "radarAngleDeg": radar_align["yawDeg"],
-        "radarAlignSamples": radar_align["samples"],
-        "radarAlignBlendPct": radar_align["blendPercent"],
-        "hoodLengthM": radar_dx["effectiveM"],
-        "hoodLearnedM": radar_dx["learnedM"],
-        "radarToCameraSamples": radar_dx["samples"],
-        "radarToCameraBlendPct": radar_dx["blendPercent"],
-        "converged": bool(
-          cam["blendPercent"] >= 100.0
-          or radar_align["blendPercent"] >= 100.0
-          or radar_dx["blendPercent"] >= 100.0
-        ),
-        "samples": total_samples,
-      }
-    except Exception:
-      pass
-
   return info
 
 

@@ -431,21 +431,6 @@ class TestDeepAuditBatchB(unittest.TestCase):
     self.assertTrue(-1.0 <= pid.i <= 1.0)
     self.assertAlmostEqual(out, 1.0, places=4)
 
-  def test_mount_calibration_detects_external_reset_and_fingerprint_mismatch(self):
-    from openpilot.starpilot.lateral.mount_calibration import MountGeometryLearner, reset_saved_geometry
-    with tempfile.TemporaryDirectory() as tmp:
-      path = Path(tmp) / "mount_geometry.json"
-      learner = MountGeometryLearner(fingerprint="LINCOLN_AVIATOR_MK2", path=path, async_save=False)
-      learner.observe_calibration(0.01, -0.01, valid=True)
-      self.assertTrue(learner.maybe_save(now_s=100.0, force=True))
-      self.assertTrue(path.is_file())
-      # External Galaxy reset deletes the file; next maybe_save MUST reset learner and NOT resurrect the file!
-      reset_saved_geometry(path)
-      self.assertFalse(path.is_file())
-      learner._dirty = True
-      self.assertFalse(learner.maybe_save(now_s=200.0, force=True))
-      self.assertFalse(path.is_file())
-
 
 class TestDeepAuditBatchC(unittest.TestCase):
   def test_force_stop_positive_offset_reaches_zero_and_rejects_moving_lead_yield(self):

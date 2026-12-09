@@ -108,18 +108,6 @@ class TestStratosphereFeedback(unittest.TestCase):
         "curves": {"trackingPct": 97.4, "rmseMrad": 0.21, "verdict": "On target", "buckets": []},
         "laneCentering": {"biasCm": 1.1, "stdCm": 7.5, "pingPongEpisodes": 0},
       }), encoding="utf-8")
-      (storage / "mount_geometry.json").write_text(json.dumps({
-        "version": 1,
-        "fingerprint": "FORD_F_150_MK14",
-        "vin": "5LM5J7XC0LGL00001",
-        "camera_y_offset_m": -0.024,
-        "camera_y_samples": 120,
-        "radar_y_offset_m": 0.015,
-        "radar_yaw_rad": 0.0021,
-        "radar_align_samples": 900,
-        "radar_to_camera_m": 1.92,
-        "radar_to_camera_samples": 180,
-      }), encoding="utf-8")
       (storage / "aviator-autotune-history.jsonl").write_text(json.dumps({
         "ts": 1764600005.0,
         "key": "FordLowSpeedFactor_ang",
@@ -168,14 +156,7 @@ class TestStratosphereFeedback(unittest.TestCase):
         self.assertEqual(ctx["suggestedRouteId"], "0000000a--6cceebcf41")
         self.assertEqual(len(ctx["recentDrives"]), 2)
         self.assertEqual(ctx["outbox"]["queued"], [])
-        mc = ctx["tuning"]["mountCalibration"]
-        self.assertTrue(mc["hasData"])
-        self.assertTrue(mc["converged"])
-        self.assertEqual(mc["samples"], 1200)
-        self.assertAlmostEqual(mc["cameraOffsetCm"], -2.4, places=1)
-        self.assertAlmostEqual(mc["radarOffsetCm"], 1.5, places=1)
-        self.assertAlmostEqual(mc["hoodLengthM"], 1.92, places=2)
-        self.assertNotIn("vin", mc)
+        self.assertNotIn("mountCalibration", ctx["tuning"])
 
         # Preview builds full Markdown + extended log comment + phone relay URL with ZERO PII
         prev = mgr.submit({

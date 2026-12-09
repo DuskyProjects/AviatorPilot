@@ -11,12 +11,11 @@ from openpilot.starpilot.conditional_mode.stop import (
   FROZEN_RAW_STOP_DISTANCE_M, STOP_MODEL_RELEASE_MARGIN_M, StopFrame as LightFrame, StopLead, StopLightDetector,
 )
 from openpilot.starpilot.lead_tracking import LeadDetector
-from openpilot.starpilot.lateral.mount_calibration import CachedMountOffsetReader
 from openpilot.starpilot.longitudinal.enhanced_stop_hold import selected as always_hold_selected
 from openpilot.starpilot.longitudinal.force_stop import (
   ForceStop, SMOOTH_HANDOFF_RESERVE_M, StopFrame, StopPlan, vehicle_tune,
 )
-from openpilot.starpilot.longitudinal.force_stop_braking import STOP_RESERVE_M, eligible as distance_braking_eligible, kona_eligible
+from openpilot.starpilot.longitudinal.force_stop_braking import eligible as distance_braking_eligible, kona_eligible
 from openpilot.starpilot.model_geometry import (
   STANDSTILL_RELEASE_SPEED_MPS, road_curvature, standstill_clear_horizon, standstill_release_speed,
 )
@@ -103,10 +102,9 @@ def dashboard_stop_sign(sm, *, now_ns: int, drive_id: int) -> bool:
 
 
 class ForceStopRuntime:
-  def __init__(self, params, *, mount_reader: CachedMountOffsetReader | None = None):
+  def __init__(self, params):
     self.params = params
     self.policy = ForceStop()
-    self._mount_reader = mount_reader if mount_reader is not None else CachedMountOffsetReader()
     self.resume = StopResume()
     self.vision_stop = StopConfirmation()
     self.vision_ranged_ns = 0
@@ -296,15 +294,7 @@ class ForceStopRuntime:
       handoff_mode = distance_enabled and not sealed_distance_control
       smooth_handoff = handoff_mode and not kona_eligible(cp) and base_tune.distance_bias_m == 0.0
       handoff_m = min(base_tune.handoff_m, 4.5) if smooth_handoff else base_tune.handoff_m
-      stop_reserve_m = base_tune.stop_reserve_m
-      if smooth_handoff:
-        stop_reserve_m = SMOOTH_HANDOFF_RESERVE_M
-        geom = self._mount_reader.read(fingerprint=str(cp.carFingerprint))
-        if geom.dx_blend >= 0.5 and math.isfinite(geom.effective_radar_to_camera_m):
-          # modelV2 already targets a human stop behind the line (~1.4 m typical hood); add only the
-          # bounded excess hood clearance (0.35-0.70 m) so long-hood SUVs/trucks never stop 10 ft short.
-          hood_excess_m = min(0.70, max(0.35, geom.effective_radar_to_camera_m - 1.40))
-          stop_reserve_m = hood_excess_m + STOP_RESERVE_M
+      stop_reserve_m = SMOOTH_HANDOFF_RESERVE_M if smooth_handoff else base_tune.stop_reserve_m
       tune = replace(base_tune,
                      handoff_m=handoff_m,
                      distance_control=distance_enabled and sealed_distance_control,

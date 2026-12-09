@@ -50,6 +50,6 @@ Every non-Ford vehicle keeps its upstream openpilot / StarPilot steering control
 
 - **Lane Centering:** Closing-velocity anti-weave damping, narrow-lane centering (`2.15–2.60 m`), unmarked-road side hold (LHD & RHD), curb-safe curve protection, and gentle strength auto-tuning (capped at `115%`).
 - **Longitudinal & Curve Speed:** Factory 1–2–3 ACC follow bars, smooth everyday coasting/braking with full urgent stopping power, clean `0.0 mph` red-light/stop-sign finishes, calm manual-turn acceleration taper, mount-tilt-immune symmetric curve slowdowns, and rough-road comfort gating.
-- **Safety & Comfort:** Uncommanded turn blocking at intersections, natural road-camera brightness, automatic mount/radar/hood calibration, offroad dashcam encoding, faster `comma four` model execution, and one-tap privacy-scrubbed **Give Feedback**.
+- **Safety & Comfort:** Uncommanded turn blocking at intersections, natural road-camera brightness, offroad dashcam encoding, faster `comma four` model execution, and one-tap privacy-scrubbed **Give Feedback**.
 
 For the full list of upstream openpilot vehicle ports and hardware requirements, see [opendbc_repo/docs/CARS.md](../opendbc_repo/docs/CARS.md).

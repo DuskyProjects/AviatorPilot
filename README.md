@@ -56,7 +56,7 @@ AviatorPilot stands on the shoulders of open-source work from comma.ai, StarPilo
   - **Uncommanded Turn Blocking:** Prevents the car from following a lead vehicle turning out of your lane at an intersection when your blinker is off (**0%** false triggers across `137,938` logged frames), while yielding immediately whenever you steer.
 - **Everyday Polish & Zero-SSH Feedback:**
   - Restores bright, natural road-camera visibility on the onroad display (matching stock gamma lift).
-  - Quietly calibrates camera offset, radar alignment, and hood length as you drive, queues dashcam clips onroad and encodes them offroad (no onroad CPU spikes), and runs **~40% faster** on `comma four`.
+  - Queues dashcam clips onroad and encodes them offroad (no onroad CPU spikes), and runs **~40% faster** on `comma four`.
   - Includes one-tap, privacy-scrubbed **Give Feedback** in the web companion (`http://<device-ip>:8082` or via StarPort) — no SSH required.
 
 ### Extra Upgrades for Ford & Lincoln Drivers *(All 15 Angle-Steering Models)*
@@ -92,7 +92,7 @@ Every number below comes from real logged routes and closed-loop drive replays a
 
 1. **Install:** Enter `dusknoir.net/install` under **Custom Software** on your comma 3, 3X, or four. Sensible daily-driver defaults turn on automatically on first boot and never overwrite changes you make afterward.
 2. **Drive:** All 15 Ford & Lincoln angle-steering models automatically use the **Stratosphere Controller** matched to their platform; every other supported vehicle uses StarPilot's standard controller with all shared lane-centering, braking, and comfort upgrades active.
-3. **Review or Share Feedback:** Open the web companion on your phone (`http://<device-ip>:8082` or via StarPort) to check **Your Steering**, view **Auto Mount & Radar Calibration**, or tap **Give Feedback** anytime (VIN, serial, dongle ID, GPS, Wi-Fi, IP addresses, and tokens are scrubbed on-device before submission).
+3. **Review or Share Feedback:** Open the web companion on your phone (`http://<device-ip>:8082` or via StarPort) to check **Your Steering** or tap **Give Feedback** anytime (VIN, serial, dongle ID, GPS, Wi-Fi, IP addresses, and tokens are scrubbed on-device before submission).
 
 <details>
 <summary><strong>Pre-Configured First-Boot Defaults</strong></summary>
@@ -105,7 +105,7 @@ Every number below comes from real logged routes and closed-loop drive replays a
 <details>
 <summary><strong>Safety Philosophy</strong></summary>
 
-AviatorPilot operates strictly through factory-supported lane-centering (**LCA**) and adaptive-cruise (**ACC**) interfaces. It **never** flashes steering-rack firmware, **never** uses ParkAid or Emergency Steering Assist, and **never** weakens Panda safety limits. All added protections — pinion checksum verification, cadence-scaled rate limits, live EPS health tapering, curb-clearance guards, uncommanded-turn blocking, and automatic VIN/remount calibration resets — tighten or stay strictly inside factory envelopes.
+AviatorPilot operates strictly through factory-supported lane-centering (**LCA**) and adaptive-cruise (**ACC**) interfaces. It **never** flashes steering-rack firmware, **never** uses ParkAid or Emergency Steering Assist, and **never** weakens Panda safety limits. All added protections — pinion checksum verification, cadence-scaled rate limits, live EPS health tapering, curb-clearance guards, and uncommanded-turn blocking — tighten or stay strictly inside factory envelopes.
 
 Always keep your hands ready and eyes on the road. AviatorPilot is open-source driver-assistance software provided as-is with no warranty.
 

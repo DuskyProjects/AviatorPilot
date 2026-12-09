@@ -374,28 +374,6 @@ class TestWave2MultiVehicle(unittest.TestCase):
     self.assertLess(p_term.obstacle_m, p_term.tracked_distance_m * 0.93)
     self.assertAlmostEqual(p_term.obstacle_m, max(0.0, p_term.tracked_distance_m * 0.93 - SMOOTH_HANDOFF_BUMPER_BACKOFF_M), places=5)
 
-    # 1c. Runtime adapts stop_reserve_m to excess hood length above standard 1.40 m (e.g. Mach-E 1.86 m -> 0.46 m excess)
-    from pathlib import Path
-    from openpilot.starpilot.lateral.mount_calibration import CachedMountOffsetReader
-    with tempfile.TemporaryDirectory() as tmp_m:
-      mpath = Path(tmp_m) / "mount_geometry.json"
-      mpath.write_text(
-        '{"version":1,"fingerprint":"FORD_MUSTANG_MACH_E_MK1","radar_to_camera_m":1.86,"radar_to_camera_samples":120}\n',
-        encoding="utf-8",
-      )
-      params_m = Params(tmp_m)
-      params_m.put_bool("QOLLongitudinal", True, block=True)
-      params_m.put_bool("ForceStops", True, block=True)
-      cp_me = HondaInterface.get_non_essential_params(HONDA_CAR.HONDA_CIVIC)
-      cp_me.carFingerprint = str(FORD_CAR.FORD_MUSTANG_MACH_E_MK1)
-      rt_m = ForceStopRuntime(params_m, mount_reader=CachedMountOffsetReader(mpath, refresh_s=0.0))
-      for tick in range(40):
-        sm_m = RuntimeFrame(tick, horizon=27.0)
-        p_m = rt_m.sample(sm_m, cp_me, now_ns=sm_m.stamp + 1_000_000, now_boot_ns=sm_m.stamp + 2_001_000_000,
-                          drive_id=DRIVE, follow_seconds=1.15, traffic_mode=False)
-      self.assertTrue(p_m.forcing)
-      self.assertAlmostEqual(p_m.obstacle_m, max(0.0, p_m.tracked_distance_m * 0.93 - 0.46), places=4)
-
     # 2. Sustained close in-lane lead (>= 0.5 s, dRel <= d + 14 m) yields light-only ForceStop to MPC lead0,
     #    while brief flicker (< 0.5 s), distant lead across intersection, and confirmed stop sign do NOT yield.
     # 2a. Distant lead across intersection (d~25 m, lead=50 m > d+14): stays committed!
