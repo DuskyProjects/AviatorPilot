@@ -34,11 +34,13 @@ MAX_OFFSET = 0.3
 MIN_CENTER_TO_LINE = 1.1
 MAX_CORRECTION = 0.004 * 0.30
 MAX_SINGLE_LINE_CORRECTION = 0.00055
+SINGLE_LINE_RETURN_MAX_CORR = 0.00105
 SINGLE_LINE_LOW_SPEED_MAX_CORR = 0.00105
 SINGLE_LINE_LOW_SPEED_MAX_LAT_ACCEL = 0.11
 SINGLE_LINE_LOW_SPEED_MAX_SPEED_MPS = 15.0
 SINGLE_LINE_LOW_SPEED_ENCROACH_M = 1.15
 SINGLE_LINE_LOW_SPEED_CURB_CLEAR_M = 1.75
+FORD_ANGLE_HIGHWAY_CENTER_DAMPING = 0.10
 NARROW_LOW_SPEED_MAX_CORRECTION = 0.0036
 NARROW_LOW_SPEED_MAX_LAT_ACCEL = 0.30
 NARROW_LOW_SPEED_MAX_LANE_W_M = 3.00
@@ -129,7 +131,7 @@ PINGPONG_ERR_THRESH_M = 0.08
 PINGPONG_DC_TAU_S = 8.0
 PINGPONG_WINDOW_S = 14.0
 PINGPONG_MIN_SPACING_S = 0.50
-PINGPONG_MAX_ATTEN = 0.50
+PINGPONG_MAX_ATTEN = 0.30
 PINGPONG_TRIM_BLEED_RATE = 2.5
 PINGPONG_ATTACK_TAU_S = 0.5
 PINGPONG_DECAY_TAU_S = 4.0
@@ -1138,6 +1140,7 @@ class LaneCenteringController:
     restore_frac = 0.0
     narrow_low_speed_frac = 0.0
     sl_low_speed_escape = False
+    sl_return_away_from_curb = False
     # Painted-line encroachment barrier (highway + narrow-lane suburban, Route 2d + Issue #14 + AviatorTrack):
     # Strictly when BOTH painted lines are validated, raw != 0 (preserving e2e=1.0 full breakaway),
     # and the car genuinely encroaches toward a crisp painted line with safe opposite-side room:
@@ -1195,20 +1198,30 @@ class LaneCenteringController:
                 eff_raw *= 1.0 + boost
       except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
         pass
-    elif self._tracker.side is not None and raw != 0.0 and MIN_SPEED <= speed < SINGLE_LINE_LOW_SPEED_MAX_SPEED_MPS:
-      # Low-speed single-line visible-line protection (< 33.5 mph): when physically crowding the
-      # visible painted line (< 1.15 m) with verified open clearance (>= 1.75 m) on the unlined side,
-      # open the single-line curvature ceiling up to 0.11 m/s^2 (<= 0.00105 rad/m) so heavy SUVs/trucks
-      # stay off oncoming yellow lines without ever pushing toward a close curb.
+    elif self._tracker.side is not None and raw != 0.0:
+      # Single-line asymmetric ceiling:
+      # 1) Pulling TOWARD the visible painted line (i.e. AWAY from the unlined curb) when the vehicle has
+      #    drifted past lane center toward the unlined side has zero curb-push risk -> open ceiling up to
+      #    SINGLE_LINE_RETURN_MAX_CORR (still <= MAX_CORRECTION and strictly checked by limit_tracking &
+      #    limit_correction) so road crown/wobble never flat-lines recovery at 0.00055.
+      # 2) Low-speed visible-line protection (< 33.5 mph) pulling AWAY from a crowded visible line (< 1.15 m)
+      #    with verified open clearance (>= 1.75 m) on the unlined side opens up to 0.11 m/s^2 (<= 0.00105).
+      # 3) All other pushes toward the unlined side stay strictly capped at MAX_SINGLE_LINE_CORRECTION (0.00055).
       try:
         vis_side = self._tracker.side
         push_away = (vis_side == 0 and raw > 0.0) or (vis_side == 1 and raw < 0.0)
-        if push_away:
-          vis_idx = 1 if vis_side == 0 else 2
-          vis_sign = -1.0 if vis_side == 0 else 1.0
-          vis_path = (paths[0] if vis_side == 0 else paths[1]) if paths is not None else _path(observation.model.laneLines[vis_idx])
-          vis_near = _at(vis_path, max(0.0, float(vis_path[0][0]))) if vis_path is not None else None
-          if vis_near is not None and vis_sign * vis_near < SINGLE_LINE_LOW_SPEED_ENCROACH_M:
+        push_toward_visible = (vis_side == 0 and raw < 0.0) or (vis_side == 1 and raw > 0.0)
+        vis_idx = 1 if vis_side == 0 else 2
+        vis_sign = -1.0 if vis_side == 0 else 1.0
+        vis_path = (paths[0] if vis_side == 0 else paths[1]) if paths is not None else _path(observation.model.laneLines[vis_idx])
+        vis_near = _at(vis_path, max(0.0, float(vis_path[0][0]))) if vis_path is not None else None
+        vis_dist = (vis_sign * vis_near) if vis_near is not None else None
+        if push_toward_visible and vis_dist is not None:
+          sp_ref = self._tracker.spacing if self._tracker.spacing is not None else 1.75
+          if vis_dist > max(1.50, sp_ref - 0.10):
+            sl_return_away_from_curb = True
+        elif push_away and MIN_SPEED <= speed < SINGLE_LINE_LOW_SPEED_MAX_SPEED_MPS and vis_dist is not None:
+          if vis_dist < SINGLE_LINE_LOW_SPEED_ENCROACH_M:
             edge_idx = 1 if vis_side == 0 else 0
             edge_sign = 1.0 if vis_side == 0 else -1.0
             edge_clear = True
@@ -1224,7 +1237,9 @@ class LaneCenteringController:
       except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
         pass
     if self._tracker.side is not None:
-      if sl_low_speed_escape:
+      if sl_return_away_from_curb:
+        corr_ceiling = SINGLE_LINE_RETURN_MAX_CORR
+      elif sl_low_speed_escape:
         corr_ceiling = max(
           MAX_SINGLE_LINE_CORRECTION,
           min(SINGLE_LINE_LOW_SPEED_MAX_CORR, SINGLE_LINE_LOW_SPEED_MAX_LAT_ACCEL / max(speed * speed, 25.0)),
@@ -1305,7 +1320,10 @@ class LaneCenteringController:
           if remaining_frac < 1.0 and target * position_error > 0.0:
             target *= remaining_frac
           if hunt > 0.0:
-            target *= 1.0 - PINGPONG_MAX_ATTEN * hunt
+            # Release ping-pong attenuation smoothly once gusts/weave displace the car > 12..20 cm off center
+            # so centered micro-sway stays calm without starving recovery from strong highway crosswind gusts.
+            pp_center_mask = clip_scalar((0.20 - abs(position_error)) / 0.08, 0.0, 1.0)
+            target *= 1.0 - PINGPONG_MAX_ATTEN * hunt * pp_center_mask
             # Only bleed DC _position_trim on genuine centered ping-pong; preserve steady crown trim
             # while the vehicle's DC average remains displaced outside the deadband on the same side.
             if not (abs(self._pingpong_dc) > CENTER_ERROR_DEADBAND and self._position_trim * self._pingpong_dc > 0.0):

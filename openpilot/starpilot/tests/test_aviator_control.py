@@ -1263,6 +1263,30 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       ff.update(k_ref, v_ego, yaw_decay, 0.35, lane_change=True, inward_ff_scale=0.0)
     self.assertAlmostEqual(ff.last_total_ff, 0.0, places=6)
 
+  def test_smooth_ford_ice_creep_ramp_and_low_speed_fcw_brake_feathering(self):
+    from opendbc.car.ford.carcontroller import apply_brake_rate_limit, apply_creep_compensation
+    from opendbc.car.ford.values import CAR
+
+    # 1. Stopping creep compensation ramps smoothly across 0.50 -> 0.20 m/s (no -0.40 m/s^2 step cliff at 0.30 m/s)
+    c_hi = apply_creep_compensation(-0.20, 0.31, CAR.LINCOLN_AVIATOR_MK2, standstill=False, stopping=True)
+    c_lo = apply_creep_compensation(-0.20, 0.29, CAR.LINCOLN_AVIATOR_MK2, standstill=False, stopping=True)
+    self.assertLess(abs(c_hi - c_lo), 0.04, f"Discontinuous creep cliff across 0.30 m/s: {c_hi} vs {c_lo}")
+    # Rolling queue pull-up (< 0.50 m/s, stopping=False) smoothly increases creep offset up to 0.45 at 0.0 m/s
+    c_roll = apply_creep_compensation(-0.20, 0.25, CAR.LINCOLN_AVIATOR_MK2, standstill=False, stopping=False)
+    self.assertAlmostEqual(c_roll, -0.20 - 0.325, places=3)
+
+    # 2. Low-speed creeping FCW (< 2.0 m/s, mild accel > -1.8) stays smoothly rate-limited (-3.5 m/s^3),
+    #    while real-speed FCW (>= 2.0 m/s) or urgent braking (<= -1.8 m/s^2) bypasses instantly!
+    a_slow, _ = apply_brake_rate_limit(-0.80, -0.80, -0.10, 0.30, CAR.LINCOLN_AVIATOR_MK2,
+                                       stopping=True, standstill=False, fcw=True)
+    self.assertGreater(a_slow, -0.25)
+    a_fast, _ = apply_brake_rate_limit(-0.80, -0.80, -0.10, 10.0, CAR.LINCOLN_AVIATOR_MK2,
+                                       stopping=False, standstill=False, fcw=True)
+    self.assertAlmostEqual(a_fast, -0.80, places=4)
+    a_emerg, _ = apply_brake_rate_limit(-2.50, -2.50, -0.10, 0.50, CAR.LINCOLN_AVIATOR_MK2,
+                                        stopping=True, standstill=False, fcw=True)
+    self.assertAlmostEqual(a_emerg, -2.50, places=4)
+
 
 if __name__ == "__main__":
   unittest.main()

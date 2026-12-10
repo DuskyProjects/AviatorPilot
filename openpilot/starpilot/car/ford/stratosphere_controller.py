@@ -352,13 +352,13 @@ MODEL_CD6_100HZ = FordPlatformModel(
   # with T_lead=0.16 s / tau_pole=0.14 s (suburban, tau_zero=0.30 s) and 0.12 s / 0.16 s (highway,
   # tau_zero=0.28 s) cancels the slow straightaway pole continuously from frame 1 (+9-11 deg phase
   # margin @ 0.17 Hz) while rolling off cleanly above ~1.1 Hz with zero steering buzz.
-  straight_lead_tau_s=0.16,
-  straight_lead_tau_hwy_s=0.12,
-  straight_pole_city_s=0.14,
-  straight_pole_hwy_s=0.16,
+  straight_lead_tau_s=0.24,
+  straight_lead_tau_hwy_s=0.21,
+  straight_pole_city_s=0.11,
+  straight_pole_hwy_s=0.11,
   straight_lead_max_abs=0.00035,
-  straight_lead_e2e_cap_s=0.12,
-  straight_lead_accel_cap=0.16,
+  straight_lead_e2e_cap_s=0.15,
+  straight_lead_accel_cap=0.20,
 )
 
 MODEL_CANFD_BOF_20HZ = FordPlatformModel(
@@ -379,15 +379,15 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   inv_deadtime_scale=0.35,
   inv_max_abs_kappa=0.00042,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000075,
+  inv_deadzone_hwy=0.000045,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
   # Issue #13 PlantSysId v2 (n=2,827, R^2=0.905) measured RL38 sub-highway straightaway tau=120 ms
   # (vs 60 ms in curves): gentle 0.045 s straightaway pole lead paired with +0.04 s sub-highway delay boost.
-  straight_lead_tau_s=0.045,
-  straight_lead_tau_hwy_s=0.035,
+  straight_lead_tau_s=0.055,
+  straight_lead_tau_hwy_s=0.075,
   straight_pole_city_s=0.08,
-  straight_pole_hwy_s=0.11,
+  straight_pole_hwy_s=0.09,
   straight_lead_max_abs=0.00018,
   straight_lead_e2e_cap_s=0.030,
   straight_lead_accel_cap=0.10,
@@ -411,14 +411,14 @@ MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
   inv_deadtime_scale=0.50,
   inv_max_abs_kappa=0.00048,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000075,
+  inv_deadzone_hwy=0.000045,
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
   # Gentle continuous straightaway lead tuned for Mach-E's crisp GE1 rack (zero curve-exit kick)
-  straight_lead_tau_s=0.045,
-  straight_lead_tau_hwy_s=0.045,
+  straight_lead_tau_s=0.055,
+  straight_lead_tau_hwy_s=0.085,
   straight_pole_city_s=0.08,
-  straight_pole_hwy_s=0.11,
+  straight_pole_hwy_s=0.09,
   straight_lead_max_abs=0.00020,
   straight_lead_e2e_cap_s=0.040,
   straight_lead_accel_cap=0.10,
@@ -466,10 +466,10 @@ MODEL_CAN_C2_CD4_20HZ = FordPlatformModel(
   inv_lpf_city_s=0.06,
   inv_lpf_hwy_s=0.06,
   # Physics-scaled continuous straightaway pole cancellation for 20 Hz Classic CAN C2/CD4 racks (tau~170-190 ms)
-  straight_lead_tau_s=0.10,
-  straight_lead_tau_hwy_s=0.08,
-  straight_pole_city_s=0.12,
-  straight_pole_hwy_s=0.14,
+  straight_lead_tau_s=0.12,
+  straight_lead_tau_hwy_s=0.13,
+  straight_pole_city_s=0.11,
+  straight_pole_hwy_s=0.11,
   straight_lead_max_abs=0.00028,
   straight_lead_e2e_cap_s=0.075,
   straight_lead_accel_cap=0.13,
@@ -761,7 +761,7 @@ class ExactFopdtInverseFF:
     base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, m.straight_lead_e2e_cap_s)) * (1.0 - ff_activity)
     # Taper anti-hunt derivative boost at freeway speeds (Route 2d Seg 30) so high-speed reversals
     # never kick -0.14 /km straight_lead spikes into the next half-cycle.
-    extra_lead = cfg.damper_extra_lead_s * _interp_1d(v_ego, (20.0, 27.0), (1.0, 0.40))
+    extra_lead = cfg.damper_extra_lead_s * _interp_1d(v_ego, (20.0, 27.0), (1.0, 0.25))
     net_lead_tau = (base_lead + extra_lead * h) * straight_gate
     # Exact pole-cancelled lead: kappa_ref passes through with ZERO lag on large steps/evasive maneuvers,
     # while ONLY the extra straightaway derivative lead bonus is bounded by lateral accel & max_abs.

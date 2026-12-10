@@ -2040,6 +2040,55 @@ class TestUniversalCurbGuard(unittest.TestCase):
     self.assertGreater(res_sl.correction, 0.00055)
     self.assertLessEqual(res_sl.correction, 0.00105 + 1e-9)
 
+  def test_single_line_away_from_curb_return_and_crosswind_pingpong_release(self):
+    from openpilot.starpilot.lateral.lane_centering import (
+      FORD_ANGLE_HIGHWAY_CENTER_DAMPING,
+      MAX_SINGLE_LINE_CORRECTION,
+      SINGLE_LINE_RETURN_MAX_CORR,
+    )
+    self.assertAlmostEqual(FORD_ANGLE_HIGHWAY_CENTER_DAMPING, 0.10, places=4)
+    settings = LaneCenteringSettings(True, 0.0, 0.25, True, 1.5)
+    # 1. Single-line mode (only left line visible, unlined right curb): car drifted +0.55 m RIGHT
+    #    toward unlined side (vis_dist = 2.35 m) -> pulling LEFT AWAY from curb opens up to 0.00105/m!
+    ctrl_ret = LaneCenteringController()
+    for tick in range(10):
+      ctrl_ret.update(observation(
+        model(left=-1.80, right=1.80, prob=0.95, std=0.06),
+        base_curvature=0.0, measured_curvature=0.0, speed_mps=19.5,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    m_ret = single(missing_right=True, line=-2.35, edge=2.05)
+    m_ret.roadEdgeStds = [0.50, 0.20]
+    res_ret = None
+    for tick in range(10, 55):
+      res_ret = ctrl_ret.update(observation(
+        m_ret.as_reader(), base_curvature=0.0, measured_curvature=0.0, speed_mps=19.5,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    assert res_ret is not None
+    self.assertLess(res_ret.correction, -MAX_SINGLE_LINE_CORRECTION)
+    self.assertGreaterEqual(res_ret.correction, -SINGLE_LINE_RETURN_MAX_CORR - 1e-9)
+
+    # 2. Pushing TOWARD the unlined right curb at 44 mph (19.5 m/s) stays strictly capped <= 0.00055!
+    ctrl_curb = LaneCenteringController()
+    for tick in range(10):
+      ctrl_curb.update(observation(
+        model(left=-1.80, right=1.80, prob=0.95, std=0.06),
+        base_curvature=0.0, measured_curvature=0.0, speed_mps=19.5,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    m_curb = single(missing_right=True, line=-1.25, edge=3.20)
+    m_curb.roadEdgeStds = [0.50, 0.20]
+    res_curb = None
+    for tick in range(10, 55):
+      res_curb = ctrl_curb.update(observation(
+        m_curb.as_reader(), base_curvature=0.0, measured_curvature=0.0, speed_mps=19.5,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    assert res_curb is not None
+    self.assertGreater(res_curb.correction, 0.0)
+    self.assertLessEqual(res_curb.correction, MAX_SINGLE_LINE_CORRECTION + 1e-9)
+
 
 class TestCenteredDamping(unittest.TestCase):
   def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):

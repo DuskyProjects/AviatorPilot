@@ -53,6 +53,7 @@ from openpilot.starpilot.aol.runtime import (
 from openpilot.starpilot.aol.transition_diagnostic import TransitionDiagnostic
 from openpilot.starpilot.aol.vehicle import policy_for as axis_policy_for, ordinary_axis_request_allowed, allow_lateral_onset
 from openpilot.starpilot.lateral.lane_centering import (
+  FORD_ANGLE_HIGHWAY_CENTER_DAMPING,
   LaneCenteringController,
   LaneCenteringInput,
   LaneCenteringRequest,
@@ -189,7 +190,7 @@ class Controls:
       body=interface_dimensions(self.CI, self.CP) if predict_lane_clearance else None,
       body_required=predict_lane_clearance,
       damp_centered_highway=camry_highway_damping,
-      highway_center_damping=0.75 if camry_highway_damping else (0.45 if ford_angle_highway_damping else 0.0),
+      highway_center_damping=0.75 if camry_highway_damping else (FORD_ANGLE_HIGHWAY_CENTER_DAMPING if ford_angle_highway_damping else 0.0),
       center_damping_min_speed=13.5 if ford_angle_highway_damping else 18.0,
     )
     self.highway_correction_gain = HighwayCorrectionGain()

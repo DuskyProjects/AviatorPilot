@@ -42,12 +42,20 @@ def anti_overshoot(apply_curvature, apply_curvature_last, v_ego):
 def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *, standstill: bool, stopping: bool) -> float:
   if car_fingerprint in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1) and not (standstill and stopping):
     return accel
-  if car_fingerprint in FORD_10SPEED_ICE_CARS and not (stopping and (standstill or v_ego < 0.3)):
+  if car_fingerprint in FORD_10SPEED_ICE_CARS:
     # Drive 3-5 telemetry: Ford 10R60/10R80 rolling creep is ~0.20 m/s^2 below 4.5 mph (not 0.60 below 6.7 mph).
-    # Keep rolling compensation gentle even during distance-controlled stopping while still moving
-    # (>= 0.3 m/s), and engage full -0.60 m/s^2 standstill hold once actually at rest (< 0.3 m/s).
-    creep_accel = np.interp(v_ego, [0.5, 2.0], [0.20, 0.])
-    creep_accel = np.interp(accel, [0., 0.10], [creep_accel, 0.])
+    # Smoothly ramp rolling compensation (0.20 @ 0.50 m/s) up to full standstill uphill hold (0.60 @ <= 0.20 m/s)
+    # during stopping instead of stepping discontinuously by -0.40 m/s^2 at 0.30 m/s (0.67 mph).
+    if stopping:
+      creep_accel = 0.60 if standstill else float(np.interp(v_ego, [0.20, 0.50, 2.0], [0.60, 0.20, 0.0]))
+      fade_hi = 0.20 if (standstill or v_ego <= 0.20) else 0.10
+      creep_accel = float(np.interp(accel, [0.0, fade_hi], [creep_accel, 0.0]))
+      return float(accel - creep_accel)
+    # While braking below 0.50 m/s (1.1 mph) behind a stopped queue before `stopping` latches,
+    # ramp smoothly from 0.20 up to 0.45 m/s^2 so 10R60 torque-converter idle creep cannot push
+    # the car into a late hard-brake stab at 0.5 mph.
+    creep_accel = float(np.interp(v_ego, [0.0, 0.50, 2.0], [0.45, 0.20, 0.0]))
+    creep_accel = float(np.interp(accel, [0.0, 0.10], [creep_accel, 0.0]))
     return float(accel - creep_accel)
   creep_accel = np.interp(v_ego, [1., 3.], [0.6, 0.])
   creep_accel = np.interp(accel, [0., 0.2], [creep_accel, 0.])
@@ -361,7 +369,9 @@ class FordEpsTurnCoastGuard:
 
 def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: float, car_fingerprint: str,
                           *, stopping: bool, standstill: bool, fcw: bool) -> tuple[float, float]:
-  if fcw:
+  # Instant bypass for real-speed FCW (>= 4.5 mph) or urgent braking (<= -1.8 m/s^2),
+  # while keeping smooth -3.5 m/s^3 feathering during walking-pace (< 4.5 mph) queue pull-ups.
+  if fcw and (v_ego >= 2.0 or accel <= -1.8):
     return float(accel), float(gas)
   dt = CarControllerParams.ACC_CONTROL_STEP * DT_CTRL
   mild_braking = (
