@@ -39,7 +39,7 @@ UNIVERSAL_SCALAR_DEFAULTS: tuple[tuple[str, bytes, tuple[bytes, ...]], ...] = (
   ("UpdaterAutomaticDownloads", b"1", (b"0",)),
   ("CurveSpeedController", b"1", (b"0",)),
   ("ShowCSCStatus", b"1", (b"0",)),
-  ("ConvergeToSetSpeed", b"1", ()),
+  ("ConvergeToSetSpeed", b"1", (b"0",)),
   ("SLCOverrideMode", b"0", (b"1",)),
   ("SLCPriority3", b"Dashboard", (b"Off",)),
 )
@@ -50,11 +50,11 @@ CURVE_SPEED_ADDITIVE_DEFAULTS: tuple[tuple[str, bytes, tuple[bytes, ...]], ...] 
   ("ShowCSCStatus", b"1", (b"0",)),
 )
 
-# Additive one-time enrollment to materialize ConvergeToSetSpeed=1 on disk for existing installs
-# (params_keys.h defaults to "1" in UI, while NudgePreferences requires an explicit on-disk b"1" file).
-# Uses empty stock_defaults () so any driver who explicitly toggled it Off (b"0") is never overwritten.
+# Additive one-time enrollment to upgrade ConvergeToSetSpeed=1 on disk for existing installs
+# (both missing files and legacy untouched StarPilot 7.0 b"0" files). Once aviator-converge-v2-once
+# completes, any subsequent driver opt-out back to b"0" is preserved forever.
 CONVERGE_SPEED_ADDITIVE_DEFAULTS: tuple[tuple[str, bytes, tuple[bytes, ...]], ...] = (
-  ("ConvergeToSetSpeed", b"1", ()),
+  ("ConvergeToSetSpeed", b"1", (b"0",)),
 )
 
 # Applied ONLY after confirming a Ford CD6 platform (2020-24 Lincoln Aviator / Ford Explorer).
@@ -67,10 +67,20 @@ CD6_FORD_DEFAULTS: tuple[tuple[str, bytes, tuple[bytes, ...]], ...] = (
 
 SHIPPED_LANE_CHANGE_POLICY = lc_prefs.LaneChangePolicy(
   auto_lane_change=True,
-  auto_requires_cruise=True,
+  auto_requires_cruise=False,
   close_gap=True,
   # Crisp yet smooth ~3.83 s lane-change pace (8.5 / 10 slider, ~50% lateral jerk vs stock 5.78 s = 14.6%)
   duration_s=8.0 - 7.5 * 5.0 / 9.0,
+)
+_PRIOR_SHIPPED_LANE_CHANGE_POLICIES = (
+  lc_prefs.LaneChangePolicy(),
+  lc_prefs.LaneChangePolicy(auto_lane_change=True, auto_requires_cruise=True, close_gap=True),
+  lc_prefs.LaneChangePolicy(
+    auto_lane_change=True,
+    auto_requires_cruise=True,
+    close_gap=True,
+    duration_s=8.0 - 7.5 * 5.0 / 9.0,
+  ),
 )
 SHIPPED_SENTRY_PREFERENCES = sentry_prefs.Preferences(
   enabled=True,
@@ -151,7 +161,8 @@ def enroll_aviator_defaults(params, storage) -> bool:
     identity = {"version": 1, "namespace": str(namespace), "target": str(namespace.resolve(strict=True))}
     marker = storage / "aviator-defaults-once" / f"{digest(str(namespace).encode())}.json"
     csc_marker = storage / "aviator-csc-defaults-once" / f"{digest(str(namespace).encode())}.json"
-    converge_marker = storage / "aviator-converge-defaults-once" / f"{digest(str(namespace).encode())}.json"
+    converge_marker = storage / "aviator-converge-v2-once" / f"{digest(str(namespace).encode())}.json"
+    lc_aol_marker = storage / "aviator-lc-aol-defaults-once" / f"{digest(str(namespace).encode())}.json"
     changed = False
 
     if not _marker_complete(marker, identity):
@@ -226,7 +237,16 @@ def enroll_aviator_defaults(params, storage) -> bool:
         if readable and (raw is None or raw in stock_defaults):
           _write_param(namespace, key, target)
           changed = True
-      _write_complete_marker(storage, "aviator-converge-defaults-once", namespace, identity)
+      _write_complete_marker(storage, "aviator-converge-v2-once", namespace, identity)
+
+    if not _marker_complete(lc_aol_marker, identity):
+      lc_raw, lc_readable = _read_optional(namespace / lc_prefs.KEY)
+      if lc_readable:
+        decoded = None if lc_raw is None else lc_prefs.decode(lc_raw)
+        if lc_raw is None or decoded in _PRIOR_SHIPPED_LANE_CHANGE_POLICIES:
+          _write_param(namespace, lc_prefs.KEY, canonical_json(lc_prefs.to_value(SHIPPED_LANE_CHANGE_POLICY)))
+          changed = True
+      _write_complete_marker(storage, "aviator-lc-aol-defaults-once", namespace, identity)
 
     return changed
 

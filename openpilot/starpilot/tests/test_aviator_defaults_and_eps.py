@@ -86,20 +86,47 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       self.assertFalse(enroll_aviator_defaults(params, storage_dir))
       self.assertFalse(params.get_bool("CurveSpeedController"))
 
-      # Existing upgraded install (no ConvergeToSetSpeed file on disk & no converge marker):
-      # materializes b"1" once, while preserving an explicit user opt-out (b"0").
-      Path(params.get_param_path("ConvergeToSetSpeed")).unlink()
-      conv_marker_dir = storage_dir / "aviator-converge-defaults-once"
+      # Existing upgraded install (legacy StarPilot b"0" or missing ConvergeToSetSpeed & no v2 marker):
+      # upgrades once to b"1", while preserving any subsequent user opt-out (b"0") forever.
+      params.put_bool("ConvergeToSetSpeed", False, block=True)
+      conv_marker_dir = storage_dir / "aviator-converge-v2-once"
       for marker_file in conv_marker_dir.glob("*.json"):
         marker_file.unlink()
       self.assertTrue(enroll_aviator_defaults(params, storage_dir))
       self.assertEqual(Path(params.get_param_path("ConvergeToSetSpeed")).read_bytes(), b"1")
-      # Explicit user opt-out b"0" is NEVER overwritten even if converge marker is absent!
+      # Subsequent explicit user opt-out b"0" is preserved once v2 marker is complete.
       params.put_bool("ConvergeToSetSpeed", False, block=True)
-      for marker_file in conv_marker_dir.glob("*.json"):
-        marker_file.unlink()
       self.assertFalse(enroll_aviator_defaults(params, storage_dir))
       self.assertEqual(Path(params.get_param_path("ConvergeToSetSpeed")).read_bytes(), b"0")
+
+      # Shipped LaneChangePolicy enables Always-On Lateral auto lane changes (auto_requires_cruise=False)
+      # and upgrades prior shipped auto_requires_cruise=True installs once without clobbering custom policies.
+      from openpilot.starpilot.state_migration import canonical_json
+      self.assertFalse(SHIPPED_LANE_CHANGE_POLICY.auto_requires_cruise)
+      prior_policy = lc_prefs.LaneChangePolicy(
+        auto_lane_change=True,
+        auto_requires_cruise=True,
+        close_gap=True,
+        duration_s=SHIPPED_LANE_CHANGE_POLICY.duration_s,
+      )
+      lc_path = Path(params.get_param_path(lc_prefs.KEY))
+      lc_path.write_bytes(canonical_json(lc_prefs.to_value(prior_policy)))
+      lc_marker_dir = storage_dir / "aviator-lc-aol-defaults-once"
+      for marker_file in lc_marker_dir.glob("*.json"):
+        marker_file.unlink()
+      self.assertTrue(enroll_aviator_defaults(params, storage_dir))
+      self.assertFalse(lc_prefs.read_saved(params).policy.auto_requires_cruise)
+      # Subsequent user opt-in back to auto_requires_cruise=True stays preserved forever.
+      lc_path.write_bytes(canonical_json(lc_prefs.to_value(prior_policy)))
+      self.assertFalse(enroll_aviator_defaults(params, storage_dir))
+      self.assertTrue(lc_prefs.read_saved(params).policy.auto_requires_cruise)
+      # Custom user LaneChangePolicy is never overwritten even if migration marker hasn't run.
+      custom_policy = lc_prefs.LaneChangePolicy(auto_lane_change=False, auto_delay_s=2.5)
+      lc_path.write_bytes(canonical_json(lc_prefs.to_value(custom_policy)))
+      for marker_file in lc_marker_dir.glob("*.json"):
+        marker_file.unlink()
+      self.assertFalse(enroll_aviator_defaults(params, storage_dir))
+      self.assertEqual(lc_prefs.read_saved(params).policy, custom_policy)
 
   def test_universal_defaults_upgrade_stock_values_but_preserve_custom_and_metric(self):
     with tempfile.TemporaryDirectory() as root_str:

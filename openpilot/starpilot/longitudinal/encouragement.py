@@ -44,6 +44,8 @@ FAST_RECOVERY_MAX_LATERAL_ACCEL = .8
 CONVERGENCE_MAX_LATERAL_ACCEL = 2.0
 DISTANT_LEAD_MIN_GAP = 60.0
 DISTANT_LEAD_LOOKAHEAD = 10.0
+DISTANT_LEAD_MIN_ACCEL = -0.35
+DISTANT_LEAD_MAX_SPEED_DEFICIT = 4.0
 
 
 def opening_lead(lead, target_speed, follow_seconds):
@@ -65,26 +67,30 @@ def distant_lead(lead, target_speed, follow_seconds):
   closing_speed = max(0., target_speed - lead_speed)
   # Project from set speed, even while ego is still below it.
   room_needed = 11. + target_speed * follow_seconds + closing_speed * DISTANT_LEAD_LOOKAHEAD
-  return lead_speed >= 4.5 and lead.aLeadK > -.25 and lead.dRel > max(DISTANT_LEAD_MIN_GAP, room_needed)
+  return lead_speed >= 4.5 and lead.aLeadK > DISTANT_LEAD_MIN_ACCEL and lead.dRel > max(DISTANT_LEAD_MIN_GAP, room_needed)
 
 
 def lead_recovery_speed(lead, speed, target_speed, follow_seconds):
-  # A clearly opening lead can support recovery to its own speed without closing the gap.
+  # A clearly opening lead supports recovery to its own speed even below DISTANT_LEAD_MIN_GAP,
+  # while a distant lead (>60m) with generous room can support higher recovery toward target_speed.
+  best_speed = speed
   opening_speed = min(target_speed, lead.vLead, lead.vLeadK)
   if opening_lead(lead, opening_speed, follow_seconds):
-    return opening_speed
+    best_speed = max(best_speed, opening_speed)
   if distant_lead(lead, target_speed, follow_seconds):
     return target_speed
   if (follow_seconds is None or not math.isfinite(follow_seconds) or follow_seconds <= 0.0 or
       not all(math.isfinite(x) for x in (lead.dRel, lead.vLead, lead.vLeadK, lead.aLeadK))):
-    return speed
+    return best_speed
   lead_speed = min(lead.vLead, lead.vLeadK)
-  if lead.dRel <= DISTANT_LEAD_MIN_GAP or lead.aLeadK <= -.25 or lead_speed < max(4.5, speed - .9):
-    return speed
+  if (lead.dRel <= DISTANT_LEAD_MIN_GAP or lead.aLeadK <= DISTANT_LEAD_MIN_ACCEL or
+      lead_speed < max(4.5, speed - DISTANT_LEAD_MAX_SPEED_DEFICIT)):
+    return best_speed
   # Keep one meter of extra room when recovering toward a lower speed than set speed.
   room = lead.dRel - 12.
-  return min(target_speed, room / follow_seconds,
-             (room + lead_speed * DISTANT_LEAD_LOOKAHEAD) / (follow_seconds + DISTANT_LEAD_LOOKAHEAD))
+  distant_speed = min(target_speed, room / follow_seconds,
+                      (room + lead_speed * DISTANT_LEAD_LOOKAHEAD) / (follow_seconds + DISTANT_LEAD_LOOKAHEAD))
+  return max(best_speed, distant_speed)
 
 
 def steady_road_forecast(model, speed, lateral_limit=MAX_STEADY_LATERAL_ACCEL, *, speed_drop=MAX_STEADY_SPEED_DROP):

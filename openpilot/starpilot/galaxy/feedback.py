@@ -393,6 +393,35 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
     except Exception:
       pass
 
+  lc_policy_info: dict[str, Any] | None = None
+  try:
+    from openpilot.starpilot.lateral import lane_change_preferences as lc_prefs
+    lc_policy = None
+    if hasattr(params, "get_param_path"):
+      saved_lc = lc_prefs.read_saved(params)
+      if saved_lc.valid:
+        lc_policy = saved_lc.policy
+    else:
+      raw_lc = params.get(lc_prefs.KEY)
+      if isinstance(raw_lc, str):
+        raw_lc = raw_lc.encode("utf-8")
+      if isinstance(raw_lc, (bytes, bytearray)):
+        lc_policy = lc_prefs.decode(bytes(raw_lc))
+      elif raw_lc is None:
+        lc_policy = lc_prefs.LaneChangePolicy()
+    if lc_policy is not None:
+      lc_policy_info = {
+        "enabled": bool(lc_policy.enabled),
+        "autoLaneChange": bool(lc_policy.auto_lane_change),
+        "autoRequiresCruise": bool(lc_policy.auto_requires_cruise),
+        "closeGap": bool(lc_policy.close_gap),
+        "durationS": round(float(lc_policy.duration_s), 2),
+        "minSpeedMph": round(float(lc_policy.minimum_speed_mps) * 2.23693629, 1),
+        "minLaneWidthFt": round(float(lc_policy.minimum_lane_width_m) / 0.3048, 1),
+      }
+  except Exception:
+    pass
+
   info: dict[str, Any] = {
     "laneCentering": _read_bool_param(params, "LaneCentering", False),
     "laneCenteringStrengthPct": round(lc_strength / 0.015),
@@ -402,6 +431,8 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
     "forceStops": _read_bool_param(params, "ForceStops", False),
     "gentleCurveSlowdown": _read_bool_param(params, "GentleCurveSlowdown", False),
     "curveSpeedController": _read_bool_param(params, "CurveSpeedController", False),
+    "speedLimitController": _read_bool_param(params, "SpeedLimitController", False),
+    "showSpeedLimits": _read_bool_param(params, "ShowSpeedLimits", True),
     "fasterTakeoffs": _read_bool_param(params, "FasterLeadTakeoff", False),
     "coastDownhills": _read_bool_param(params, "CoastDownhills", False),
     "alphaLongitudinal": _read_bool_param(params, "AlphaLongitudinalEnabled", False),
@@ -410,6 +441,8 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
     "longitudinalPersonality": personality,
     "autoLearnEnabled": auto_learn_enabled,
   }
+  if lc_policy_info is not None:
+    info["laneChangePreferences"] = lc_policy_info
 
   if is_ford_angle:
     from openpilot.starpilot.car.ford.angle_smoothing_prefs import read_angle_smoothing_prefs

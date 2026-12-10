@@ -637,7 +637,23 @@ class TestStratosphereFeedback(unittest.TestCase):
         "ExperimentalMode": True,
         "ConvergeToSetSpeed": True,
         "CurveSpeedController": True,
+        "SpeedLimitController": False,
+        "ShowSpeedLimits": True,
         "LongitudinalPersonality": "0",
+        "LaneChangePreferences": json.dumps({
+          "version": 7,
+          "enabled": True,
+          "minimumSpeedMps": 2.2352,
+          "onePerSignal": True,
+          "autoLaneChange": True,
+          "autoDelayS": 1.0,
+          "minimumLaneWidthM": 2.7432,
+          "closeGap": True,
+          "closeGapSeconds": 0.75,
+          "durationS": 3.8333333333,
+          "turnSignalGuidance": True,
+          "autoRequiresCruise": False,
+        }).encode("utf-8"),
       })
       mgr = FeedbackManager(
         params=params,
@@ -652,7 +668,13 @@ class TestStratosphereFeedback(unittest.TestCase):
         self.assertTrue(ctx["tuning"]["experimentalMode"])
         self.assertTrue(ctx["tuning"]["convergeToSetSpeed"])
         self.assertTrue(ctx["tuning"]["curveSpeedController"])
+        self.assertFalse(ctx["tuning"]["speedLimitController"])
+        self.assertTrue(ctx["tuning"]["showSpeedLimits"])
         self.assertEqual(ctx["tuning"]["longitudinalPersonality"], "aggressive")
+        lc = ctx["tuning"]["laneChangePreferences"]
+        self.assertTrue(lc["autoLaneChange"])
+        self.assertFalse(lc["autoRequiresCruise"])
+        self.assertAlmostEqual(lc["durationS"], 3.83, places=2)
         prev = mgr.submit({
           "category": "braking",
           "severity": "annoying",
@@ -662,6 +684,9 @@ class TestStratosphereFeedback(unittest.TestCase):
         })
         self.assertIn('"convergeToSetSpeed": true', prev["markdown"])
         self.assertIn('"experimentalMode": true', prev["markdown"])
+        self.assertIn('"speedLimitController": false', prev["markdown"])
+        self.assertIn('"autoLaneChange": true', prev["markdown"])
+        self.assertIn('"autoRequiresCruise": false', prev["markdown"])
         self.assertIn('"longitudinalPersonality": "aggressive"', prev["markdown"])
         self.assertIn('"underSetSamples": 170', prev["markdown"])
         self.assertIn('"underSetMeanATarget": 0.28', prev["markdown"])
