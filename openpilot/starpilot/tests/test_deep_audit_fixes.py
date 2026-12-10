@@ -916,6 +916,15 @@ class TestDeepAuditBatchD(unittest.TestCase):
     cs.reset()
     for _ in range(25):
       self.assertIsNone(cs.cruise_accel_cap(make_m(9.3, 0.0105), 0.0, 9.3, 0.2))
+    # Tight corner exit throttle calm: while wheel is still physically cranked (10.5 /km) at 14.5 mph (6.5 m/s),
+    # positive exit accel is smoothly calmed (~0.35 m/s^2) instead of blasting +1.7 m/s^2 mid-exit (never brakes!)
+    cs.reset()
+    cap_exit = None
+    for _ in range(30):
+      cap_exit = cs.cruise_accel_cap(make_m(6.5, 0.0020), 0.0, 6.5, 1.5, measured_curvature=0.0105)
+    assert cap_exit is not None
+    self.assertGreaterEqual(cap_exit, 0.30)
+    self.assertLessEqual(cap_exit, 0.45)
     # Normal highway sweeper (1.5 /km at 65 mph = 29 m/s -> 1.26 m/s^2) remains untouched (None)
     cs.reset()
     for _ in range(20):

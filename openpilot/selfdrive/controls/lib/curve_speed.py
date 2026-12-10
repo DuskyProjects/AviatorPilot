@@ -25,10 +25,10 @@ CRUISE_HIGH_CURV_MIN_LAT_A = 0.98
 CRUISE_HIGH_CURV_HOLD_ACCEL = 0.14     # true steady speed-hold (matches SUV aero+rolling drag) when lat_demand < 1.52 m/s^2
 CRUISE_HIGH_CURV_COAST_LAT_A = 1.52
 CRUISE_SHARP_CURV_START = 0.0110       # <= 91 m radius sharp corners (leaves 8-10.5 /km 25 mph neighborhood bends untouched; Issue #21b)
-CRUISE_SHARP_CURV_LAT_A = 1.00         # ~0.10 g (~20.5 mph @ 11.5 /km, keeping CD6 EPS inside rate limits without 15 mph slam)
+CRUISE_SHARP_CURV_LAT_A = 0.65         # ~16.8 mph @ 11.5 /km (keeps CD6 EPS out of lim=2 saturation without touching <=10.5 /km bends)
 CRUISE_SHARP_MIN_SPEED_MPS = 6.9       # ~15.4 mph floor for 8-25 /km corners (clean 90-deg city turn entry)
 CRUISE_HAIRPIN_MIN_SPEED_MPS = 6.8     # ~15.2 mph floor for extreme >= 25 /km hairpins (Route 2f Seg 23/33)
-STEER_SHORTFALL_MIN_SPEED = 6.5
+STEER_SHORTFALL_MIN_SPEED = 6.8
 STEER_SHORTFALL_MIN_CURV = 0.0020
 STEER_SHORTFALL_MIN_LAT_A = 1.45
 STEER_SHORTFALL_CONFIRM_S = 0.15
@@ -203,19 +203,19 @@ class CurveSpeed:
       else:
         consec_brake = 0
 
-      if v_ego >= CRUISE_HIGH_CURV_MIN_SPEED and curv >= CRUISE_HIGH_CURV_LO:
+      if (v_ego >= CRUISE_HIGH_CURV_MIN_SPEED and curv >= CRUISE_HIGH_CURV_LO) or curv >= CRUISE_SHARP_CURV_START:
         consec_high_curv += 1
         if consec_high_curv >= 2:
           best_high_curv = max(best_high_curv, curv)
           best_high_curv_lat = max(best_high_curv_lat, lat_demand)
-          if curv >= CRUISE_SHARP_CURV_START:
-            # Tight 90-deg city corners & hairpins (>= 11 /km, <= 91 m radius): progressively ease entry
-            # speed (-0.65 m/s^2 at 11 /km -> -1.25 m/s^2 at 18+ /km) while respecting a realistic floor.
+          if curv >= CRUISE_SHARP_CURV_START and v_ego >= CRUISE_HIGH_CURV_MIN_SPEED:
+            # Tight 90-deg city corners & hairpins (>= 11 /km, <= 91 m radius): ease entry speed before
+            # turn-in while respecting a realistic floor so we never crawl at 12-14 mph.
             v_floor = CRUISE_HAIRPIN_MIN_SPEED_MPS if curv >= 0.025 else CRUISE_SHARP_MIN_SPEED_MPS
             v_sharp = max(v_floor, math.sqrt(CRUISE_SHARP_CURV_LAT_A / curv))
             if v_ego > v_sharp:
               need = (v_sharp * v_sharp - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
-              sharp_max_brake = float(np.interp(curv, [CRUISE_SHARP_CURV_START, 0.0180], [0.65, 1.25]))
+              sharp_max_brake = float(np.interp(curv, [CRUISE_SHARP_CURV_START, 0.0150], [1.10, 1.25]))
               best_brake_need = min(best_brake_need, max(-sharp_max_brake, need))
       else:
         consec_high_curv = 0
@@ -239,7 +239,7 @@ class CurveSpeed:
       hc_frac = float(np.clip((best_high_curv - CRUISE_HIGH_CURV_LO) / (CRUISE_HIGH_CURV_HI - CRUISE_HIGH_CURV_LO), 0.0, 1.0))
       hc_floor = (
         CRUISE_TRUE_COAST
-        if (is_sharp_curv or best_high_curv_lat >= CRUISE_HIGH_CURV_COAST_LAT_A)
+        if ((is_sharp_curv and v_ego >= CRUISE_HIGH_CURV_MIN_SPEED) or best_high_curv_lat >= CRUISE_HIGH_CURV_COAST_LAT_A)
         else CRUISE_HIGH_CURV_HOLD_ACCEL
       )
       hc_cap = float(1.10 - (1.10 - hc_floor) * hc_frac)
@@ -250,6 +250,11 @@ class CurveSpeed:
     # if sustained) so lateral demand (curv * v^2) drops back inside steering authority.
     des_abs = abs(float(desired_curvature)) if np.isfinite(desired_curvature) else 0.0
     meas_abs = abs(float(measured_curvature)) if np.isfinite(measured_curvature) else 0.0
+    if not steering_pressed and meas_abs >= 0.0065 and v_ego >= CRUISE_MIN_SPEED:
+      # Positive-only exit throttle calm when the steering rack is still physically cranked into a tight
+      # corner (>= 6.5 /km): prevents +1.7 m/s^2 full-throttle exit blasts before the wheel unwinds (zero braking).
+      exit_cap = float(np.interp(meas_abs, [0.0065, 0.0105], [0.85, 0.35]))
+      raw_cap = exit_cap if raw_cap is None else min(raw_cap, exit_cap)
     des_lat = des_abs * v_ego * v_ego
     shortfall = (
       not steering_pressed
