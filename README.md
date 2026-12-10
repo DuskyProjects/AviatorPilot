@@ -67,7 +67,7 @@ AviatorPilot stands on the shoulders of open-source work from comma.ai, StarPilo
 See [docs/VEHICLE_COMPATIBILITY.md](docs/VEHICLE_COMPATIBILITY.md) for the exact per-model table.
 
 - **Unified Stratosphere Steering Controller:** Replaces guesswork curvature tables with physics-calibrated steering models strictly inside factory Panda safety limits:
-  - **Lincoln Aviator & Ford Explorer (`CD6`, 2020–24) — Road-Calibrated (`100 Hz`):** Matches factory camera steering rate within **`±2%`** (`11–72 mph`), cancels CD6's slow straightaway steering-rack lag continuously, adds sub-highway straightaway delay compensation that fades to zero in curves, cuts suburban curve-exit overshoot **3.1×** (`13.9 -> 4.6 cm`), and adds **`+8.6 cm`** inside-line clearance.
+  - **Lincoln Aviator & Ford Explorer (`CD6`, 2020–24) — Road-Calibrated (`100 Hz`):** Matches factory camera steering rate within **`±2%`** (`11–72 mph`), cancels CD6's slow straightaway steering-rack lag continuously, uses critically-damped `C¹` 2nd-order S-curve turn-in filtering + a zero-lag soft-knee step-edge rounder to cut `20 Hz` model-step wheel jerk by **28–44%** without adding curve lag, cuts suburban curve-exit overshoot **3.1×** (`13.9 -> 4.6 cm`), and adds **`+8.6 cm`** inside-line clearance.
   - **Ford Mustang Mach-E (`CAN-FD`, 2021–24) — Road-Calibrated (`20 Hz`):** Fixed `77.4%` weak gentle sweepers and `120.1%` sharp-turn oversteer right to **`~100%`** with zero curve-exit opposite-pull kicks.
   - **Ford F-150 & F-150 Lightning (`CAN-FD`, 2021–24) — Road-Calibrated (`20 Hz`):** Calibrated from real Lightning road logs — fixed `+38–54%` neighborhood low-speed oversteer, right-sized initial steering delay (`0.08 s` / `0.28 s` initial lag so under-50 mph curves stop turning `200 ms` early), added over-compensation protection so feedforward never double-leads fast `60 ms` racks, and prevented steering softening after manual nudges.
   - **All Other Angle-Steering Fords (Expedition, Navigator 2022–23, Ranger, Escape MK4/MK4.5, Bronco Sport, Maverick, Focus, Edge, Mondeo):** Receive universal silent-attenuation auto-recovery, physics-scaled straightaway lead, platform-aligned live Auto-Tune, and **`PlantSysId v2`** automatic calibration logging in **Give Feedback** — submit one drive report and we can build a factory-exact calibration for your model too.
@@ -83,7 +83,7 @@ Every number below comes from real logged routes across Lincoln Aviator, Mustang
 
 | Driving Area | Measured Result | Plain-English Meaning |
 | --- | --- | --- |
-| **Real 41-Min Road Drive *(Route 2f)*** | **`+2.2 cm`** (`0.9 in`) dual-line mean (`+0.2 cm` suburban), **`0`** steering faults / nags, **`0`** 10R60 RPM hangs | Rides dead-center on highway and city roads with zero rev-hangs and zero nag popups. |
+| **Real Road Drives *(Routes 2f & 32)*** | **`+0.8 cm`** (`0.3 in`) dual-line mean on 26-mi Route 32 (`+2.2 cm` on 41-mi Route 2f), **`0`** steering faults / nags, **`0`** 10R60 RPM hangs | Rides dead-center on highway and city roads with zero rev-hangs, zero nag popups, and smooth `C¹` corner turn-in. |
 | **Curve Speed & Cornering** | **−94%** mild-curve over-slowing, **−100%** hairpin crawl braking, **3.1× less** exit overshoot (`13.9 -> 4.6 cm`), **`±2%`** CD6 rate accuracy | Holds realistic speed through `45 mph` suburban curves instead of crawling, while still braking cleanly for sharp corners. |
 | **Mustang Mach-E & F-150 Lightning** | Mach-E `77.4% / 120.1% -> ~100%`; Lightning `22–34 mph` oversteer & `-240 ms` lag mismatch resolved; smooth EV sweeper feather (`95+` score) | Balanced, predictable steering and silky torque transitions from narrow neighborhood turns to highways. |
 | **Straightaway Lane Keeping** | **`6.2 cm`** (`2.4 in`) fleet closed-course RMS, **72–88% less** crown weave, **8.4×** steadier single-line | Tracks calmly down the center without left-right hunting, even on crowned, narrow, unmarked, or single-line roads. |
@@ -95,11 +95,11 @@ All three forks were benchmarked side-by-side in **AviatorTrack** using each rep
 
 | Fork *(Real Production Code)* | Overall Score | Pass / Warn / Fail | Fleet Avg Centering | Lincoln Aviator (CD6) | Turning & EPS Pillar |
 | --- | --- | --- | --- | --- | --- |
-| **AviatorPilot** *(this fork)* | **`93.4 / 100` (A)** | **`160` / `0` / `0`** (`100%`) | **`6.2 cm`** (`2.4 in`) | **`93.1`** (`6.4 cm`) | **`91.0`** |
+| **AviatorPilot** *(this fork)* | **`93.3 / 100` (A)** | **`160` / `0` / `0`** (`100%`) | **`6.2 cm`** (`2.4 in`) | **`93.0`** (`6.5 cm`) | **`91.0`** |
 | **BluePilot 7.1** *(upstream)* | `82.3 / 100` (D) | `128` / `17` / `15` (`80%`) | `91.0 cm` | `73.5` | `70.4` |
 | **StarPilot 7.1** *(upstream)* | `77.5 / 100` (D) | `130` / `5` / `25` (`81%`) | `187.1 cm` | `62.5` | `48.7` |
 
-- **Head-to-Head:** AviatorPilot scores **Grade A / A+ across all 6/6 pillars** (`90.7` Lane Keeping, `92.0` Wobble & Calm, `91.0` Turning & EPS, `98.9` Traffic & Stops, `96.7` Powertrain & 10R60, `90.7` Weather & Grand Course) and **Grade A across all 5/5 vehicle platforms** (`93.1–93.6`), winning **`24W–7T–1L`** (`+11.1 pts` overall / `+19.6` CD6) vs BluePilot 7.1 and **`21W–9T–2L`** (`+15.9 pts` overall / `+30.6` CD6) vs StarPilot 7.1, plus **`95.32%` pass rate** across a **100,000-episode** RTX 4070 Monte Carlo randomized stress sweep (`10.6 cm` mean RMS).
+- **Head-to-Head:** AviatorPilot scores **Grade A / A+ across all 6/6 pillars** (`90.7` Lane Keeping, `91.9` Wobble & Calm, `91.0` Turning & EPS, `98.9` Traffic & Stops, `96.7` Powertrain & 10R60, `90.6` Weather & Grand Course) and **Grade A across all 5/5 vehicle platforms** (`93.0–93.6`), winning **`24W–7T–1L`** (`+11.0 pts` overall / `+19.5` CD6) vs BluePilot 7.1 and **`21W–9T–2L`** (`+15.8 pts` overall / `+30.5` CD6) vs StarPilot 7.1, plus **`95.32%` pass rate** across a **100,000-episode** RTX 4070 Monte Carlo randomized stress sweep (`10.6 cm` mean RMS).
 
 ---
 

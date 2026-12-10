@@ -12,8 +12,13 @@ from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.values import CAR, FORD_ANGLE_CARS, FORD_CD6_CARS
 from openpilot.starpilot.car.ford.stratosphere_controller import (
   ExactFopdtInverseFF,
+  MODEL_CANFD_MACHE_20HZ,
   MODEL_CD6_100HZ,
   StratosphereController,
+  _CD6_STEP_KNEE_SLOPE,
+  _CD6_STEP_KNEE_V_BP,
+  _CD6_STEP_KNEE_VALS,
+  _interp_1d,
   platform_model_for,
 )
 
@@ -875,6 +880,85 @@ class TestStratosphereController(unittest.TestCase):
       pas_nom = [k * m for k, m in zip(ks, m_nom)]
       max_slope_nom = max((pas_nom[i + 1] - pas_nom[i]) / (ks[i + 1] - ks[i]) for i in range(len(ks) - 1))
       self.assertLessEqual(max_slope_low, max(max_slope_nom, m_nom[-1]) * 1.02, msg=f"Mid-curve gain cliff on {fp}")
+
+  def test_cycle8_scurve_ff_smoothness_and_cd6_soft_knee_step_rounder(self):
+    """Cycle-8 / Route 32: C1 2nd-order S-curve FOPDT LPF, straight_lead 2nd pole, and CD6 soft-knee step rounder."""
+    # 1. ExactFopdtInverseFF 2nd-order S-curve LPF eliminates tick-1 step impulse while converging cleanly
+    #    on BOTH CD6 (100 Hz) and CAN-FD Mach-E / trucks / SUVs (20 Hz).
+    for model, dt, delay in ((MODEL_CD6_100HZ, 0.01, 0.42), (MODEL_CANFD_MACHE_20HZ, 0.05, 0.05)):
+      ff = ExactFopdtInverseFF(dt=dt, model=model)
+      v = 16.0
+      yr = [0.0032 * min(1.0, (0.15 + tt) / 0.5) * v for tt in MODEL_T_IDXS]
+      vals = []
+      steps = int(round(0.35 / dt))
+      for _ in range(steps):
+        ff.update(0.00095, v, yr, delay, lane_centering_enabled=True)
+        vals.append(abs(ff.last_total_ff))
+      # C1 S-curve: tick-1 impulse is a small fraction of settled FF (vs 1st-order instant jump)
+      self.assertGreater(vals[-1], 0.00010, msg=model.family)
+      self.assertLess(vals[0], vals[-1] * 0.35, msg=f"Tick-1 FF impulse too sharp on {model.family}")
+
+    # 2. straight_lead 35 ms C1 output pole smoothly shapes discrete steps & decays continuously on curve entry
+    ff_sl = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    yr_zero = [0.0] * len(MODEL_T_IDXS)
+    for _ in range(20):
+      ff_sl.update(0.0, 28.0, yr_zero, 0.42, lane_centering_enabled=True)
+    sl_vals = []
+    for _ in range(25):
+      ff_sl.update(0.00025, 28.0, yr_zero, 0.42, lane_centering_enabled=True)
+      sl_vals.append(abs(ff_sl.last_straight_lead))
+    peak_sl = max(sl_vals)
+    self.assertGreater(peak_sl, 5e-5)
+    self.assertLess(sl_vals[0], peak_sl * 0.50)
+    # When road curvature rises and gates straight_lead off, output decays smoothly (no 1-tick cliff to 0)
+    lead_before = abs(ff_sl.last_straight_lead)
+    ff_sl.update(0.00025, 28.0, yr_zero, 0.42, lane_centering_enabled=True, road_k_damper=0.0015)
+    lead_after = abs(ff_sl.last_straight_lead)
+    self.assertGreater(lead_after, 0.0)
+    self.assertLess(lead_after, lead_before)
+
+    # 3. CD6 100 Hz stateless soft-knee step-edge rounder:
+    #    - Micro-corrections (<= pa_knee) pass at 1.000x ZERO lag.
+    #    - Sudden > pa_knee step spikes attenuate monotonically without overshoot.
+    #    - Inactive during steeringPressed or hard saturation (lat_ctl_lim_stat=2).
+    v_hwy = 30.0
+    knee_hwy = _interp_1d(v_hwy, _CD6_STEP_KNEE_V_BP, _CD6_STEP_KNEE_VALS)
+
+    ctrl_micro = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2)
+    ctrl_micro.autotuner = None
+    cc_m = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_m.actuators.curvature = 0.000015  # ~0.00043 rad < knee_hwy (0.00070)
+    cs_m = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v_hwy, vEgoRaw=v_hwy).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+    )
+    res_m = ctrl_micro.update_angle_strategy(cc_m.as_reader(), cs_m, cc_m.as_reader().actuators)
+    expected_unrounded = (ctrl_micro.bp_kappa_cmd + ctrl_micro.last_smith_trim) * ctrl_micro.last_lookahead_m
+    self.assertLess(abs(expected_unrounded), knee_hwy)
+    self.assertAlmostEqual(res_m.path_angle, expected_unrounded, places=6)
+
+    ctrl_spike = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2)
+    ctrl_spike.autotuner = None
+    cc_s = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_s.actuators.curvature = 0.00008  # ~0.0023 rad > 2x knee_hwy (0.00070), below soft_roc (0.0018) after rounding
+    res_s = ctrl_spike.update_angle_strategy(cc_s.as_reader(), cs_m, cc_s.as_reader().actuators)
+    raw_spike = (ctrl_spike.bp_kappa_cmd + ctrl_spike.last_smith_trim) * ctrl_spike.last_lookahead_m
+    expected_rounded = knee_hwy + _CD6_STEP_KNEE_SLOPE * (raw_spike - knee_hwy)
+    self.assertGreater(raw_spike, knee_hwy * 2.0)
+    self.assertAlmostEqual(res_s.path_angle, expected_rounded, places=6)
+    self.assertLess(res_s.path_angle, raw_spike)
+
+    # Bypassed during driver override (steeringPressed=True)
+    ctrl_ov = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2)
+    ctrl_ov.autotuner = None
+    cs_ov = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v_hwy, vEgoRaw=v_hwy, steeringPressed=True).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.2, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=1,
+    )
+    res_ov = ctrl_ov.update_angle_strategy(cc_s.as_reader(), cs_ov, cc_s.as_reader().actuators)
+    self.assertGreater(res_ov.path_angle, res_s.path_angle)
 
 
 if __name__ == "__main__":

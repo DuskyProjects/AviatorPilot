@@ -116,6 +116,12 @@ _CD6_CURV_HI_VALS = (0.00220, 0.00090)
 # Smooth symmetric filter on |kappa| feeding lookahead_m(): avoids cycle-to-cycle knee chatter
 # without latching elevated curve gain M_hi across straightaway zero-crossings (Route 2a fix).
 _LOOK_KAPPA_TAU_S = 0.20
+# Stateless CD6 100 Hz soft-knee step-edge rounder (rad/tick at 100 Hz): passes normal smooth
+# steering & micro-corrections (<= knee) at 1.000x zero lag, while rounding sudden 20 Hz modelV2
+# staircase step jumps above knee at _CD6_STEP_KNEE_SLOPE without momentum windup (Route 32).
+_CD6_STEP_KNEE_V_BP = (10.0, 20.0, 30.0)
+_CD6_STEP_KNEE_VALS = (0.0030, 0.0015, 0.00070)
+_CD6_STEP_KNEE_SLOPE = 0.42
 
 # 2. Mustang Mach-E CAN-FD 20 Hz (GE1 LJ9C-14D003-GA):
 # Calibrated directly from Issue #10 PlantSysId (n=2,357, R^2=0.976-0.988) + Issue #2 62-min highway drive:
@@ -334,31 +340,29 @@ MODEL_CD6_100HZ = FordPlatformModel(
   lookahead_hi_m=_CD6_LOOKAHEAD_HI_M,
   lookahead_lo_t_s=_CD6_LOOKAHEAD_LO_T_S,
   lookahead_hi_t_s=_CD6_LOOKAHEAD_HI_T_S,
-  inv_entry_scale=0.85,
-  inv_entry_scale_hwy=0.68,
+  inv_entry_scale=0.80,
+  inv_entry_scale_hwy=0.46,
   inv_exit_scale=0.42,
-  inv_exit_scale_hwy=0.30,
-  inv_deadtime_scale=0.85,
-  inv_deadtime_scale_hwy=0.78,
+  inv_exit_scale_hwy=0.38,
+  inv_deadtime_scale=0.82,
+  inv_deadtime_scale_hwy=0.60,
   inv_max_abs_kappa=0.00080,
-  inv_max_lat_accel=0.28,
+  inv_max_lat_accel=0.20,
   inv_deadzone_city=0.00012,
   inv_deadzone_hwy=0.000045,
-  inv_lpf_city_s=0.055,
-  inv_lpf_hwy_s=0.065,
-  # Route 27 & 29 100 Hz straightaway FOPDT fit (R^2 = 0.929-0.955, no wire-hold): CD6 Nexteer
-  # PSCM slows its internal rack pole from ~130 ms in curves to 280-360 ms on straightaways.
-  # Exact pole-zero cancellation (tau_zero*s + 1)/(tau_pole*s + 1) = 1 + T_lead*s/(tau_pole*s + 1)
-  # with T_lead=0.16 s / tau_pole=0.14 s (suburban, tau_zero=0.30 s) and 0.12 s / 0.16 s (highway,
-  # tau_zero=0.28 s) cancels the slow straightaway pole continuously from frame 1 (+9-11 deg phase
-  # margin @ 0.17 Hz) while rolling off cleanly above ~1.1 Hz with zero steering buzz.
-  straight_lead_tau_s=0.24,
-  straight_lead_tau_hwy_s=0.21,
-  straight_pole_city_s=0.11,
-  straight_pole_hwy_s=0.11,
-  straight_lead_max_abs=0.00035,
-  straight_lead_e2e_cap_s=0.15,
-  straight_lead_accel_cap=0.20,
+  inv_lpf_city_s=0.065,
+  inv_lpf_hwy_s=0.130,
+  # Route 27/29/32 100 Hz straightaway FOPDT fit: CD6 Nexteer PSCM slows its internal rack pole
+  # on straightaways. Smooth 2nd-order C1 pole-zero cancellation (T_lead=0.18 s / tau_pole=0.13 s
+  # suburban, 0.20 s / 0.15 s highway + 35 ms C1 second pole -> df/dt(0)=0, -40 dB/dec above 3 Hz)
+  # keeps full 0.25 Hz highway weave margin while eliminating discrete wheel-jerk steps (Route 32).
+  straight_lead_tau_s=0.18,
+  straight_lead_tau_hwy_s=0.20,
+  straight_pole_city_s=0.13,
+  straight_pole_hwy_s=0.15,
+  straight_lead_max_abs=0.00028,
+  straight_lead_e2e_cap_s=0.13,
+  straight_lead_accel_cap=0.18,
 )
 
 MODEL_CANFD_BOF_20HZ = FordPlatformModel(
@@ -380,8 +384,8 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   inv_max_abs_kappa=0.00042,
   inv_deadzone_city=0.00012,
   inv_deadzone_hwy=0.000045,
-  inv_lpf_city_s=0.06,
-  inv_lpf_hwy_s=0.06,
+  inv_lpf_city_s=0.095,
+  inv_lpf_hwy_s=0.095,
   # Issue #13 PlantSysId v2 (n=2,827, R^2=0.905) measured RL38 sub-highway straightaway tau=120 ms
   # (vs 60 ms in curves): gentle 0.045 s straightaway pole lead paired with +0.04 s sub-highway delay boost.
   straight_lead_tau_s=0.055,
@@ -412,8 +416,8 @@ MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
   inv_max_abs_kappa=0.00048,
   inv_deadzone_city=0.00012,
   inv_deadzone_hwy=0.000045,
-  inv_lpf_city_s=0.06,
-  inv_lpf_hwy_s=0.06,
+  inv_lpf_city_s=0.095,
+  inv_lpf_hwy_s=0.095,
   # Gentle continuous straightaway lead tuned for Mach-E's crisp GE1 rack (zero curve-exit kick)
   straight_lead_tau_s=0.055,
   straight_lead_tau_hwy_s=0.085,
@@ -438,8 +442,8 @@ MODEL_CANFD_SUV_20HZ = FordPlatformModel(
   inv_max_abs_kappa=0.00060,
   inv_deadzone_city=0.00012,
   inv_deadzone_hwy=0.000075,
-  inv_lpf_city_s=0.06,
-  inv_lpf_hwy_s=0.06,
+  inv_lpf_city_s=0.095,
+  inv_lpf_hwy_s=0.095,
   straight_lead_tau_s=0.060,
   straight_lead_tau_hwy_s=0.050,
   straight_pole_city_s=0.09,
@@ -463,8 +467,8 @@ MODEL_CAN_C2_CD4_20HZ = FordPlatformModel(
   inv_max_abs_kappa=0.00058,
   inv_deadzone_city=0.00012,
   inv_deadzone_hwy=0.000075,
-  inv_lpf_city_s=0.06,
-  inv_lpf_hwy_s=0.06,
+  inv_lpf_city_s=0.095,
+  inv_lpf_hwy_s=0.095,
   # Physics-scaled continuous straightaway pole cancellation for 20 Hz Classic CAN C2/CD4 racks (tau~170-190 ms)
   straight_lead_tau_s=0.12,
   straight_lead_tau_hwy_s=0.13,
@@ -505,8 +509,10 @@ class ExactFopdtInverseFF:
     self.dt = max(float(dt), 1e-3)
     self.model = model
     self.cfg = model.plant_config
+    self._ff_lpf1: float = 0.0
     self._ff_lpf: float = 0.0
     self._lead_filt: float | None = None
+    self._lead_out_lpf: float = 0.0
     self._road_kappa_dc: float | None = None
     self.last_dead_ff: float = 0.0
     self.last_pole_ff: float = 0.0
@@ -515,7 +521,7 @@ class ExactFopdtInverseFF:
 
   @property
   def is_reset(self) -> bool:
-    return self._lead_filt is None and self._ff_lpf == 0.0
+    return self._lead_filt is None and self._ff_lpf == 0.0 and self._ff_lpf1 == 0.0
 
   def clamp_state(self, admitted_kappa: float) -> None:
     """Prevent lead filter from accumulating backlog outside the admitted curvature envelope."""
@@ -523,8 +529,10 @@ class ExactFopdtInverseFF:
       self._lead_filt = float(admitted_kappa)
 
   def reset(self) -> None:
+    self._ff_lpf1 = 0.0
     self._ff_lpf = 0.0
     self._lead_filt = None
+    self._lead_out_lpf = 0.0
     self._road_kappa_dc = None
     self.last_dead_ff = 0.0
     self.last_pole_ff = 0.0
@@ -568,8 +576,10 @@ class ExactFopdtInverseFF:
     cfg = self.cfg
     m = self.model
     if bypass or not math.isfinite(kappa_ref) or not math.isfinite(v_ego) or v_ego < cfg.preview_min_speed_mps:
+      self._ff_lpf1 = 0.0
       self._ff_lpf = 0.0
       self._lead_filt = float(kappa_ref) if math.isfinite(kappa_ref) else None
+      self._lead_out_lpf = 0.0
       self.last_dead_ff = 0.0
       self.last_pole_ff = 0.0
       self.last_total_ff = 0.0
@@ -604,8 +614,8 @@ class ExactFopdtInverseFF:
       inv_v = 1.0 / max(v_ego, 1.0)
       k_now = _interp_model_yaw_rate(t0, yaw_rates) * inv_v
       k_adv = _interp_model_yaw_rate(t_eval, yaw_rates) * inv_v
-      # Central difference on smooth modelV2 horizon (dt_diff=0.16 s) -> near-zero noise!
-      dt_diff = 0.16
+      # Smooth central difference on modelV2 horizon (dt_diff=0.18 s -> 0.36 s span) for silky jerk-free slope!
+      dt_diff = 0.18
       t_lo = max(0.0, t_eval - dt_diff)
       t_hi = t_eval + dt_diff
       k_lo = _interp_model_yaw_rate(t_lo, yaw_rates) * inv_v
@@ -707,14 +717,20 @@ class ExactFopdtInverseFF:
       dead_ff = dead_raw * scale_ff
       pole_ff = pole_raw * scale_ff
 
-    # Light speed-scheduled LPF on FOPDT inverse FF for smooth 100 Hz / 20 Hz actuation
+    # Critically-damped 2nd-order S-curve LPF on FOPDT inverse FF: same low-frequency group delay
+    # as a 1st-order LPF of lpf_tau, but C1-smooth zero initial slope (-40 dB/dec) eliminates
+    # discrete 20 Hz modelV2 step jerks on corner turn-in ("robotic wheel snap" fix, Route 32).
     lpf_tau = _interp_1d(v_ego, (16.0, 24.0), (m.inv_lpf_city_s, m.inv_lpf_hwy_s))
-    alpha_ff = self.dt / (max(lpf_tau, 1e-3) + self.dt)
-    self._ff_lpf += alpha_ff * (raw_ff - self._ff_lpf)
+    stage_tau = max(0.5 * lpf_tau, 1e-3)
+    alpha_ff = self.dt / (stage_tau + self.dt)
+    self._ff_lpf1 += alpha_ff * (raw_ff - self._ff_lpf1)
+    self._ff_lpf += alpha_ff * (self._ff_lpf1 - self._ff_lpf)
     # Never leak a decaying inward LPF tail into an EPS-saturated direction (inward_ff_scale == 0.0).
     if math.isfinite(inward_ff_scale) and inward_ff_scale <= 0.0 and float(kappa_ref) * self._ff_lpf > 0.0:
+      self._ff_lpf1 = 0.0
       self._ff_lpf = 0.0
-    if abs(self._ff_lpf) < 1e-7 and raw_ff == 0.0:
+    if abs(self._ff_lpf) < 1e-7 and abs(self._ff_lpf1) < 1e-7 and raw_ff == 0.0:
+      self._ff_lpf1 = 0.0
       self._ff_lpf = 0.0
 
     # 3. Straightaway non-model residual lead AND lane-change temporal rack-pole lead.
@@ -759,15 +775,27 @@ class ExactFopdtInverseFF:
     straight_gate = road_straight_gate * cmd_straight_gate
     lead_sched = _interp_1d(v_ego, (18.0, 25.0), (m.straight_lead_tau_s, m.straight_lead_tau_hwy_s))
     base_lead = (lead_sched if lane_centering_enabled else min(lead_sched, m.straight_lead_e2e_cap_s)) * (1.0 - ff_activity)
-    # Taper anti-hunt derivative boost at freeway speeds (Route 2d Seg 30) so high-speed reversals
-    # never kick -0.14 /km straight_lead spikes into the next half-cycle.
-    extra_lead = cfg.damper_extra_lead_s * _interp_1d(v_ego, (20.0, 27.0), (1.0, 0.25))
+    # Taper anti-hunt derivative boost at freeway speeds (Route 2d Seg 30 / Route 32 Seg 19) so high-speed
+    # reversals stay calm without kicking derivative spikes into the next half-cycle.
+    extra_lead = cfg.damper_extra_lead_s * _interp_1d(v_ego, (20.0, 27.0), (1.0, 0.10))
     net_lead_tau = (base_lead + extra_lead * h) * straight_gate
     # Exact pole-cancelled lead: kappa_ref passes through with ZERO lag on large steps/evasive maneuvers,
     # while ONLY the extra straightaway derivative lead bonus is bounded by lateral accel & max_abs.
     scale_lead = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
     lead_cap = min(m.straight_lead_max_abs, m.straight_lead_accel_cap / max(v_ego * v_ego, 1.0))
-    lead_bonus = _clip(net_lead_tau * df_dt, -lead_cap, lead_cap) * scale_lead
+    raw_lead_bonus = _clip(net_lead_tau * df_dt, -lead_cap, lead_cap) * scale_lead
+    # On 100 Hz CD6, a 35 ms second pole gives C1-smooth zero initial slope on 20 Hz modelV2 steps
+    # while keeping >99% phase margin at 0.2 Hz and decaying smoothly when straight_gate drops on
+    # corner entry. 20 Hz CAN-FD/CAN platforms already step at 50 ms so keep zero added lag there.
+    if self.dt <= 0.02:
+      alpha_lo = self.dt / (0.035 + self.dt)
+      self._lead_out_lpf += alpha_lo * (raw_lead_bonus - self._lead_out_lpf)
+      if abs(self._lead_out_lpf) < 1e-7 and raw_lead_bonus == 0.0:
+        self._lead_out_lpf = 0.0
+      lead_bonus = self._lead_out_lpf
+    else:
+      self._lead_out_lpf = raw_lead_bonus
+      lead_bonus = raw_lead_bonus
     straight_out = float(kappa_ref) + lead_bonus
 
     self.last_dead_ff = dead_ff
@@ -1211,7 +1239,19 @@ class StratosphereController:
 
     path_angle = min(FORD_PATH_ANGLE_MAX, max(FORD_PATH_ANGLE_MIN, path_angle))
 
-    # 12. Panda-safe Soft ROC + Nexteer EPS Current/Thermal/SteerReactnLimr Guards
+    # 12. CD6 100 Hz stateless soft-knee step-edge rounder:
+    #     Leaves normal smooth ramps & micro-corrections (<= pa_knee) at 1.000x ZERO lag
+    #     (100% phase margin at 0.25 Hz weave & crisp 90-deg turns) while rounding off sudden
+    #     20 Hz modelV2 staircase step spikes above pa_knee cleanly without momentum overshoot
+    #     + Panda-safe Soft ROC & Nexteer EPS Current/Thermal/SteerReactnLimr Guards.
+    if self._is_cd6 and not CS.out.steeringPressed and not in_hard_sat:
+      pa_delta = path_angle - self.shared.path_angle_last
+      pa_knee = _interp_1d(v_ego, _CD6_STEP_KNEE_V_BP, _CD6_STEP_KNEE_VALS)
+      if abs(pa_delta) > pa_knee:
+        path_angle = self.shared.path_angle_last + math.copysign(
+          pa_knee + _CD6_STEP_KNEE_SLOPE * (abs(pa_delta) - pa_knee), pa_delta
+        )
+
     soft_roc = _interp_1d(v_ego, _SOFT_ROC_SPEED_BP, _SOFT_ROC_VALS) * self._cadence_scale
     if self._is_cd6 and chassis_drive_mode in (7, 8, 9):
       soft_roc *= 0.92
