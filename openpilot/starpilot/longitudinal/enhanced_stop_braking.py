@@ -55,6 +55,12 @@ def distance_target(speed, acceleration, distance, delay, *, existing_brake=Fals
     target = max(MIN_ACCEL, min(-0.4, kinematic))
   else:
     target = max(MIN_ACCEL, -future_speed**2 / (2 * max(remaining, .01)))
+  if 0. < speed < 1.8:
+    # Prevent 1 / max(remaining, 0.01) from slamming -3.5 m/s^2 in the final foot at walking pace
+    # (Issue #21c): -1.25 m/s^2 stops from 0.6 m/s (1.3 mph) in ~5.5 in smoothly, ramping back to
+    # full -3.5 m/s^2 authority by 1.8 m/s (4.0 mph).
+    crawl_floor = -1.25 - 2.25 * max(0.0, (speed - 0.6) / 1.2)
+    target = max(target, crawl_floor)
   if approach_decel is not None:
     # Keep the braking that made the handoff reachable and ease it out at walking pace.
     target = min(target, max(MIN_ACCEL, approach_decel, -speed / .25))

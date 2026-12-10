@@ -663,6 +663,8 @@ class Controls:
       _prefs = getattr(self, "live_steering_preferences", None)
       _safe_mode = bool(_prefs.current.safe_mode) if _prefs is not None else bool(getattr(self, "_startup_safe_mode", False))
       if not self.sm.valid['lateralManeuverPlan'] and not _safe_mode:
+        lc_dir_enum = model_v2.meta.laneChangeDirection
+        lc_dir = -1 if lc_dir_enum == LaneChangeDirection.left else (1 if lc_dir_enum == LaneChangeDirection.right else 0)
         new_desired_curvature = self.uncommanded_turn_guard.update(
           desired_curvature=new_desired_curvature,
           v_ego=CS.vEgo,
@@ -675,6 +677,7 @@ class Controls:
           steering_rate_deg=float(CS.steeringRateDeg),
           torque_units_nm=(self.CP.brand == 'ford'),
           lane_change_active=model_v2.meta.laneChangeState != LaneChangeState.off,
+          lane_change_direction=lc_dir,
           model_v2=model_v2,
           model_valid=bool(self.sm.all_checks(['modelV2'])),
         )

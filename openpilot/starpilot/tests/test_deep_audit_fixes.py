@@ -893,7 +893,7 @@ class TestDeepAuditBatchD(unittest.TestCase):
         lift_ticks += 1
     self.assertGreaterEqual(lift_ticks, 55)  # >= 1.10 s continuous lift (1.25 s cap)
 
-    # Sharp 90-deg intersection corner (11.5 /km at 22 mph) smoothly slows entry speed without touching 5 /km turns
+    # Genuine tight 90-deg corner (20 /km = 50 m radius at 22 mph) smoothly slows entry speed
     cs = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
     t_idx = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
     def make_m(v, curv):
@@ -904,9 +904,18 @@ class TestDeepAuditBatchD(unittest.TestCase):
       )
     cap90 = None
     for _ in range(30):
-      cap90 = cs.cruise_accel_cap(make_m(9.9, 0.0115), 0.0, 9.9, 0.0)
+      cap90 = cs.cruise_accel_cap(make_m(9.9, 0.020), 0.0, 9.9, 0.0)
     assert cap90 is not None
     self.assertLess(cap90, -0.50)
+    # Issue #21b: gentle 25 mph neighborhood curve (10 /km = 100 m radius, lat=1.25 m/s^2) must NOT brake!
+    cs.reset()
+    for _ in range(30):
+      cap_nbhd = cs.cruise_accel_cap(make_m(11.2, 0.010), 0.0, 11.2, 0.2)
+      self.assertTrue(cap_nbhd is None or cap_nbhd >= 0.0, f"Unexpected neighborhood brake cap={cap_nbhd}")
+    # Route 36 Seg 21: 20.8 mph (9.3 m/s) gentle 10.5 /km curve (lat=0.91 m/s^2) remains untouched (None)
+    cs.reset()
+    for _ in range(25):
+      self.assertIsNone(cs.cruise_accel_cap(make_m(9.3, 0.0105), 0.0, 9.3, 0.2))
     # Normal highway sweeper (1.5 /km at 65 mph = 29 m/s -> 1.26 m/s^2) remains untouched (None)
     cs.reset()
     for _ in range(20):

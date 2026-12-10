@@ -509,6 +509,81 @@ class TestUncommandedTurnGuard(unittest.TestCase):
       self.assertEqual(out_c, 0.0065)
       self.assertFalse(guard.last_clamped)
 
+  def test_issue20_post_left_turn_lane_change_grace_and_residual_curve_blocks_right_swerve(self):
+    """Issue #20 regression: a blinkered left turn (>5 mph minSpeedMph setting lane_change_active=True
+    with lane_change_direction=-1) must NOT blind right-swerve protection for 1.5 s, and residual
+    left curvature (-0.0030 /m) must not hide a +0.0032 /m unblinkered right pull behind a slow lead."""
+    guard = UncommandedTurnGuard()
+
+    # 1. Blinkered left turn with lane_change_active=True, lane_change_direction=-1 (LEFT only)
+    m_left_turn = _make_model(p_tl=0.70, lane_k=-0.0075, p_l=0.35, p_r=0.35, lead=(20.0, -0.5, 4.0, 1.0))
+    for _ in range(60):  # 0.6 s left turn
+      guard.update(
+        desired_curvature=-0.0075, v_ego=6.7, lat_active=True,
+        left_blinker=True, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=30.0,
+        lane_change_active=True, lane_change_direction=-1,
+        model_v2=m_left_turn, model_valid=True,
+      )
+      self.assertFalse(guard.last_clamped)
+
+    # 2. Blinker turns off while laneChangeState briefly lingers one frame in left direction
+    guard.update(
+      desired_curvature=-0.0040, v_ego=6.7, lat_active=True,
+      left_blinker=False, right_blinker=False, steering_pressed=False,
+      steering_torque=0.0, steering_angle_deg=12.0,
+      lane_change_active=True, lane_change_direction=-1,
+      model_v2=m_left_turn, model_valid=True,
+    )
+
+    # 3. 0.4 s later, road still carries residual left curvature (-0.0030 /m) behind close slow lead
+    #    (17.6 m ahead at 2.8 m/s vs 6.7 m/s ego). Normal gentle straightening (+0.0005) stays untouched!
+    m_residual_left = _make_model(
+      lane_k=-0.0030, p_l=0.80, p_r=0.80,
+      lead=(17.6, 0.5 * (-0.0030) * 17.6 * 17.6, 2.8, 1.0),
+    )
+    for _ in range(40):
+      out_unwind = guard.update(
+        desired_curvature=0.0005, v_ego=6.7, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=2.0,
+        lane_change_active=False, lane_change_direction=0,
+        model_v2=m_residual_left, model_valid=True,
+      )
+      self.assertEqual(out_unwind, 0.0005)
+      self.assertFalse(guard.last_clamped)
+
+    # 4. Model suddenly pulls RIGHT (+0.0032 /m) around the slow lead with NO blinker (still within 1.5 s of left turn!).
+    #    Trigger D MUST clamp it immediately because lane_change_direction=-1 only graced LEFT!
+    out = 0.0
+    for _ in range(40):
+      out = guard.update(
+        desired_curvature=0.0032, v_ego=6.7, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=-3.0,
+        lane_change_active=False, lane_change_direction=0,
+        model_v2=m_residual_left, model_valid=True,
+      )
+    self.assertTrue(guard.last_clamped)
+    self.assertLess(out, 0.0014)
+
+    # 5. A genuine right curve (+0.0040 /m) behind the same slow lead is NEVER clamped.
+    guard.reset()
+    m_real_right = _make_model(
+      lane_k=0.0040, p_l=0.80, p_r=0.80,
+      lead=(17.6, 0.5 * 0.0040 * 17.6 * 17.6, 2.8, 1.0),
+    )
+    for _ in range(40):
+      out_r = guard.update(
+        desired_curvature=0.0040, v_ego=6.7, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=-8.0,
+        lane_change_active=False, lane_change_direction=0,
+        model_v2=m_real_right, model_valid=True,
+      )
+      self.assertEqual(out_r, 0.0040)
+      self.assertFalse(guard.last_clamped)
+
 
 if __name__ == "__main__":
   unittest.main()

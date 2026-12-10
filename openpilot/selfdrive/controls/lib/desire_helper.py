@@ -87,9 +87,13 @@ class DesireHelper:
 
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
-        if not (self.policy.auto_lane_change and engaged and auto_evidence and not blindspot_detected and
+        if not (self.policy.auto_lane_change and engaged and not blindspot_detected and
                 not self.auto_signal_blocked):
           self.pre_lane_change_timer = 0.0
+        elif not auto_evidence:
+          # Tolerate brief single-frame model edge/lane flickers without resetting a 1.0 s delay
+          # back to zero (Issue #21a); auto_ready still requires live auto_evidence=True on trigger.
+          self.pre_lane_change_timer = max(0.0, self.pre_lane_change_timer - DT_MDL)
         else:
           self.pre_lane_change_timer += DT_MDL
         auto_ready = (self.policy.auto_lane_change and engaged and auto_evidence and not self.auto_signal_blocked and

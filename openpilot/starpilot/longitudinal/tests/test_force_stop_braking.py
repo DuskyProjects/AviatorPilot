@@ -61,6 +61,17 @@ class ForceStopBrakingTests(TestCase):
     self.assertEqual(distance_target(4.,0.,12.,-1.),-3.5)
     self.assertEqual(distance_target(0.,0.,0.,.5),0.)
 
+  def test_issue21c_walking_pace_final_foot_never_slams_min_accel(self):
+    # Issue #21c: at walking pace in the final foot (<= 0.6 m/s = 1.3 mph), 1/max(remaining, 0.01)
+    # must stay smoothly bounded at -1.25 m/s^2 instead of snapping to -3.5 m/s^2.
+    self.assertGreaterEqual(distance_target(0.6, -0.8, 0.52, 0.25, existing_brake=True), -1.25)
+    self.assertGreaterEqual(distance_target(0.6, 0.0, 0.50, 0.25, existing_brake=False), -1.25)
+    self.assertLessEqual(distance_target(0.6, -0.8, 0.52, 0.25, existing_brake=True), -0.4)
+    # Smoothly ramps authority back up between 0.6 and 1.8 m/s and retains full -3.5 m/s^2 at >= 1.8 m/s
+    mid = distance_target(1.2, 0.0, 0.50, 0.25, existing_brake=False)
+    self.assertAlmostEqual(mid, -2.375, places=4)
+    self.assertEqual(distance_target(1.8, 0.0, 0.50, 0.25, existing_brake=False), -3.5)
+
   def test_model_stop_handoff_softens_only_while_there_is_braking_reserve(self):
     speed, accel, delay = 15.2, -.88, .55
     distance = 87.

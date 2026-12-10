@@ -51,6 +51,7 @@ BASELINE_QUIET_PROB = 0.22
 SWERVE_MIN_SPEED_MPS = 1.5           # ~3.4 mph (active even at 10 mph slow-traffic crawl)
 SWERVE_STRAIGHT_LANE_MAX_K = 0.0022  # straight-road confirmation on lane lines or road edges
 SWERVE_EXCESS_CURV_K = 0.0045        # sharp <= 220 m radius pull off a confirmed straight road
+SWERVE_LEAD_EXCESS_K = 0.0028        # moderate pull around a close slower/stopped in-lane lead (Issue #20)
 SWERVE_DESIRE_PROB = 0.35            # unblinkered laneChange or turn desire corroboration
 SWERVE_DESIRE_EXCESS_K = 0.0025      # excess curvature when paired with unblinkered LC/turn desire
 SWERVE_LEAD_MAX_DIST_M = 28.0        # in-lane slower/slowing lead directly ahead
@@ -371,6 +372,7 @@ class UncommandedTurnGuard:
     lane_change_active: bool,
     model_v2: Any,
     model_valid: bool,
+    lane_change_direction: int = 0,
     steering_rate_deg: float = 0.0,
     torque_units_nm: bool = True,
     dt: float = DT_CTRL,
@@ -397,7 +399,10 @@ class UncommandedTurnGuard:
       return self._apply_release(desired_curvature, dt)
 
     if lane_change_active:
-      for d in (-1, 1):
+      # Apply lane-change grace only to the signaled lane-change direction when known so a
+      # blinkered left turn (>5 mph minSpeedMph) never blinds opposite-side right-swerve protection (Issue #20).
+      grace_dirs = (lane_change_direction,) if lane_change_direction in (-1, 1) else (-1, 1)
+      for d in grace_dirs:
         self._blinker_grace_until_dir[d] = max(self._blinker_grace_until_dir[d], self._t + 1.5)
       self._rearm_block_dir = 0
       self._lead_y_ema = None
@@ -572,49 +577,64 @@ class UncommandedTurnGuard:
           cand_dir = recent_lead_dir
           armed_low_speed = True
 
-      # Trigger D: Unblinkered lane-swerve / around-slow-lead guard (Issue #17).
-      # Requires confirmed straight lane lines OR straight road edges plus either a slower/slowing
-      # in-lane lead ahead or planned-path divergence crossing a confident painted lane line.
+      # Trigger D: Unblinkered lane-swerve / around-slow-lead guard (Issues #17 & #20).
+      # Uses one-sided non-curving confirmation per swerve_dir so residual opposite-direction
+      # curvature right after a turn never blinds protection against an unblinkered pull into
+      # the other direction, while clamping ref_k_dir to 0 so normal unwinds never inflate excess_k.
       if cand_dir == 0 and v_ego >= SWERVE_MIN_SPEED_MPS:
-        has_straight_lane = (
-          max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB
-          and lane_k is not None
-          and abs(lane_k) <= SWERVE_STRAIGHT_LANE_MAX_K
-        )
-        has_straight_edge = (edge_k is not None and abs(edge_k) <= SWERVE_STRAIGHT_LANE_MAX_K)
-        if has_straight_lane or has_straight_edge:
-          road_k_ref = lane_k if has_straight_lane else edge_k
-          assert road_k_ref is not None
+        for swerve_dir in (-1, 1):
+          if swerve_dir == self._rearm_block_dir or _in_grace_for(swerve_dir):
+            continue
+          has_non_curving_lane = (
+            max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB
+            and lane_k is not None
+            and (lane_k * swerve_dir) <= SWERVE_STRAIGHT_LANE_MAX_K
+          )
+          has_non_curving_edge = (
+            edge_k is not None
+            and (edge_k * swerve_dir) <= SWERVE_STRAIGHT_LANE_MAX_K
+          )
+          if not (has_non_curving_lane or has_non_curving_edge):
+            continue
+          raw_road_k = lane_k if has_non_curving_lane else edge_k
+          assert raw_road_k is not None
+          lead_proj_k = max(-0.015, min(0.015, raw_road_k))
           in_lane_slow_lead = bool(
             lead is not None
             and lead[0] <= SWERVE_LEAD_MAX_DIST_M
-            and abs(lead[1] - 0.5 * road_k_ref * lead[0] * lead[0]) <= SWERVE_LEAD_MAX_Y_M
+            and abs(lead[1] - 0.5 * lead_proj_k * lead[0] * lead[0]) <= SWERVE_LEAD_MAX_Y_M
             and (lead[2] <= v_ego + 0.5 or v_ego <= SWERVE_LEAD_LOW_SPEED_MAX_MPS)
           )
-          for swerve_dir in (-1, 1):
-            if swerve_dir == self._rearm_block_dir or _in_grace_for(swerve_dir):
-              continue
-            excess_k = (desired_curvature - road_k_ref) * swerve_dir
-            p_sw = max(p_right, p_lc_right) if swerve_dir > 0 else max(p_left, p_lc_left)
-            p_opp_sw = max(p_left, p_lc_left) if swerve_dir > 0 else max(p_right, p_lc_right)
-            sharp_swerve = (
-              excess_k >= SWERVE_EXCESS_CURV_K
-              or (p_sw >= SWERVE_DESIRE_PROB and p_opp_sw < TURN_PRED_OPPOSITE_MAX and excess_k >= SWERVE_DESIRE_EXCESS_K)
-            )
-            if not sharp_swerve:
-              continue
-            side_prob = p_r if swerve_dir > 0 else p_l
-            crossing_painted_line = bool(
-              has_straight_lane
-              and side_prob >= SWERVE_SIDE_LINE_MIN_PROB
-              and div_y is not None
-              and (div_y * swerve_dir) >= SWERVE_CROSS_DIV_Y_M
-            )
-            if in_lane_slow_lead or crossing_painted_line:
-              cand_dir = swerve_dir
-              armed_low_speed = True
-              swerve_ref_k = road_k_ref
-              break
+          in_lane_close_slow_lead = bool(
+            in_lane_slow_lead
+            and lead is not None
+            and lead[0] <= 25.0
+            and (lead[2] <= v_ego - 1.2 or lead[2] <= 3.0)
+          )
+          ref_k_dir = max(0.0, raw_road_k) if swerve_dir > 0 else min(0.0, raw_road_k)
+          excess_k = (desired_curvature - ref_k_dir) * swerve_dir
+          p_sw = max(p_right, p_lc_right) if swerve_dir > 0 else max(p_left, p_lc_left)
+          p_opp_sw = max(p_left, p_lc_left) if swerve_dir > 0 else max(p_right, p_lc_right)
+          sharp_swerve = (
+            excess_k >= SWERVE_EXCESS_CURV_K
+            or (in_lane_close_slow_lead and excess_k >= SWERVE_LEAD_EXCESS_K)
+            or (p_sw >= SWERVE_DESIRE_PROB and p_opp_sw < TURN_PRED_OPPOSITE_MAX and excess_k >= SWERVE_DESIRE_EXCESS_K)
+          )
+          if not sharp_swerve:
+            continue
+          side_prob = p_r if swerve_dir > 0 else p_l
+          crossing_painted_line = bool(
+            has_non_curving_lane
+            and abs(raw_road_k) <= SWERVE_STRAIGHT_LANE_MAX_K
+            and side_prob >= SWERVE_SIDE_LINE_MIN_PROB
+            and div_y is not None
+            and (div_y * swerve_dir) >= SWERVE_CROSS_DIV_Y_M
+          )
+          if in_lane_slow_lead or crossing_painted_line:
+            cand_dir = swerve_dir
+            armed_low_speed = True
+            swerve_ref_k = ref_k_dir
+            break
 
       if cand_dir != 0:
         # Never arm if already inside a sharp road curve or visible lane/road-edge geometry confirms a curve.

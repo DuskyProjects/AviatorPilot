@@ -24,8 +24,8 @@ CRUISE_HIGH_CURV_MIN_SPEED = 7.0
 CRUISE_HIGH_CURV_MIN_LAT_A = 0.98
 CRUISE_HIGH_CURV_HOLD_ACCEL = 0.14     # true steady speed-hold (matches SUV aero+rolling drag) when lat_demand < 1.52 m/s^2
 CRUISE_HIGH_CURV_COAST_LAT_A = 1.52
-CRUISE_SHARP_CURV_START = 0.0080
-CRUISE_SHARP_CURV_LAT_A = 0.65
+CRUISE_SHARP_CURV_START = 0.0110       # <= 91 m radius sharp corners (leaves 8-10.5 /km 25 mph neighborhood bends untouched; Issue #21b)
+CRUISE_SHARP_CURV_LAT_A = 1.00         # ~0.10 g (~20.5 mph @ 11.5 /km, keeping CD6 EPS inside rate limits without 15 mph slam)
 CRUISE_SHARP_MIN_SPEED_MPS = 6.9       # ~15.4 mph floor for 8-25 /km corners (clean 90-deg city turn entry)
 CRUISE_HAIRPIN_MIN_SPEED_MPS = 6.8     # ~15.2 mph floor for extreme >= 25 /km hairpins (Route 2f Seg 23/33)
 STEER_SHORTFALL_MIN_SPEED = 6.5
@@ -209,13 +209,14 @@ class CurveSpeed:
           best_high_curv = max(best_high_curv, curv)
           best_high_curv_lat = max(best_high_curv_lat, lat_demand)
           if curv >= CRUISE_SHARP_CURV_START:
-            # Tight 90-deg city corners & hairpins (>= 10 /km, < 100 m radius): slow smoothly before
-            # turn-in while respecting a realistic minimum corner speed floor so we never crawl at 12-14 mph.
+            # Tight 90-deg city corners & hairpins (>= 11 /km, <= 91 m radius): progressively ease entry
+            # speed (-0.65 m/s^2 at 11 /km -> -1.25 m/s^2 at 18+ /km) while respecting a realistic floor.
             v_floor = CRUISE_HAIRPIN_MIN_SPEED_MPS if curv >= 0.025 else CRUISE_SHARP_MIN_SPEED_MPS
             v_sharp = max(v_floor, math.sqrt(CRUISE_SHARP_CURV_LAT_A / curv))
             if v_ego > v_sharp:
               need = (v_sharp * v_sharp - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
-              best_brake_need = min(best_brake_need, max(-1.25, need))
+              sharp_max_brake = float(np.interp(curv, [CRUISE_SHARP_CURV_START, 0.0180], [0.65, 1.25]))
+              best_brake_need = min(best_brake_need, max(-sharp_max_brake, need))
       else:
         consec_high_curv = 0
 

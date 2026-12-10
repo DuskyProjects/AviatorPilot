@@ -780,7 +780,7 @@ class LongitudinalPlanner:
         elif v_ego < 2.5:
           stop_target = max(stop_target, min(-1.4, max(-3.2, kinematic_need)))
         if stop_target > -2.4 or v_ego < 2.5:
-          slew = 2.0 if (obs_m > 2.5 and stop_target > -2.4) else 4.0
+          slew = 1.5 if v_ego < 1.2 else (2.0 if (obs_m > 2.5 and stop_target > -2.4) else 4.0)
           stop_target = max(stop_target, min(a_prev, 0.0) - slew * self.dt)
       if (self.force_stop_plan.model_approach_age_s is not None and sm['selfdriveState'].experimentalMode and
           not sm['controlsState'].forceDecel and not self.fcw and

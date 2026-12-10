@@ -7,7 +7,7 @@ from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.stock_cruise import FordStockCruiseButton
-from opendbc.car.ford.values import CAR, DBC, CarControllerParams, FordFlags, FORD_CD6_CARS
+from opendbc.car.ford.values import CAR, DBC, CarControllerParams, FordFlags, FORD_CD6_CARS, FORD_EV_CARS
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.dashboard_speed_limit import Tracker as LimitTracker, ford_sign, parser_expiry
 
@@ -59,6 +59,7 @@ class CarState(CarStateBase):
     self._yaw_rate_bias = 0.0
     self._yaw_standstill_frames = 0
     self._yaw_standstill_accum = 0.0
+    self._abs_active_frames = 0
 
   def get_car_gps(self):
     return self.car_gps_tracker.get()
@@ -143,8 +144,16 @@ class CarState(CarStateBase):
     self.eps_current_amps = float(epas["SteMdule_I_Est"])
     self.eps_voltage_v = float(epas["SteMdule_U_Meas"])
     ret.espDisabled = cp.vl["Cluster_Info1_FD1"]["DrvSlipCtlMde_D_Rq"] != 0  # 0 is default mode
-    # the PSCM stops lane assist (LaActAvail_D_Actl -> 0) when ABS is active
-    ret.espActive = bool(cp.vl["DesiredTorqBrk"]["AbsActv_B_Actl"])
+    # the PSCM stops lane assist (LaActAvail_D_Actl -> 0) when ABS is active.
+    # On Ford EVs (Mach-E / F-150 Lightning), blended regen/eBooster can briefly pulse AbsActv_B_Actl
+    # over road undulations with no cluster ESC light or PSCM dropout (Issue #19). Debounce 200 ms
+    # (20 frames @ 100 Hz) on EVs so brief bump blips don't false-disable while real ABS/ESC still trips promptly.
+    abs_active = bool(cp.vl["DesiredTorqBrk"]["AbsActv_B_Actl"])
+    if self.CP.carFingerprint in FORD_EV_CARS:
+      self._abs_active_frames = self._abs_active_frames + 1 if abs_active else 0
+      ret.espActive = self._abs_active_frames >= 20
+    else:
+      ret.espActive = abs_active
 
     if self.CP.flags & FordFlags.CANFD:
       lka3 = cp.vl["Lane_Assist_Data3_FD1"]

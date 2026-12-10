@@ -45,13 +45,18 @@ def adjacent_lane_available(model, direction: int, minimum_width_m: float) -> bo
     if inner_points is None or outer_points is None or edge_points is None:
       return False
     xs, ys = inner_points
-    lane_distances = [abs(y - _at(outer_points, x)) for x, y in zip(xs, ys, strict=True)]
-    edge_distances = [abs(y - _at(edge_points, x)) for x, y in zip(xs, ys, strict=True)]
-    if not all(math.isfinite(value) for value in lane_distances + edge_distances):
+    # Signed outward distance from ego's side lane line: direction=-1 (left) uses -y, direction=+1 (right) uses +y.
+    # Clamp usable adjacent width to min(lane_width, edge_width) when a painted outer line is visible instead
+    # of zeroing the lane when a curb sits slightly inside the outer line; when no outer lane line is visible
+    # (prob < 0.25, e.g. curbed city streets where modelV2's unconfident prior sits ~2.4-2.7 m), use edge_width
+    # directly so the real paved road width governs while close curbs/shoulders remain strictly blocked (Issue #21a).
+    raw_lane_distances = [direction * (_at(outer_points, x) - y) for x, y in zip(xs, ys, strict=True)]
+    raw_edge_distances = [direction * (_at(edge_points, x) - y) for x, y in zip(xs, ys, strict=True)]
+    if not all(math.isfinite(value) for value in raw_lane_distances + raw_edge_distances):
       return False
-    width = median(lane_distances)
-    if median(edge_distances) < width:
-      width = 0.0
+    lane_width = max(0.0, median(raw_lane_distances))
+    edge_width = max(0.0, median(raw_edge_distances))
+    width = min(lane_width, edge_width) if model.laneLineProbs[outer] >= 0.25 else edge_width
     return width >= minimum_width_m
   except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
     return False

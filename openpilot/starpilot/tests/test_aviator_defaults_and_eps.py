@@ -713,6 +713,45 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       self.assertTrue(cc_ctrl.precharge_request, str(c2_car))
       self.assertTrue(cc_ctrl.brake_request, str(c2_car))
 
+  def test_issue19_ford_ev_abs_blip_debounced_while_real_esp_and_ice_trip(self):
+    from collections import defaultdict
+    from opendbc.car import Bus
+    from opendbc.car.ford.carstate import CarState as FordCarState
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR as FORD_CAR
+
+    fp = {b: {} for b in range(7)}
+
+    def make_parsers(abs_active: int):
+      vl = defaultdict(lambda: defaultdict(float))
+      vl["DesiredTorqBrk"]["AbsActv_B_Actl"] = abs_active
+      vl["SteeringPinion_Data"]["StePinCompAnEst_D_Qf"] = 3
+      vl["Yaw_Data_FD1"]["VehYawWActl_D_Qf"] = 3
+      vl["Lane_Assist_Data3_FD1"]["LatCtlSte_D_Stat"] = 2
+      vl["EPAS_INFO"]["SteMdule_D_Stat"] = 2
+      ts = defaultdict(lambda: defaultdict(int))
+      cp = SimpleNamespace(vl=vl, ts_nanos=ts, dbc=SimpleNamespace(name_to_msg={}), _last_update_nanos=0)
+      return {Bus.pt: cp, Bus.cam: cp}
+
+    # Ford EVs (Mach-E & F-150 Lightning): brief 1-19 frame (10-190 ms) undulation/regen blips do NOT false-trigger espActive
+    for ev_car in (FORD_CAR.FORD_MUSTANG_MACH_E_MK1, FORD_CAR.FORD_F_150_LIGHTNING_MK1):
+      cp_ev = FordInterface.get_params(ev_car, fp, [], True, False, False)
+      cs_ev = FordCarState(cp_ev)
+      for _ in range(19):
+        self.assertFalse(cs_ev.update(make_parsers(1)).espActive, str(ev_car))
+      # A single clear frame resets the debounce counter cleanly
+      self.assertFalse(cs_ev.update(make_parsers(0)).espActive, str(ev_car))
+      for _ in range(19):
+        self.assertFalse(cs_ev.update(make_parsers(1)).espActive, str(ev_car))
+      # Real sustained ABS/ESC event (>= 200 ms = 20 frames @ 100 Hz) trips espActive promptly
+      self.assertTrue(cs_ev.update(make_parsers(1)).espActive, str(ev_car))
+      self.assertFalse(cs_ev.update(make_parsers(0)).espActive, str(ev_car))
+
+    # Non-EV ICE/hybrid Ford (Lincoln Aviator): preserves immediate single-frame espActive trip
+    cp_ice = FordInterface.get_params(FORD_CAR.LINCOLN_AVIATOR_MK2, fp, [], True, False, False)
+    cs_ice = FordCarState(cp_ice)
+    self.assertTrue(cs_ice.update(make_parsers(1)).espActive)
+
 
 if __name__ == "__main__":
   unittest.main()
