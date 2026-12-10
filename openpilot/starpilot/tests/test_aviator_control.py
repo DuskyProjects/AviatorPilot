@@ -695,8 +695,10 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     cp_light = CarInterface.get_params(CAR.FORD_F_150_LIGHTNING_MK1, fp, [], True, False, False)
     cp_mache = CarInterface.get_params(CAR.FORD_MUSTANG_MACH_E_MK1, fp, [], True, False, False)
 
-    self.assertEqual([round(v, 3) for v in cp_light.longitudinalTuning.kiV], [0.3])
+    self.assertEqual([round(v, 3) for v in cp_light.longitudinalTuning.kiBP], [10.0, 20.0])
+    self.assertEqual([round(v, 3) for v in cp_light.longitudinalTuning.kiV], [0.42, 0.5])
     self.assertEqual([round(v, 3) for v in cp_mache.longitudinalTuning.kiV], [0.3])
+    self.assertAlmostEqual(cp_mache.steerActuatorDelay, 0.10, places=3)
     self.assertEqual([round(v, 3) for v in cp_f150.longitudinalTuning.kiBP], [22.0, 32.0])
     self.assertEqual([round(v, 3) for v in cp_f150.longitudinalTuning.kiV], [0.35, 0.48])
 

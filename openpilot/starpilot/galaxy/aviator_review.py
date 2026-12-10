@@ -665,7 +665,15 @@ def analyze_route_segments(
 
   duration_s = 0.0
   lat_active_s = 0.0
+  long_active_s = 0.0
   max_speed_mps = 0.0
+  long_plan_samples = 0
+  long_exp_samples = 0
+  long_no_throttle_samples = 0
+  long_source_counts: dict[str, int] = {}
+  under_set_samples = 0
+  under_set_a_target_sum = 0.0
+  under_set_a_ego_sum = 0.0
   steer_fault_episodes = 0
   steer_fault_active_episodes = 0
   panda_fault_episodes = 0
@@ -773,6 +781,9 @@ def analyze_route_segments(
     last_lat_active_t: float = -1e9
 
     v_ego = 0.0
+    a_ego = 0.0
+    v_cruise_mps: float | None = None
+    exp_mode_now: bool | None = None
     steering_pressed = False
     steering_torque = 0.0
     brake_pressed = False
@@ -910,6 +921,14 @@ def analyze_route_segments(
         if which == "carState":
           cs = event.carState
           v_ego = float(cs.vEgo)
+          ae_val = float(getattr(cs, "aEgo", 0.0))
+          a_ego = ae_val if math.isfinite(ae_val) else 0.0
+          vc_kph = float(getattr(cs, "vCruise", float("nan")))
+          cs_speed = float(getattr(getattr(cs, "cruiseState", None), "speed", float("nan")))
+          if math.isfinite(vc_kph) and 1.0 <= vc_kph <= 250.0:
+            v_cruise_mps = vc_kph / 3.6
+          elif math.isfinite(cs_speed) and 0.5 <= cs_speed <= 70.0:
+            v_cruise_mps = cs_speed
           if v_ego > max_speed_mps and v_ego < 90.0:
             max_speed_mps = v_ego
           steering_pressed = bool(cs.steeringPressed)
@@ -948,6 +967,19 @@ def analyze_route_segments(
             a_target = a_val
           plan_should_stop = bool(getattr(lp, "shouldStop", False))
           long_source = str(getattr(lp, "longitudinalPlanSource", "") or "")
+          if long_active:
+            long_plan_samples += 1
+            if exp_mode_now is True:
+              long_exp_samples += 1
+            if not bool(getattr(lp, "allowThrottle", True)):
+              long_no_throttle_samples += 1
+            if long_source:
+              long_source_counts[long_source] = long_source_counts.get(long_source, 0) + 1
+            if (not lead_present and not brake_pressed and not gas_pressed and not fs_braking
+                and v_ego >= 5.0 and v_cruise_mps is not None and (v_cruise_mps - v_ego) > 2.0):
+              under_set_samples += 1
+              under_set_a_target_sum += a_target
+              under_set_a_ego_sum += a_ego
           fcw_now = bool(getattr(lp, "fcw", False))
           if fcw_now and not prev_fcw:
             _record_long_ev("fcw", t_s)
@@ -1050,6 +1082,9 @@ def analyze_route_segments(
 
         elif which == "selfdriveState":
           ss = event.selfdriveState
+          em_val = getattr(ss, "experimentalMode", None)
+          if isinstance(em_val, bool):
+            exp_mode_now = em_val
           text = " ".join(str(getattr(ss, f, "") or "") for f in ("alertText1", "alertText2", "alertType")).lower()
           is_lag = any(needle in text for needle in _LAG_ALERT_NEEDLES)
           if is_lag and not prev_lag_alert:
@@ -1062,6 +1097,8 @@ def analyze_route_segments(
           last_ctrl_t = t_s
           if lat_active:
             lat_active_s += dt
+          if long_active:
+            long_active_s += dt
 
           desired_curv = float(ctrl.desiredCurvature)
           actual_curv = float(ctrl.curvature)
@@ -1590,6 +1627,19 @@ def analyze_route_segments(
   longitudinal_events.sort(key=lambda e: (int(e.get("seg", 0)), float(e.get("atS", 0.0))))
   lateral_events.sort(key=lambda e: (int(e.get("seg", 0)), float(e.get("atS", 0.0))))
 
+  longitudinal_summary: dict[str, Any] | None = None
+  if long_plan_samples > 0 or long_active_s > 0.0:
+    longitudinal_summary = {
+      "longActiveS": round(long_active_s, 1),
+      "planSamples": long_plan_samples,
+      "experimentalModePct": round((long_exp_samples / long_plan_samples) * 100.0, 1) if long_plan_samples > 0 else None,
+      "allowThrottleFalsePct": round((long_no_throttle_samples / long_plan_samples) * 100.0, 1) if long_plan_samples > 0 else None,
+      "sourceCounts": dict(sorted(long_source_counts.items())),
+      "underSetSamples": under_set_samples,
+      "underSetMeanATarget": round(under_set_a_target_sum / under_set_samples, 3) if under_set_samples > 0 else None,
+      "underSetMeanAEgo": round(under_set_a_ego_sum / under_set_samples, 3) if under_set_samples > 0 else None,
+    }
+
   return {
     "schemaVersion": CACHE_SCHEMA_VERSION,
     "routeId": route_id,
@@ -1599,6 +1649,7 @@ def analyze_route_segments(
     "durationS": round(duration_s, 1),
     "latActiveS": round(lat_active_s, 1),
     "maxSpeedMph": round(max_speed_mps * 2.23693629, 1),
+    **({"longitudinal": longitudinal_summary} if longitudinal_summary is not None else {}),
     "health": {
       "steerFaults": steer_fault_episodes,
       "steerFaultsWhileActive": steer_fault_active_episodes,

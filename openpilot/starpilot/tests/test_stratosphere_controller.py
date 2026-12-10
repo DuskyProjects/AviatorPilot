@@ -386,18 +386,22 @@ class TestStratosphereController(unittest.TestCase):
     from openpilot.starpilot.car.ford.stratosphere_controller import MODEL_CANFD_MACHE_20HZ
 
     # 1. Mach-E LJ9C-14D003-GA PlantSysId calibrated rack, inverse bounds, and decoded lookahead table
-    #    (eliminates 77.4% gentle-sweeper understeer AND 120.1% sharp-turn oversteer!)
+    #    (Issues #10 & #17: 9.35 m @ 10.7 m/s, 18.1-18.7 m @ 13.9 m/s, 29.4/35.2 m @ 32 m/s)
     self.assertLessEqual(CANFD_SUV_PLANT_CONFIG.dead_time_s[0], 0.14)
     self.assertLessEqual(CANFD_SUV_PLANT_CONFIG.tau_s[0], 0.11)
     self.assertLessEqual(MODEL_CANFD_MACHE_20HZ.inv_entry_scale, 0.50)
     self.assertLessEqual(MODEL_CANFD_MACHE_20HZ.inv_exit_scale, 0.25)
     self.assertTrue(MODEL_CANFD_MACHE_20HZ.use_decoded_lookahead_table)
+    me_lo22, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(10.0, 0.0003)
+    me_hi22, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(10.0, 0.0040)
     me_lo32, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(14.5, 0.0003)
     me_hi32, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(14.5, 0.0040)
     me_hwy_lo, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(29.0, 0.0002)
     me_hwy_hi, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(29.0, 0.0020)
-    self.assertAlmostEqual(me_lo32, 16.5, delta=0.25)
-    self.assertAlmostEqual(me_hi32, 15.3, delta=0.25)
+    self.assertAlmostEqual(me_lo22, 10.2, delta=0.25)
+    self.assertAlmostEqual(me_hi22, 9.8, delta=0.25)
+    self.assertAlmostEqual(me_lo32, 17.6, delta=0.25)
+    self.assertAlmostEqual(me_hi32, 17.8, delta=0.25)
     self.assertAlmostEqual(me_hwy_lo / 29.0, 0.92, delta=0.01)
     self.assertAlmostEqual(me_hwy_hi / 29.0, 1.10, delta=0.01)
 
@@ -719,7 +723,7 @@ class TestStratosphereController(unittest.TestCase):
     from openpilot.starpilot.car.ford.stratosphere_controller import MODEL_CANFD_BOF_20HZ
 
     # 1. CAN-FD BOF initial steerActuatorDelay is 0.08 s (lagd initial = 0.28 s vs old 0.42 s),
-    #    while CD6 stays 0.24 s and Mach-E / C2 stay 0.22 s.
+    #    Mach-E is 0.10 s (Issue #17 PlantSysId), CD6 stays 0.24 s, and C2 stays 0.22 s.
     fp = gen_empty_fingerprint()
     fp[0][0x5A] = 8
     fp[2][0x3D6] = 8
@@ -727,9 +731,11 @@ class TestStratosphereController(unittest.TestCase):
     cp_light = CarInterface.get_params(CAR.FORD_F_150_LIGHTNING_MK1, fp, [], False, False, False)
     cp_avi = CarInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp, [], False, False, False)
     cp_me = CarInterface.get_params(CAR.FORD_MUSTANG_MACH_E_MK1, fp, [], False, False, False)
+    cp_esc = CarInterface.get_params(CAR.FORD_ESCAPE_MK4, fp, [], False, False, False)
     self.assertAlmostEqual(cp_light.steerActuatorDelay, 0.08, places=4)
     self.assertAlmostEqual(cp_avi.steerActuatorDelay, 0.24, places=4)
-    self.assertAlmostEqual(cp_me.steerActuatorDelay, 0.22, places=4)
+    self.assertAlmostEqual(cp_me.steerActuatorDelay, 0.10, places=4)
+    self.assertAlmostEqual(cp_esc.steerActuatorDelay, 0.22, places=4)
 
     # 2. Over-compensation guard: when lagd=0.42 s already exceeds BOF plant lag (0.22 s), FOPDT curve FF
     #    must attenuate to 0.0 (no extra early inside-line cutting), while staying active at 0.24 s.

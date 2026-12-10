@@ -252,6 +252,58 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     self.assertFalse(cc_ctrl.precharge_request)
     self.assertFalse(cc_ctrl.brake_request)
 
+  def test_issue16_distant_lead_does_not_choke_set_speed_acceleration(self):
+    """Issue #16 regression: BluePilot lead-pacing cap applies only to close following (<2s / <40m),
+    never choking set-speed raises when a distant car matches current speed."""
+    from opendbc.car import structs
+    from opendbc.car.ford.carcontroller import CarController
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR, DBC
+    from opendbc.bluepilot_lateral.hosts.starpilot.lateral import FrameInputs
+
+    fp = {0: {0x3CA: 8, 0x3D6: 8, 0x3D7: 8, 0x186: 8}, 2: {}}
+    cp_lt = CarInterface.get_params(CAR.FORD_F_150_LIGHTNING_MK1, fp, [], True, False, False)
+    cc_ctrl = CarController(DBC[CAR.FORD_F_150_LIGHTNING_MK1], cp_lt)
+    cc_ctrl.bp.update = lambda *a, **k: False
+
+    cs = SimpleNamespace(
+      out=structs.CarState.new_message(vEgo=15.6, vEgoRaw=15.6, canValid=True).as_reader(),
+      buttons_stock_values=defaultdict(int),
+      acc_tja_status_stock_values=defaultdict(int),
+      lkas_status_stock_values=defaultdict(int),
+    )
+
+    # 1. Distant car 65 m ahead (4.2 s headway) matching ego speed (v_rel=0.0):
+    #    raising set speed (accel=0.70 m/s^2) must NOT be capped at 0.20 m/s^2!
+    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), lead_one=(65.0, 0.0, 15.6))
+    cc_ctrl.accel = 0.70
+    cc_raise = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_raise.actuators.accel = 0.70
+    cc_ctrl.frame = 0
+    out_dist, _ = cc_ctrl.update(cc_raise.as_reader(), cs, 0)
+    self.assertTrue(cc_ctrl.bp_speed_allow)
+    self.assertGreaterEqual(out_dist.gas, 0.65)
+
+    # 2. Close car-following 20 m ahead (1.28 s headway, v_rel=0.0) with mild 0.50 m/s^2 pacing:
+    #    pacing cap still limits gas to 0.20 m/s^2 to eliminate rubber-banding!
+    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), lead_one=(20.0, 0.0, 15.6))
+    cc_ctrl.accel = 0.50
+    cc_close = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_close.actuators.accel = 0.50
+    cc_ctrl.frame = 2
+    out_close, _ = cc_ctrl.update(cc_close.as_reader(), cs, 20_000_000)
+    self.assertAlmostEqual(out_close.gas, 0.20, places=3)
+
+    # 3. Deliberate strong acceleration request (1.10 m/s^2) even at 25 m (1.6 s headway):
+    #    never choked down to 0.20 m/s^2.
+    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), lead_one=(25.0, 0.0, 15.6))
+    cc_ctrl.accel = 1.10
+    cc_strong = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_strong.actuators.accel = 1.10
+    cc_ctrl.frame = 4
+    out_strong, _ = cc_ctrl.update(cc_strong.as_reader(), cs, 40_000_000)
+    self.assertGreaterEqual(out_strong.gas, 1.0)
+
   def test_longitudinal_planner_mpc_aggressive_radar_vs_vision_and_mild_coast(self):
     from opendbc.car.gm.interface import CarInterface as GMInterface
     from opendbc.car.gm.values import CAR as GM_CAR

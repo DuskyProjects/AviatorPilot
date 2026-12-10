@@ -86,6 +86,21 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       self.assertFalse(enroll_aviator_defaults(params, storage_dir))
       self.assertFalse(params.get_bool("CurveSpeedController"))
 
+      # Existing upgraded install (no ConvergeToSetSpeed file on disk & no converge marker):
+      # materializes b"1" once, while preserving an explicit user opt-out (b"0").
+      Path(params.get_param_path("ConvergeToSetSpeed")).unlink()
+      conv_marker_dir = storage_dir / "aviator-converge-defaults-once"
+      for marker_file in conv_marker_dir.glob("*.json"):
+        marker_file.unlink()
+      self.assertTrue(enroll_aviator_defaults(params, storage_dir))
+      self.assertEqual(Path(params.get_param_path("ConvergeToSetSpeed")).read_bytes(), b"1")
+      # Explicit user opt-out b"0" is NEVER overwritten even if converge marker is absent!
+      params.put_bool("ConvergeToSetSpeed", False, block=True)
+      for marker_file in conv_marker_dir.glob("*.json"):
+        marker_file.unlink()
+      self.assertFalse(enroll_aviator_defaults(params, storage_dir))
+      self.assertEqual(Path(params.get_param_path("ConvergeToSetSpeed")).read_bytes(), b"0")
+
   def test_universal_defaults_upgrade_stock_values_but_preserve_custom_and_metric(self):
     with tempfile.TemporaryDirectory() as root_str:
       root = Path(root_str)
@@ -614,10 +629,16 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
 
     for car_fp in FORD_CAR:
       cp = FordInterface.get_params(car_fp, fp, [], True, False, False)
-      # 1. Smooth speed-scheduled kiV on ALL non-EV Fords; 0.3 on EV Fords
-      if car_fp in FORD_EV_CARS:
+      # 1. Smooth speed-scheduled kiV on non-EV Fords, 0.42->0.50 on Lightning (Issue #16), 0.3 on Mach-E
+      if car_fp == FORD_CAR.FORD_MUSTANG_MACH_E_MK1:
         self.assertEqual(len(cp.longitudinalTuning.kiV), 1, str(car_fp))
         self.assertAlmostEqual(cp.longitudinalTuning.kiV[0], 0.3, places=5, msg=str(car_fp))
+        self.assertAlmostEqual(cp.steerActuatorDelay, 0.10, places=5, msg=str(car_fp))
+      elif car_fp == FORD_CAR.FORD_F_150_LIGHTNING_MK1:
+        self.assertEqual(list(cp.longitudinalTuning.kiBP), [10., 20.], str(car_fp))
+        self.assertEqual(len(cp.longitudinalTuning.kiV), 2, str(car_fp))
+        self.assertAlmostEqual(cp.longitudinalTuning.kiV[0], 0.42, places=5, msg=str(car_fp))
+        self.assertAlmostEqual(cp.longitudinalTuning.kiV[1], 0.50, places=5, msg=str(car_fp))
       else:
         self.assertEqual(list(cp.longitudinalTuning.kiBP), [22., 32.], str(car_fp))
         self.assertEqual(len(cp.longitudinalTuning.kiV), 2, str(car_fp))

@@ -382,6 +382,17 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
     except Exception:
       pass
 
+  pers_raw = _read_text_param(params, "LongitudinalPersonality")
+  personality = {"0": "aggressive", "1": "standard", "2": "relaxed"}.get(pers_raw or "", pers_raw or "standard")
+  converge_on_disk = _read_bool_param(params, "ConvergeToSetSpeed", False)
+  if hasattr(params, "get_param_path"):
+    try:
+      from openpilot.starpilot.saved_source import read_saved
+      raw_conv, ok_conv = read_saved(params, "ConvergeToSetSpeed", 16)
+      converge_on_disk = bool(ok_conv and raw_conv == b"1")
+    except Exception:
+      pass
+
   info: dict[str, Any] = {
     "laneCentering": _read_bool_param(params, "LaneCentering", False),
     "laneCenteringStrengthPct": round(lc_strength / 0.015),
@@ -390,9 +401,13 @@ def _collect_tuning_info(params: Any, vehicle: dict[str, Any], storage_root: Pat
     "alwaysOnLateral": _read_bool_param(params, "AlwaysOnLateral", False),
     "forceStops": _read_bool_param(params, "ForceStops", False),
     "gentleCurveSlowdown": _read_bool_param(params, "GentleCurveSlowdown", False),
+    "curveSpeedController": _read_bool_param(params, "CurveSpeedController", False),
     "fasterTakeoffs": _read_bool_param(params, "FasterLeadTakeoff", False),
     "coastDownhills": _read_bool_param(params, "CoastDownhills", False),
     "alphaLongitudinal": _read_bool_param(params, "AlphaLongitudinalEnabled", False),
+    "experimentalMode": _read_bool_param(params, "ExperimentalMode", True),
+    "convergeToSetSpeed": converge_on_disk,
+    "longitudinalPersonality": personality,
     "autoLearnEnabled": auto_learn_enabled,
   }
 
@@ -479,6 +494,8 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
     summary["lateralEvents"] = lat_events
   if isinstance(raw.get("plantSystemId"), dict):
     summary["plantSystemId"] = raw["plantSystemId"]
+  if isinstance(raw.get("longitudinal"), dict):
+    summary["longitudinal"] = raw["longitudinal"]
   return summary
 
 

@@ -124,14 +124,14 @@ _CD6_STEP_KNEE_VALS = (0.0030, 0.0015, 0.00070)
 _CD6_STEP_KNEE_SLOPE = 0.42
 
 # 2. Mustang Mach-E CAN-FD 20 Hz (GE1 LJ9C-14D003-GA):
-# Calibrated directly from Issue #10 PlantSysId (n=2,357, R^2=0.976-0.988) + Issue #2 62-min highway drive:
-#   23 mph (10.3 m/s): ~14.5 m gentle / 13.4 m sharp (eliminates gentle-sweeper 77.4% understeer)
-#   32 mph (14.5 m/s): 16.5 m gentle / 15.3 m sharp (eliminates 120.1% sharp-turn oversteer)
-#   39 mph (17.5 m/s): 18.0 m gentle / 17.5 m sharp
+# Calibrated directly from Issues #10 & #17 PlantSysId (n=3,000+, R^2=0.976-0.988) + Issue #2 62-min highway drive:
+#   22 mph (10.0 m/s): 10.2 m gentle / 9.8 m sharp (Issue #17 measured 9.35 m @ 10.7 m/s; stops 10-20 mph EPS sat!)
+#   32 mph (14.5 m/s): 17.6 m gentle / 17.8 m sharp (Issue #17 measured 18.1-18.7 m @ 13.9 m/s; eliminates 78.8% understeer!)
+#   39 mph (17.5 m/s): 19.0 m gentle / 19.2 m sharp
 #   65-72 mph (29-32 m/s): 0.92*v straight / 1.10*v highway curve (matches Issue #2 proven highway gain)
 _MACHE_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 10.0, 14.5, 17.5, 21.0, 24.5, 29.0, 32.0)
-_MACHE_LOOKAHEAD_LO_M = (0.0, 4.0, 8.0, 11.0, 14.5, 16.5, 18.0, 20.0, 22.5, 26.7, 29.44)
-_MACHE_LOOKAHEAD_HI_M = (0.0, 4.0, 7.5, 10.0, 13.4, 15.3, 17.5, 22.0, 26.5, 31.9, 35.20)
+_MACHE_LOOKAHEAD_LO_M = (0.0, 2.4, 4.8, 6.8, 10.2, 17.6, 19.0, 20.8, 22.8, 26.7, 29.44)
+_MACHE_LOOKAHEAD_HI_M = (0.0, 2.4, 4.6, 6.5, 9.8, 17.8, 19.2, 22.0, 26.5, 31.9, 35.20)
 _MACHE_LOOKAHEAD_LO_T_S = 0.92
 _MACHE_LOOKAHEAD_HI_T_S = 1.10
 

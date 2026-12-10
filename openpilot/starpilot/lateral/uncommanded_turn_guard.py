@@ -40,10 +40,24 @@ DRIVER_ASSIST_HOLD_S = 0.08          # debounce for gentle torque/rate (well bel
 # Desire prediction indices (4 time horizons x 8 desires, matching signal_turn.py)
 _DESIRE_TURN_LEFT = int(log.Desire.turnLeft)
 _DESIRE_TURN_RIGHT = int(log.Desire.turnRight)
+_DESIRE_LANE_CHANGE_LEFT = int(log.Desire.laneChangeLeft)
+_DESIRE_LANE_CHANGE_RIGHT = int(log.Desire.laneChangeRight)
 TURN_PRED_ARM_PROB = 0.45
 TURN_PRED_HOLD_PROB = 0.25
 TURN_PRED_OPPOSITE_MAX = 0.25
 BASELINE_QUIET_PROB = 0.22
+
+# Trigger D: Unblinkered lane-swerve / around-slow-lead guard (Issue #17 Mach-E safety fix)
+SWERVE_MIN_SPEED_MPS = 1.5           # ~3.4 mph (active even at 10 mph slow-traffic crawl)
+SWERVE_STRAIGHT_LANE_MAX_K = 0.0022  # straight-road confirmation on lane lines or road edges
+SWERVE_EXCESS_CURV_K = 0.0045        # sharp <= 220 m radius pull off a confirmed straight road
+SWERVE_DESIRE_PROB = 0.35            # unblinkered laneChange or turn desire corroboration
+SWERVE_DESIRE_EXCESS_K = 0.0025      # excess curvature when paired with unblinkered LC/turn desire
+SWERVE_LEAD_MAX_DIST_M = 28.0        # in-lane slower/slowing lead directly ahead
+SWERVE_LEAD_MAX_Y_M = 1.25
+SWERVE_LEAD_LOW_SPEED_MAX_MPS = 8.5  # ~19 mph slow approach behind a car at a light
+SWERVE_CROSS_DIV_Y_M = 0.50          # planned path crossing a confident painted lane line
+SWERVE_SIDE_LINE_MIN_PROB = 0.55
 
 # Curvature baseline & straight-through envelope
 BASELINE_TAU_S = 1.2
@@ -111,32 +125,46 @@ def _interp_xy(xs: Any, ys: Any, xq: float) -> float | None:
     return None
 
 
-def _turn_probabilities(model_v2: Any) -> tuple[float, float]:
-  """Return (max_turn_left_prob, max_turn_right_prob) from valid 32-float desirePrediction."""
+def _desire_probabilities(model_v2: Any) -> tuple[float, float, float, float]:
+  """Return (max_turn_left, max_turn_right, max_lc_left, max_lc_right) from valid 32-float desirePrediction."""
   try:
     pred = model_v2.meta.desirePrediction
     if len(pred) != 32:
-      return 0.0, 0.0
+      return 0.0, 0.0, 0.0, 0.0
     p_left = 0.0
     p_right = 0.0
+    p_lc_left = 0.0
+    p_lc_right = 0.0
     for offset in (0, 8, 16, 24):
       s = 0.0
       for k in range(8):
         v = float(pred[offset + k])
         if not (math.isfinite(v) and 0.0 <= v <= 1.0):
-          return 0.0, 0.0
+          return 0.0, 0.0, 0.0, 0.0
         s += v
       if abs(s - 1.0) > 0.05:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0, 0.0
       vl = float(pred[offset + _DESIRE_TURN_LEFT])
       vr = float(pred[offset + _DESIRE_TURN_RIGHT])
+      lcl = float(pred[offset + _DESIRE_LANE_CHANGE_LEFT])
+      lcr = float(pred[offset + _DESIRE_LANE_CHANGE_RIGHT])
       if vl > p_left:
         p_left = vl
       if vr > p_right:
         p_right = vr
-    return p_left, p_right
+      if lcl > p_lc_left:
+        p_lc_left = lcl
+      if lcr > p_lc_right:
+        p_lc_right = lcr
+    return p_left, p_right, p_lc_left, p_lc_right
   except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
-    return 0.0, 0.0
+    return 0.0, 0.0, 0.0, 0.0
+
+
+def _turn_probabilities(model_v2: Any) -> tuple[float, float]:
+  """Return (max_turn_left_prob, max_turn_right_prob) from valid 32-float desirePrediction."""
+  p_left, p_right, _, _ = _desire_probabilities(model_v2)
+  return p_left, p_right
 
 
 def _lane_geometry(model_v2: Any, v_ego: float) -> tuple[float, float, float | None, float | None]:
@@ -274,10 +302,12 @@ class UncommandedTurnGuard:
   def reset(self) -> None:
     self._t = 0.0
     self._baseline_k = 0.0
-    self._blinker_grace_until = -1e9
-    self._manual_grace_until = -1e9
+    # Direction-specific post-blinker & post-manual-turn grace (-1 = LEFT, +1 = RIGHT) so finishing a
+    # left turn never blinds protection against a sudden unblinkered right swerve 2 car lengths later.
+    self._blinker_grace_until_dir: dict[int, float] = {-1: -1e9, 1: -1e9}
+    self._manual_grace_until_dir: dict[int, float] = {-1: -1e9, 1: -1e9}
     self._guarded_dir = 0            # -1 = block left turn, +1 = block right turn, 0 = inactive
-    self._guarded_low_speed = False  # True when armed via Trigger C (intersection departing lead)
+    self._guarded_low_speed = False  # True when armed via Trigger C/D (low-speed intersection / swerve)
     self._frozen_ref_k = 0.0
     self._armed_at = -1e9
     self._hold_until = -1e9
@@ -356,7 +386,10 @@ class UncommandedTurnGuard:
 
     signaling = bool(left_blinker or right_blinker)
     if signaling:
-      self._blinker_grace_until = self._t + POST_BLINKER_GRACE_S
+      if left_blinker:
+        self._blinker_grace_until_dir[-1] = self._t + POST_BLINKER_GRACE_S
+      if right_blinker:
+        self._blinker_grace_until_dir[1] = self._t + POST_BLINKER_GRACE_S
       self._rearm_block_dir = 0
       self._lead_y_ema = None
       self._lead_y_base = None
@@ -364,7 +397,8 @@ class UncommandedTurnGuard:
       return self._apply_release(desired_curvature, dt)
 
     if lane_change_active:
-      self._blinker_grace_until = max(self._blinker_grace_until, self._t + 1.5)
+      for d in (-1, 1):
+        self._blinker_grace_until_dir[d] = max(self._blinker_grace_until_dir[d], self._t + 1.5)
       self._rearm_block_dir = 0
       self._lead_y_ema = None
       self._lead_y_base = None
@@ -375,12 +409,14 @@ class UncommandedTurnGuard:
     ang = float(steering_angle_deg) if math.isfinite(steering_angle_deg) else 0.0
     rate = float(steering_rate_deg) if math.isfinite(steering_rate_deg) else 0.0
 
-    # Large manual wheel input always wins and opens a post-manual-turn unwind grace.
+    # Large manual wheel input always wins and opens a direction-specific post-manual-turn unwind grace
+    # (+angleDeg = LEFT -> dir -1, -angleDeg = RIGHT -> dir +1) without blinding opposite-side swerve protection.
     # Only compare raw steeringTorque against Nm thresholds on calibrated Nm platforms (Ford);
     # on raw-count / inverted-sign platforms use steering_pressed + physical steeringAngleRateDeg.
     manual_effort = bool(steering_pressed or (torque_units_nm and abs(tq) >= DRIVER_ASSIST_TORQUE_NM))
     if abs(ang) >= MANUAL_WHEEL_ANGLE_DEG and manual_effort:
-      self._manual_grace_until = self._t + POST_MANUAL_TURN_GRACE_S
+      manual_dir = -1 if ang > 0.0 else 1
+      self._manual_grace_until_dir[manual_dir] = self._t + POST_MANUAL_TURN_GRACE_S
       self._rearm_block_dir = 0
       self._lead_y_ema = None
       self._lead_y_base = None
@@ -401,7 +437,7 @@ class UncommandedTurnGuard:
         fast_yield = bool(steering_pressed and assist_rate >= DRIVER_ASSIST_RATE_DEG_S)
         gentle_yield = bool(steering_pressed and assist_rate >= DRIVER_ASSIST_SLOW_RATE_DEG_S)
       if fast_yield:
-        self._manual_grace_until = self._t + POST_MANUAL_TURN_GRACE_S
+        self._manual_grace_until_dir[self._guarded_dir] = self._t + POST_MANUAL_TURN_GRACE_S
         self._lead_y_ema = None
         self._lead_y_base = None
         self._disarm(desired_curvature=desired_curvature, release_tau_s=YIELD_RELEASE_TAU_S)
@@ -409,7 +445,7 @@ class UncommandedTurnGuard:
       if gentle_yield:
         self._assist_hold_s += dt
         if self._assist_hold_s >= DRIVER_ASSIST_HOLD_S:
-          self._manual_grace_until = self._t + POST_MANUAL_TURN_GRACE_S
+          self._manual_grace_until_dir[self._guarded_dir] = self._t + POST_MANUAL_TURN_GRACE_S
           self._lead_y_ema = None
           self._lead_y_base = None
           self._disarm(desired_curvature=desired_curvature, release_tau_s=YIELD_RELEASE_TAU_S)
@@ -417,16 +453,21 @@ class UncommandedTurnGuard:
       else:
         self._assist_hold_s = 0.0
 
-    in_grace = (self._t < self._blinker_grace_until) or (self._t < self._manual_grace_until)
-    if in_grace or v_ego < LEAD_TRACK_MIN_SPEED_MPS:
+    def _in_grace_for(direction: int) -> bool:
+      return (self._t < self._blinker_grace_until_dir[direction]) or (self._t < self._manual_grace_until_dir[direction])
+
+    if (_in_grace_for(-1) and _in_grace_for(1)) or v_ego < LEAD_TRACK_MIN_SPEED_MPS:
       self._lead_y_ema = None
       self._lead_y_base = None
       self._recent_close_sweep_dir = 0
       self._recent_close_sweep_until = -1e9
       self._disarm(desired_curvature=desired_curvature, release_tau_s=RELEASE_TAU_S)
       return self._apply_release(desired_curvature, dt)
+    if self._guarded_dir != 0 and _in_grace_for(self._guarded_dir):
+      self._disarm(desired_curvature=desired_curvature, release_tau_s=RELEASE_TAU_S)
+      return self._apply_release(desired_curvature, dt)
 
-    p_left, p_right = _turn_probabilities(model_v2)
+    p_left, p_right, p_lc_left, p_lc_right = _desire_probabilities(model_v2)
     p_l, p_r, lane_k, div_y = _lane_geometry(model_v2, v_ego)
     edge_k = _road_edge_curvature(model_v2, v_ego)
 
@@ -470,15 +511,15 @@ class UncommandedTurnGuard:
     recent_lead_dir = self._recent_lead_dir if self._t <= self._recent_lead_until else 0
     recent_close_sweep_dir = self._recent_close_sweep_dir if self._t <= self._recent_close_sweep_until else 0
 
-    # Clear post-timeout re-arm lockout once both the turn prediction and turning lead have cleared.
+    # Clear post-timeout re-arm lockout once both the turn/LC prediction and turning lead have cleared.
     if self._rearm_block_dir != 0:
-      p_blk = p_right if self._rearm_block_dir > 0 else p_left
-      if p_blk < BASELINE_QUIET_PROB and recent_lead_dir != self._rearm_block_dir:
+      p_blk = max(p_right, p_lc_right) if self._rearm_block_dir > 0 else max(p_left, p_lc_left)
+      if p_blk < BASELINE_QUIET_PROB and recent_lead_dir != self._rearm_block_dir and (desired_curvature * self._rearm_block_dir) < SWERVE_DESIRE_EXCESS_K:
         self._rearm_block_dir = 0
 
-    # Update quiet straight-through baseline curvature ONLY while no turn prediction is active
+    # Update quiet straight-through baseline curvature ONLY while no turn/LC prediction is active
     # and no close departing lead is actively pulling the model off straight ahead.
-    if self._guarded_dir == 0 and max(p_left, p_right) < BASELINE_QUIET_PROB:
+    if self._guarded_dir == 0 and max(p_left, p_right, p_lc_left, p_lc_right) < BASELINE_QUIET_PROB:
       if recent_close_sweep_dir == 0 or (desired_curvature * recent_close_sweep_dir) < LEAD_PULL_EXCESS_K:
         alpha_b = dt / (BASELINE_TAU_S + dt)
         self._baseline_k += alpha_b * (desired_curvature - self._baseline_k)
@@ -491,42 +532,89 @@ class UncommandedTurnGuard:
         return self._apply_release(desired_curvature, dt)
 
     # Evaluate arming conditions when not currently guarded.
-    # Require a corroborated turning/exiting lead in cand_dir so intentional unsignaled turns
-    # on empty roads (driveways, neighborhoods, dead-end bends) are NEVER resisted.
-    if self._guarded_dir == 0 and recent_lead_dir != 0 and recent_lead_dir != self._rearm_block_dir:
+    # Triggers A/B/C require a corroborated turning/exiting lead; Trigger D catches unblinkered
+    # lane-swerves around a slow/stopping in-lane lead or across a confirmed straight painted line
+    # (Issue #17 Mach-E safety fix) without ever resisting real curves or intentional driver turns.
+    if self._guarded_dir == 0:
       cand_dir = 0
       armed_low_speed = False
-      p_lead = p_right if recent_lead_dir > 0 else p_left
-      p_opp = p_left if recent_lead_dir > 0 else p_right
-      # Trigger A: Uncommanded turnLeft / turnRight desire prediction corroborated by a turning lead
-      if v_ego >= ARM_SPEED_MPS and p_lead >= TURN_PRED_ARM_PROB and p_opp < TURN_PRED_OPPOSITE_MAX:
-        cand_dir = recent_lead_dir
-      # Trigger B: Visible straight lane + exiting lead + model pulling off-lane toward lead
-      elif (
-        v_ego >= ARM_SPEED_MPS
-        and max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB
-        and lane_k is not None
-        and div_y is not None
-        and abs(lane_k) <= LEAD_PULL_STRAIGHT_LANE_MAX_K
-        and (desired_curvature - lane_k) * recent_lead_dir >= LEAD_PULL_EXCESS_K
-        and (div_y * recent_lead_dir) >= LEAD_PULL_DIV_Y_M
-      ):
-        cand_dir = recent_lead_dir
-      # Trigger C: Unmarked intersection / stoplight launch where a close lead started dead-center
-      # in front of ego and swept sharply outward while modelV2 bends toward the departing lead
-      # even without firing turnLeft/turnRight desirePrediction or visible intersection lane lines.
-      # Strictly capped to low intersection speeds (<= 8.0 m/s / ~18 mph) so sweeping suburban
-      # curves behind an in-lane lead (Route 2b Seg 33 @ 26 mph) can never false-arm Trigger C.
-      elif (
-        LOW_SPEED_ARM_MPS <= v_ego <= LOW_SPEED_TRIGGER_MAX_MPS
-        and recent_close_sweep_dir == recent_lead_dir
-        and max(p_l, p_r) < VISIBLE_LANE_MIN_PROB
-        and abs(self._baseline_k) <= LEAD_PULL_STRAIGHT_LANE_MAX_K
-        and (desired_curvature - self._baseline_k) * recent_lead_dir >= LEAD_PULL_EXCESS_K
-        and (desired_curvature * recent_lead_dir) >= LEAD_PULL_EXCESS_K
-      ):
-        cand_dir = recent_lead_dir
-        armed_low_speed = True
+      swerve_ref_k: float | None = None
+      if recent_lead_dir != 0 and recent_lead_dir != self._rearm_block_dir and not _in_grace_for(recent_lead_dir):
+        p_lead = p_right if recent_lead_dir > 0 else p_left
+        p_opp = p_left if recent_lead_dir > 0 else p_right
+        # Trigger A: Uncommanded turnLeft / turnRight desire prediction corroborated by a turning lead
+        if v_ego >= ARM_SPEED_MPS and p_lead >= TURN_PRED_ARM_PROB and p_opp < TURN_PRED_OPPOSITE_MAX:
+          cand_dir = recent_lead_dir
+        # Trigger B: Visible straight lane + exiting lead + model pulling off-lane toward lead
+        elif (
+          v_ego >= ARM_SPEED_MPS
+          and max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB
+          and lane_k is not None
+          and div_y is not None
+          and abs(lane_k) <= LEAD_PULL_STRAIGHT_LANE_MAX_K
+          and (desired_curvature - lane_k) * recent_lead_dir >= LEAD_PULL_EXCESS_K
+          and (div_y * recent_lead_dir) >= LEAD_PULL_DIV_Y_M
+        ):
+          cand_dir = recent_lead_dir
+        # Trigger C: Unmarked intersection / stoplight launch where a close lead started dead-center
+        # in front of ego and swept sharply outward while modelV2 bends toward the departing lead
+        # even without firing turnLeft/turnRight desirePrediction or visible intersection lane lines.
+        # Strictly capped to low intersection speeds (<= 8.0 m/s / ~18 mph) so sweeping suburban
+        # curves behind an in-lane lead (Route 2b Seg 33 @ 26 mph) can never false-arm Trigger C.
+        elif (
+          LOW_SPEED_ARM_MPS <= v_ego <= LOW_SPEED_TRIGGER_MAX_MPS
+          and recent_close_sweep_dir == recent_lead_dir
+          and max(p_l, p_r) < VISIBLE_LANE_MIN_PROB
+          and abs(self._baseline_k) <= LEAD_PULL_STRAIGHT_LANE_MAX_K
+          and (desired_curvature - self._baseline_k) * recent_lead_dir >= LEAD_PULL_EXCESS_K
+          and (desired_curvature * recent_lead_dir) >= LEAD_PULL_EXCESS_K
+        ):
+          cand_dir = recent_lead_dir
+          armed_low_speed = True
+
+      # Trigger D: Unblinkered lane-swerve / around-slow-lead guard (Issue #17).
+      # Requires confirmed straight lane lines OR straight road edges plus either a slower/slowing
+      # in-lane lead ahead or planned-path divergence crossing a confident painted lane line.
+      if cand_dir == 0 and v_ego >= SWERVE_MIN_SPEED_MPS:
+        has_straight_lane = (
+          max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB
+          and lane_k is not None
+          and abs(lane_k) <= SWERVE_STRAIGHT_LANE_MAX_K
+        )
+        has_straight_edge = (edge_k is not None and abs(edge_k) <= SWERVE_STRAIGHT_LANE_MAX_K)
+        if has_straight_lane or has_straight_edge:
+          road_k_ref = lane_k if has_straight_lane else edge_k
+          assert road_k_ref is not None
+          in_lane_slow_lead = bool(
+            lead is not None
+            and lead[0] <= SWERVE_LEAD_MAX_DIST_M
+            and abs(lead[1] - 0.5 * road_k_ref * lead[0] * lead[0]) <= SWERVE_LEAD_MAX_Y_M
+            and (lead[2] <= v_ego + 0.5 or v_ego <= SWERVE_LEAD_LOW_SPEED_MAX_MPS)
+          )
+          for swerve_dir in (-1, 1):
+            if swerve_dir == self._rearm_block_dir or _in_grace_for(swerve_dir):
+              continue
+            excess_k = (desired_curvature - road_k_ref) * swerve_dir
+            p_sw = max(p_right, p_lc_right) if swerve_dir > 0 else max(p_left, p_lc_left)
+            p_opp_sw = max(p_left, p_lc_left) if swerve_dir > 0 else max(p_right, p_lc_right)
+            sharp_swerve = (
+              excess_k >= SWERVE_EXCESS_CURV_K
+              or (p_sw >= SWERVE_DESIRE_PROB and p_opp_sw < TURN_PRED_OPPOSITE_MAX and excess_k >= SWERVE_DESIRE_EXCESS_K)
+            )
+            if not sharp_swerve:
+              continue
+            side_prob = p_r if swerve_dir > 0 else p_l
+            crossing_painted_line = bool(
+              has_straight_lane
+              and side_prob >= SWERVE_SIDE_LINE_MIN_PROB
+              and div_y is not None
+              and (div_y * swerve_dir) >= SWERVE_CROSS_DIV_Y_M
+            )
+            if in_lane_slow_lead or crossing_painted_line:
+              cand_dir = swerve_dir
+              armed_low_speed = True
+              swerve_ref_k = road_k_ref
+              break
 
       if cand_dir != 0:
         # Never arm if already inside a sharp road curve or visible lane/road-edge geometry confirms a curve.
@@ -546,7 +634,8 @@ class UncommandedTurnGuard:
           self._guarded_low_speed = armed_low_speed
           self._armed_at = self._t
           self._hold_until = self._t + LATCH_HOLD_S
-          ref = max(-REF_CLAMP_K, min(REF_CLAMP_K, self._baseline_k))
+          base_ref = swerve_ref_k if swerve_ref_k is not None else self._baseline_k
+          ref = max(-REF_CLAMP_K, min(REF_CLAMP_K, base_ref))
           if max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB and lane_k is not None and (lane_k * cand_dir) <= REF_CLAMP_K:
             ref = min(ref, lane_k) if cand_dir > 0 else max(ref, lane_k)
           self._frozen_ref_k = max(-REF_CLAMP_K, min(REF_CLAMP_K, ref))
@@ -567,7 +656,7 @@ class UncommandedTurnGuard:
         self._rearm_block_dir = d
         self._disarm(desired_curvature=desired_curvature, release_tau_s=YIELD_RELEASE_TAU_S)
         return self._apply_release(desired_curvature, dt)
-      p_dir = p_right if d > 0 else p_left
+      p_dir = max(p_right, p_lc_right) if d > 0 else max(p_left, p_lc_left)
       ref = self._frozen_ref_k
       if max(p_l, p_r) >= VISIBLE_LANE_MIN_PROB and lane_k is not None and abs(lane_k) <= REF_CLAMP_K:
         # Gently follow genuine mild road curvature if visible lane lines re-appear straight ahead

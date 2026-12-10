@@ -602,6 +602,72 @@ class TestStratosphereFeedback(unittest.TestCase):
     self.assertTrue(any(25 <= n <= 45 for n in ordered[:4]), f"Expected mid-route segment in top 4: {ordered[:6]}")
     self.assertTrue(any(45 < n <= 60 for n in ordered[:4]), f"Expected 3/4-route segment in top 4: {ordered[:6]}")
 
+  def test_issue16_feedback_logs_longitudinal_settings_and_drive_summary(self):
+    """Issue #16: Give Feedback logs ExperimentalMode, ConvergeToSetSpeed, CSC, Personality, and longitudinal drive stats."""
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      storage = root / "starpilot"
+      logs = root / "realdata"
+      swag = root / "log"
+      storage.mkdir()
+      logs.mkdir()
+      swag.mkdir()
+      (storage / "aviator-review-cache.json").write_text(json.dumps({
+        "schemaVersion": 6,
+        "routeId": "00000032--b7b3542618",
+        "durationS": 180.0,
+        "latActiveS": 160.0,
+        "maxSpeedMph": 45.0,
+        "health": {"steerFaults": 0, "pandaFaults": 0, "lagAlerts": 0, "liveDelayS": 0.25},
+        "curves": {"trackingPct": 98.0, "rmseMrad": 0.2, "verdict": "On target", "buckets": []},
+        "laneCentering": {"biasCm": 0.5, "stdCm": 6.0, "pingPongEpisodes": 0},
+        "longitudinal": {
+          "longActiveS": 150.0,
+          "planSamples": 3000,
+          "experimentalModePct": 100.0,
+          "allowThrottleFalsePct": 0.0,
+          "sourceCounts": {"e2e": 2850, "cruise": 150},
+          "underSetSamples": 170,
+          "underSetMeanATarget": 0.28,
+          "underSetMeanAEgo": 0.14,
+        },
+      }), encoding="utf-8")
+      params = _FakeParams({
+        "SelectedVehicle": "FORD_F_150_LIGHTNING_MK1",
+        "ExperimentalMode": True,
+        "ConvergeToSetSpeed": True,
+        "CurveSpeedController": True,
+        "LongitudinalPersonality": "0",
+      })
+      mgr = FeedbackManager(
+        params=params,
+        storage_root=storage,
+        log_root=logs,
+        swaglog_root=swag,
+        relay_url="https://relay.example/v1/feedback",
+        events_loader=lambda _p: [],
+      )
+      try:
+        ctx = mgr.context()
+        self.assertTrue(ctx["tuning"]["experimentalMode"])
+        self.assertTrue(ctx["tuning"]["convergeToSetSpeed"])
+        self.assertTrue(ctx["tuning"]["curveSpeedController"])
+        self.assertEqual(ctx["tuning"]["longitudinalPersonality"], "aggressive")
+        prev = mgr.submit({
+          "category": "braking",
+          "severity": "annoying",
+          "title": "Lightning longitudinal set speed telemetry check",
+          "description": "Verify experimental mode, converge flag, and under-set-speed telemetry appear.",
+          "mode": "preview",
+        })
+        self.assertIn('"convergeToSetSpeed": true', prev["markdown"])
+        self.assertIn('"experimentalMode": true', prev["markdown"])
+        self.assertIn('"longitudinalPersonality": "aggressive"', prev["markdown"])
+        self.assertIn('"underSetSamples": 170', prev["markdown"])
+        self.assertIn('"underSetMeanATarget": 0.28', prev["markdown"])
+      finally:
+        mgr.close()
+
 
 if __name__ == "__main__":
   unittest.main()

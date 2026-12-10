@@ -79,16 +79,26 @@ class CarInterface(CarInterfaceBase):
       # 0.18-0.22s curve delay / 0.34s sub-highway straight delay (lagd adds +0.20s -> 0.28s midpoint,
       # preventing +200-240 ms early curve turn-in below lagd's 50 mph estimation threshold)
       ret.steerActuatorDelay = 0.08
+    elif candidate == CAR.FORD_MUSTANG_MACH_E_MK1:
+      # System-ID on Mach-E GE1 CAN-FD EPS (Issues #10 & #17, residualLagMs=-162 ms at 0.22s):
+      # Measured effective delay ~0.17-0.25s (lagd adds +0.20s -> 0.30s initial baseline, eliminating
+      # excessive early phase lead and over-aggressive turn-in below lagd's highway estimation speed)
+      ret.steerActuatorDelay = 0.10
     else:
       ret.steerActuatorDelay = 0.22
     ret.steerLimitTimer = 1.0
     ret.steerAtStandstill = True
 
     ret.longitudinalTuning.kiBP = [0.]
-    if candidate in FORD_EV_CARS:
-      # Ford EVs (Mach-E & F-150 Lightning): instant electric motor torque needs gentle integral gain
+    if candidate == CAR.FORD_MUSTANG_MACH_E_MK1:
+      # Mustang Mach-E: instant electric motor torque needs gentle integral gain
       # to avoid low-speed surge and brake overshoot.
       ret.longitudinalTuning.kiV = [0.3]
+    elif candidate == CAR.FORD_F_150_LIGHTNING_MK1:
+      # F-150 Lightning (3,084 kg): smooth 0.42 below 22 mph to avoid low-speed surge, ramping to upstream
+      # StarPilot/BluePilot 0.50 above 45 mph so set-speed raises accelerate crisply against EV coast drag (Issue #16).
+      ret.longitudinalTuning.kiBP = [10., 20.]
+      ret.longitudinalTuning.kiV = [0.42, 0.50]
     else:
       # All non-EV Ford/Lincoln platforms (10-speed, 8-speed, hybrid eCVT, manual):
       # keep smooth 0.35 across city/suburban speeds (0-49 mph) so braking never overshoots aTarget,

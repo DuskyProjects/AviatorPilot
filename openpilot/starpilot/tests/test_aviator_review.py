@@ -817,6 +817,43 @@ class TestAviatorReview(unittest.TestCase):
       self.assertEqual(can_ctrl["epsSteCounts"]["unavail"], 1)
       self.assertEqual(can_ctrl["epsUnavailWhileActive"], 1)
 
+  def test_longitudinal_under_set_speed_summary_in_review(self):
+    """Issue #16: analyze_route_segments summarizes longActiveS, experimentalModePct, sourceCounts, and under-set accel."""
+    with tempfile.TemporaryDirectory() as tmp:
+      seg_rlog = Path(tmp) / "rlog.zst"
+      seg_rlog.write_bytes(b"fake")
+      t0 = 2_000_000_000_000
+      evs = []
+      for i in range(40):  # 2.0 s @ 20 Hz, ego 15 m/s vs set 20 m/s (72 kph), no lead, e2e source
+        t = t0 + i * 50_000_000
+        evs.append(_FakeEvent("carControl", t, SimpleNamespace(latActive=True, longActive=True)))
+        evs.append(_FakeEvent("selfdriveState", t, SimpleNamespace(
+          alertText1="", alertText2="", alertType="", experimentalMode=True,
+        )))
+        evs.append(_FakeEvent("carState", t, SimpleNamespace(
+          vEgo=15.0, aEgo=0.15, vCruise=72.0,
+          steeringPressed=False, steerFaultTemporary=False, steerFaultPermanent=False,
+          brakePressed=False, gasPressed=False,
+        )))
+        evs.append(_FakeEvent("controlsState", t, SimpleNamespace(desiredCurvature=0.0, curvature=0.0)))
+        evs.append(_FakeEvent("longitudinalPlan", t, SimpleNamespace(
+          aTarget=0.30, shouldStop=False, longitudinalPlanSource="e2e", allowThrottle=True, fcw=False,
+        )))
+      rev = analyze_route_segments(
+        "00000032--b7b3542618",
+        [(0, seg_rlog)],
+        events_loader=lambda _p: evs,
+        vehicle_fp="FORD_F_150_LIGHTNING_MK1",
+      )
+      ls = rev["longitudinal"]
+      self.assertEqual(ls["planSamples"], 40)
+      self.assertAlmostEqual(ls["experimentalModePct"], 100.0, places=1)
+      self.assertAlmostEqual(ls["allowThrottleFalsePct"], 0.0, places=1)
+      self.assertEqual(ls["sourceCounts"], {"e2e": 40})
+      self.assertEqual(ls["underSetSamples"], 40)
+      self.assertAlmostEqual(ls["underSetMeanATarget"], 0.30, places=2)
+      self.assertAlmostEqual(ls["underSetMeanAEgo"], 0.15, places=2)
+
 
 if __name__ == "__main__":
   unittest.main()

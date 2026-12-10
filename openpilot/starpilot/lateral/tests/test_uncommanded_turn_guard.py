@@ -11,9 +11,15 @@ from openpilot.starpilot.lateral.uncommanded_turn_guard import (
 )
 
 
-def _desire_pred(*, turn_left: float = 0.0, turn_right: float = 0.0) -> list[float]:
-  none_p = max(0.0, 1.0 - turn_left - turn_right)
-  step = [none_p, turn_left, turn_right, 0.0, 0.0, 0.0, 0.0, 0.0]
+def _desire_pred(
+  *,
+  turn_left: float = 0.0,
+  turn_right: float = 0.0,
+  lc_left: float = 0.0,
+  lc_right: float = 0.0,
+) -> list[float]:
+  none_p = max(0.0, 1.0 - turn_left - turn_right - lc_left - lc_right)
+  step = [none_p, turn_left, turn_right, lc_left, lc_right, 0.0, 0.0, 0.0]
   return step * 4
 
 
@@ -21,6 +27,8 @@ def _make_model(
   *,
   p_tl: float = 0.0,
   p_tr: float = 0.0,
+  p_lcl: float = 0.0,
+  p_lcr: float = 0.0,
   lane_k: float = 0.0,
   lane_psi: float = 0.0,
   path_k: float = 0.0,
@@ -39,7 +47,7 @@ def _make_model(
     lx, ly, lv, lp = lead
     leads.append(SimpleNamespace(x=[lx], y=[ly], v=[lv], prob=lp))
   return SimpleNamespace(
-    meta=SimpleNamespace(desirePrediction=_desire_pred(turn_left=p_tl, turn_right=p_tr)),
+    meta=SimpleNamespace(desirePrediction=_desire_pred(turn_left=p_tl, turn_right=p_tr, lc_left=p_lcl, lc_right=p_lcr)),
     laneLines=[
       SimpleNamespace(x=xs, y=[y - 3.4 for y in l_y]),
       SimpleNamespace(x=xs, y=l_y),
@@ -421,6 +429,85 @@ class TestUncommandedTurnGuard(unittest.TestCase):
     )
     self.assertFalse(guard.last_clamped)
     self.assertEqual(guard._guarded_dir, 0)
+
+  def test_issue17_post_left_turn_10mph_unblinkered_right_swerve_around_slow_lead_blocked(self):
+    """Issue #17 regression: 10 mph left turn followed 2 car lengths later by a sudden unblinkered
+    right swerve around a slow in-lane lead on a straight 2-lane road must be clamped cleanly."""
+    guard = UncommandedTurnGuard()
+
+    # 1. Driver completes a left turn (left blinker + left torque) -> sets LEFT-only grace (3.0 s)
+    m_left_turn = _make_model(p_tl=0.80, lane_k=-0.0080, p_l=0.20, p_r=0.20, lead=(14.0, -0.8, 4.2, 1.0))
+    for _ in range(80):  # 0.8 s finishing left turn
+      guard.update(
+        desired_curvature=-0.0080, v_ego=4.5, lat_active=True,
+        left_blinker=True, right_blinker=False, steering_pressed=True,
+        steering_torque=1.2, steering_angle_deg=45.0, lane_change_active=False,
+        model_v2=m_left_turn, model_valid=True,
+      )
+      self.assertFalse(guard.last_clamped)
+
+    # 2. Straighten out for ~1.5 s (~7 m = ~1.5-2 car lengths) at 10 mph (4.5 m/s) in left lane behind slow lead.
+    #    Left-turn grace (~1.5 s remaining) is STILL active for LEFT unwinds!
+    m_straight = _make_model(lane_k=0.0, p_l=0.85, p_r=0.85, lead=(14.0, 0.05, 3.8, 1.0))
+    for _ in range(150):  # 1.5 s
+      out = guard.update(
+        desired_curvature=-0.0005, v_ego=4.5, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=2.0, lane_change_active=False,
+        model_v2=m_straight, model_valid=True,
+      )
+      self.assertEqual(out, -0.0005)
+      self.assertFalse(guard.last_clamped)
+
+    # 2b. Verify a gentle left unwind (-0.0060) during left grace is NOT blocked (direction-specific grace!)
+    out_left_unwind = guard.update(
+      desired_curvature=-0.0060, v_ego=4.5, lat_active=True,
+      left_blinker=False, right_blinker=False, steering_pressed=False,
+      steering_torque=0.0, steering_angle_deg=10.0, lane_change_active=False,
+      model_v2=m_straight, model_valid=True,
+    )
+    self.assertEqual(out_left_unwind, -0.0060)
+    self.assertFalse(guard.last_clamped)
+
+    # 3. Suddenly model tries to swerve hard RIGHT (+0.0085 /m) around the slow lead with NO blinker!
+    #    Trigger D MUST clamp it immediately despite left-turn grace still active!
+    m_swerve = _make_model(p_lcr=0.45, lane_k=0.0, p_l=0.85, p_r=0.85, lead=(13.5, 0.05, 3.5, 1.0), div_y=0.65)
+    out = 0.0
+    for _ in range(40):
+      out = guard.update(
+        desired_curvature=0.0085, v_ego=4.5, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=-1.0, lane_change_active=False,
+        model_v2=m_swerve, model_valid=True,
+      )
+    self.assertTrue(guard.last_clamped)
+    self.assertLess(out, 0.0016)
+
+    # 4. Gentle sustained driver right assist (-0.75 Nm for 0.20 s) yields smoothly!
+    out_yield = out
+    for _ in range(20):
+      out_yield = guard.update(
+        desired_curvature=0.0085, v_ego=4.5, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=-0.75, steering_angle_deg=-4.0, lane_change_active=False,
+        model_v2=m_swerve, model_valid=True,
+      )
+    self.assertFalse(guard.last_clamped)
+    self.assertEqual(guard._guarded_dir, 0)
+    self.assertGreater(out_yield, out)
+
+    # 5. Confirmed real right curve at 10 mph behind slow lead (+0.0065 /m lane lines) is NEVER clamped!
+    guard.reset()
+    m_real_crv = _make_model(lane_k=0.0065, p_l=0.80, p_r=0.80, lead=(14.0, 0.5 * 0.0065 * 14.0 * 14.0, 4.0, 1.0))
+    for _ in range(60):
+      out_c = guard.update(
+        desired_curvature=0.0065, v_ego=4.5, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=-12.0, lane_change_active=False,
+        model_v2=m_real_crv, model_valid=True,
+      )
+      self.assertEqual(out_c, 0.0065)
+      self.assertFalse(guard.last_clamped)
 
 
 if __name__ == "__main__":

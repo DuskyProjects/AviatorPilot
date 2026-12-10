@@ -647,7 +647,10 @@ class CarController(CarControllerBase):
             ttc_s = (d_rel / -v_rel) if v_rel < 0.0 else 60.0
             if v_rel < -0.1 and headway_s < 1.5 and gas > 0.0:
               gas = 0.0
-            elif -0.1 <= v_rel <= 0.1 and gas > 0.0:
+            elif (-0.1 <= v_rel <= 0.1 and headway_s < 2.0 and
+                  actuators.accel < 0.8 and gas > 0.0):
+              # Only cap mild pacing throttle during close car-following (<2.0 s headway);
+              # never choke set-speed acceleration when a distant car happens to match current speed (Issue #16).
               gas = min(gas, 0.2 + max(0.0, accel_due_to_pitch))
             if ttc_s > 7.5 and headway_s > 0.95 and -0.8 < actuators.accel < 0.0 and accel < 0.0:
               # Feather mild unhurried brake onset (-0.8 m/s^3 @ 50 Hz) without ever
