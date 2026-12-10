@@ -960,6 +960,16 @@ class TestStratosphereController(unittest.TestCase):
     res_ov = ctrl_ov.update_angle_strategy(cc_s.as_reader(), cs_ov, cc_s.as_reader().actuators)
     self.assertGreater(res_ov.path_angle, res_s.path_angle)
 
+    # 4. Post-lane-change 1.5 s settle tail keeps crisp LC counter-steer active after laneChangeState -> off
+    ctrl_lc_s = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2, lc_state=3, lc_dir=2)
+    ctrl_lc_s.autotuner = None
+    ctrl_lc_s.update_angle_strategy(cc_s.as_reader(), cs_m, cc_s.as_reader().actuators)
+    self.assertAlmostEqual(ctrl_lc_s._lc_settle_s, 1.50, places=2)
+    ctrl_lc_s.inputs.model.meta.laneChangeState = 0
+    res_settle = ctrl_lc_s.update_angle_strategy(cc_s.as_reader(), cs_m, cc_s.as_reader().actuators)
+    self.assertGreater(ctrl_lc_s._lc_settle_s, 1.40)
+    self.assertGreater(res_settle.path_angle, res_s.path_angle)
+
 
 if __name__ == "__main__":
   unittest.main()

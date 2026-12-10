@@ -363,7 +363,11 @@ class FordEpsTurnCoastGuard:
     else:
       self._approach_s = max(0.0, self._approach_s - 2.0 * dt)
       if self._hold_s > 0.0:
-        self._hold_s = max(0.0, self._hold_s - dt)
+        # On instant-torque EVs still inside a sharp curve, hold coast hysteresis 2x longer so
+        # lim=1<->0 boundary chatter never pulses propulsion on/off mid-sweeper (still releases
+        # immediately at full speed once the curve straightens out or driver touches gas).
+        decay_dt = (0.5 * dt) if (in_turn and car_fingerprint in FORD_EV_CARS) else dt
+        self._hold_s = max(0.0, self._hold_s - decay_dt)
         if self._hold_s <= 0.0 and was_coasting:
           self._ramp_out_s = 0.0
           self._ramp_s = self.RAMP_BACK_S

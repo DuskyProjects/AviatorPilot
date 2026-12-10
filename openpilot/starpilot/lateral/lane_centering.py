@@ -77,6 +77,7 @@ E2E_BREAK_IN_START = 0.15
 E2E_BREAK_IN_FULL = 0.50
 ACQUIRE_TAU = 0.4
 RELEASE_TAU = 0.2
+DROPOUT_RELEASE_TAU = 1.25
 POSITION_ACQUIRE_SECONDS = 0.30
 POSITION_GAIN = 1.15
 POSITION_MAX_JERK = 0.25
@@ -118,9 +119,9 @@ EDGE_HOLD_MAX_MEM_SPACING_M = 2.65
 EDGE_HOLD_MAX_AGE_S = 30.0
 EDGE_HOLD_MAX_DIST_M = 500.0
 EDGE_HOLD_DEADBAND_M = 0.05
-EDGE_HOLD_MAX_CORRECTION = 0.00105
-EDGE_HOLD_TRIM_GAIN = 0.95
-EDGE_HOLD_TRIM_MAX_ACCEL = 0.32
+EDGE_HOLD_MAX_CORRECTION = MAX_CORRECTION
+EDGE_HOLD_TRIM_GAIN = 1.15
+EDGE_HOLD_TRIM_MAX_ACCEL = 0.44
 EDGE_HOLD_MAX_BASE_CURV = 0.0045
 EDGE_HOLD_MIN_ROAD_WIDTH_M = 4.6
 EDGE_HOLD_MAX_JUMP_M = 1.20
@@ -386,7 +387,18 @@ def raw_correction(model: Any, speed_mps: float, offset_m: float, e2e_authority:
     return None
 
 
-def _limit_curb_push(model: Any, base: float, correction: float, speed: float, single_side: int | None, *, _paths=None, _edge_paths=None) -> float:
+def _limit_curb_push(
+  model: Any,
+  base: float,
+  correction: float,
+  speed: float,
+  single_side: int | None,
+  *,
+  _paths=None,
+  _edge_paths=None,
+  measured: float | None = None,
+  road_curv: float | None = None,
+) -> float:
   """Prevent Lane Centering from pushing toward an observed curb or outside a curbed curve.
 
   Applies universally to all vehicles (with or without explicit BodyDimensions).
@@ -515,10 +527,18 @@ def _limit_curb_push(model: Any, base: float, correction: float, speed: float, s
       if correction * base < 0.0 and abs(base) >= CURB_SINGLE_LINE_CURVE_MIN:
         return 0.0
 
-    # Case B: both-lines mode pushing outside a curve toward a nearby road edge.
+    # Case B: both-lines mode pushing outside a genuine curve toward a nearby road edge.
+    # Require painted-road or measured-yaw curvature agreement with `base` so a biased driving model
+    # pulling hard off-center on a straight curbed suburban street never falsely vetoes Lane Centering.
     if single_side is None and correction * base < 0.0 and min_edge_gap < CURB_BOTH_LINE_EDGE_M:
-      if abs(base) >= CURB_BOTH_LINE_CURVE_START:
-        fade = clip_scalar((abs(base) - CURB_BOTH_LINE_CURVE_START) /
+      curv_evidence = abs(base)
+      if measured is not None or road_curv is not None:
+        base_sign = 1.0 if base > 0.0 else -1.0
+        meas_agree = max(0.0, measured * base_sign) if (measured is not None and math.isfinite(measured)) else 0.0
+        road_agree = max(0.0, road_curv * base_sign) if (road_curv is not None and math.isfinite(road_curv)) else 0.0
+        curv_evidence = min(abs(base), max(meas_agree, road_agree))
+      if curv_evidence >= CURB_BOTH_LINE_CURVE_START:
+        fade = clip_scalar((curv_evidence - CURB_BOTH_LINE_CURVE_START) /
                            (CURB_BOTH_LINE_CURVE_FULL - CURB_BOTH_LINE_CURVE_START), 0.0, 1.0)
         return correction * (1.0 - fade)
   except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
@@ -994,11 +1014,16 @@ class LaneCenteringController:
             source.model, base, self._correction, measured, source.speed_mps, delay, self._body, _edges=edges,
           )
         if guarded != self._correction:
-          if source is not None and math.isfinite(source.speed_mps):
+          if source is not None and measured is not None and delay is not None and math.isfinite(source.speed_mps):
             g_cap = abs(guarded) * source.speed_mps * source.speed_mps
-            self._position_trim = clip_scalar(self._position_trim, -g_cap, g_cap)
+            # Strictly enforce `self._correction = guarded` immediately while decaying learned trim
+            # smoothly toward g_cap so brief driveway/intersection curb transients don't wipe crown trim.
+            if abs(self._position_trim) > g_cap:
+              dt_g = source.elapsed_seconds if (math.isfinite(source.elapsed_seconds) and 0.0 < source.elapsed_seconds <= 0.25) else 0.05
+              relaxed = max(g_cap, abs(self._position_trim) * math.exp(-dt_g / 0.65))
+              self._position_trim = math.copysign(relaxed, self._position_trim)
           else:
-            self._position_trim *= abs(guarded / self._correction)
+            self._position_trim = 0.0
           self._correction = guarded
           reason = 'clearance_limited'
         if source is not None and measured is not None and delay is not None:
@@ -1007,7 +1032,7 @@ class LaneCenteringController:
     self._remember_command(base + correction)
     return LaneCenteringResult(base + correction, correction, (correction > 0) - (correction < 0), reason)
 
-  def _fade(self, base: float, dt: float, reason: str) -> LaneCenteringResult:
+  def _fade(self, base: float, dt: float, reason: str, *, intersection_dropout: bool = False) -> LaneCenteringResult:
     if reason == "unqualified_model" and self._position_trim != 0.0:
       gap_prev = self._position_clock - self._saved_dropout_at
       if gap_prev > DROPOUT_TRIM_HOLD_MAX_S or abs(self._position_trim) >= abs(self._saved_dropout_trim) * 0.65:
@@ -1025,7 +1050,9 @@ class LaneCenteringController:
     self._pingpong_last_track_side = None
     self._pingpong_intensity = 0.0
     self._clear_disturbance()
-    self._correction *= math.exp(-dt / RELEASE_TAU)
+    fade_tau = (DROPOUT_RELEASE_TAU if (reason == "unqualified_model" and intersection_dropout and self._saved_dropout_trim != 0.0)
+                else RELEASE_TAU)
+    self._correction *= math.exp(-dt / fade_tau)
     if abs(self._correction) < 1e-12:
       self._correction = 0.0
     return self._result(base, reason)
@@ -1155,13 +1182,22 @@ class LaneCenteringController:
     raw = None if tracked.blocked else raw_correction(observation.model, speed, offset, authority,
                                                      _paths=paths, _single_target=single_target, _gore_target=gore_target)
     if raw is None or not math.isfinite(raw):
-      if self._both_lines_missing(observation.model) and not observation.turn_signal_active:
+      both_missing = self._both_lines_missing(observation.model)
+      if both_missing and not observation.turn_signal_active:
         self._observe_road_edge_memory(observation.model, base, speed, dt, has_lines=False, _paths=paths, _edge_paths=edge_paths)
         edge_target = self._road_edge_side_hold_target(observation.model, base, speed, authority, dt, _paths=paths, _edge_paths=edge_paths)
         if edge_target is not None:
           if self._position_trim != 0.0:
             self._saved_dropout_trim = self._position_trim
             self._saved_dropout_at = self._position_clock
+            # Seed oncoming-drift edge-hold trim smoothly from learned dual-line model bias
+            # when markings vanish (only toward the memorized roadside edge, never toward oncoming).
+            if self._edge_hold_trim == 0.0 and self._edge_side is not None:
+              toward_edge_sign = 1.0 if self._edge_side == 1 else -1.0
+              if self._position_trim * toward_edge_sign > 0.0:
+                self._edge_hold_trim = clip_scalar(
+                  self._position_trim * 0.75, -EDGE_HOLD_TRIM_MAX_ACCEL, EDGE_HOLD_TRIM_MAX_ACCEL,
+                )
           self._position_trim = 0.0
           self._position_age = 0.0
           self._pingpong_side = 0
@@ -1176,7 +1212,7 @@ class LaneCenteringController:
           self._correction += clip_scalar(step, -max_step, max_step)
           self._correction = clip_scalar(self._correction, -EDGE_HOLD_MAX_CORRECTION, EDGE_HOLD_MAX_CORRECTION)
           return self._result(base, "clearance_limited" if curb_limited else "qualified")
-      return self._fade(base, dt, "unqualified_model")
+      return self._fade(base, dt, "unqualified_model", intersection_dropout=(both_missing and not observation.turn_signal_active))
     self._edge_hold_trim = 0.0
     self._observe_road_edge_memory(observation.model, base, speed, dt, has_lines=True, _paths=paths, _edge_paths=edge_paths)
     eff_raw = raw
@@ -1335,6 +1371,7 @@ class LaneCenteringController:
     closing_release = False
     position_error_now: float | None = None
     remaining_frac_now = 1.0
+    road_curv_now: float | None = None
     if measured is not None and delay is not None:
       spacing = (self._tracker.width * .5 if self._tracker.side is None and self._tracker.width is not None
                  else self._tracker.spacing)
@@ -1346,6 +1383,7 @@ class LaneCenteringController:
           position_error = near + clip_scalar(offset, -bound, bound)
           position_error_now = position_error
           heading_slope, road_curv = _path_heading_and_curv(self._tracker.path, near_x, speed)
+          road_curv_now = road_curv
           self._update_disturbance_accel(observation.model_sample_id, near, heading_slope, road_curv, measured, speed, dt)
           remaining_frac = _closing_velocity_scale(position_error, heading_slope, speed, delay)
           remaining_frac_now = remaining_frac
@@ -1476,7 +1514,10 @@ class LaneCenteringController:
       self._position_trim = 0.
       self._position_age = 0.
       self._clear_disturbance()
-    curb_allowed = _limit_curb_push(observation.model, base, target, speed, self._tracker.side, _paths=paths, _edge_paths=edge_paths)
+    curb_allowed = _limit_curb_push(
+      observation.model, base, target, speed, self._tracker.side,
+      _paths=paths, _edge_paths=edge_paths, measured=measured, road_curv=road_curv_now,
+    )
     curb_limited = False
     if curb_allowed != target and target != 0.:
       curb_cap = abs(curb_allowed) * speed * speed

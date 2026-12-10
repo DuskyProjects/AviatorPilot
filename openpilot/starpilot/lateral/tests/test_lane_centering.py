@@ -2194,6 +2194,78 @@ class TestUniversalCurbGuard(unittest.TestCase):
     assert res_hwy is not None
     self.assertGreaterEqual(res_hwy.correction, -MAX_CORRECTION - 1e-9)
 
+  def test_cycle9_straight_curb_guard_and_transient_clearance_trim_preservation(self):
+    """Cycle-9: straight curbed road biased model must not falsely veto LC, and brief edge clips decay trim smoothly."""
+    from openpilot.starpilot.lateral.lane_clearance import BodyDimensions
+    from openpilot.starpilot.lateral.lane_centering import EDGE_HOLD_MAX_CORRECTION
+
+    # 1. Straight curbed suburban road (right edge at 2.25 m, road_curv=0, measured=0) with a
+    #    strong -1.5 /km left-pulling biased model: Lane Centering must keep full rightward authority
+    #    instead of mistaking the biased model's command for a real left curve!
+    ctrl_str = LaneCenteringController()
+    m_str = model(left=-1.50, right=1.95)
+    m_str.init('roadEdges', 2)
+    m_str.roadEdgeStds = [0.30, 0.20]
+    for edge, y in zip(m_str.roadEdges, (-4.5, 2.25), strict=True):
+      edge.x = XS
+      edge.y = [y] * len(XS)
+    res_str = None
+    for tick in range(30):
+      res_str = ctrl_str.update(observation(
+        m_str.as_reader(), base_curvature=-0.0015, measured_curvature=0.0,
+        speed_mps=16.8, lateral_delay_s=0.35,
+        settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.5),
+        model_sample_id=1 + tick, elapsed_seconds=0.05,
+      ))
+    assert res_str is not None
+    self.assertGreater(res_str.correction, 0.00055)
+    self.assertEqual(res_str.reason, 'qualified')
+
+    # 2. Transient BodyDimensions clearance clip enforces guarded output immediately while decaying
+    #    learned _position_trim smoothly instead of amnesia-wiping on a 1-frame apron/curb transient;
+    #    invalid sensor (measured=None) still wipes trim and output immediately (fail-closed).
+    ctrl_tr = LaneCenteringController(body=BodyDimensions(2.02, 5.06))
+    m_open = model(left=-1.45, right=2.05)
+    m_open.init('roadEdges', 2)
+    m_open.roadEdgeStds = [0.20, 0.20]
+    for edge, y in zip(m_open.roadEdges, (-4.5, 4.5), strict=True):
+      edge.x = XS
+      edge.y = [y] * len(XS)
+    for tick in range(80):
+      ctrl_tr.update(observation(
+        m_open.as_reader(), base_curvature=-0.0004, measured_curvature=0.0,
+        speed_mps=17.0, lateral_delay_s=0.30,
+        settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.5),
+        model_sample_id=1 + tick, elapsed_seconds=0.05,
+      ))
+    trim_before = ctrl_tr._position_trim
+    self.assertGreater(trim_before, 0.05)
+    m_tight = model(left=-1.45, right=2.05)
+    m_tight.init('roadEdges', 2)
+    m_tight.roadEdgeStds = [0.20, 0.20]
+    for edge, y in zip(m_tight.roadEdges, (-4.5, 1.50), strict=True):
+      edge.x = XS
+      edge.y = [y] * len(XS)
+    clipped = ctrl_tr.update(observation(
+      m_tight.as_reader(), base_curvature=0.0, measured_curvature=0.0,
+      speed_mps=17.0, lateral_delay_s=0.30,
+      settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.5),
+      model_sample_id=90, elapsed_seconds=0.05,
+    ))
+    self.assertEqual(clipped.reason, 'clearance_limited')
+    self.assertEqual(clipped.correction, 0.0)
+    self.assertGreater(ctrl_tr._position_trim, trim_before * 0.80)
+    # Invalid sensor still fails closed immediately
+    invalid_res = ctrl_tr.update(observation(
+      m_open.as_reader(), base_curvature=-0.0004, measured_curvature=None,
+      speed_mps=17.0, lateral_delay_s=0.30,
+      settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.5),
+      model_sample_id=91, elapsed_seconds=0.05,
+    ))
+    self.assertEqual(invalid_res.correction, 0.0)
+    self.assertEqual(ctrl_tr._position_trim, 0.0)
+    self.assertEqual(EDGE_HOLD_MAX_CORRECTION, MAX_CORRECTION)
+
 
 class TestCenteredDamping(unittest.TestCase):
   def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):

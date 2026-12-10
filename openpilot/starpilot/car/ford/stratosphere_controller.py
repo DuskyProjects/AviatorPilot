@@ -698,8 +698,10 @@ class ExactFopdtInverseFF:
         dead_raw *= taper
         pole_raw *= taper
 
-      # Lateral-accel bounded FF ceiling: unclipped on city turns, smooth jerk-free ceiling at 65+ mph
-      ff_cap = min(m.inv_max_abs_kappa, m.inv_max_lat_accel / max(v_ego * v_ego, 1.0))
+      # Lateral-accel bounded FF ceiling: unclipped on city turns, smooth jerk-free ceiling at 65+ mph,
+      # and full counter-steer settle authority during brief active lane changes (Route 2e LC fix).
+      lat_acc_cap = max(m.inv_max_lat_accel, 0.36) if lane_change else m.inv_max_lat_accel
+      ff_cap = min(m.inv_max_abs_kappa, lat_acc_cap / max(v_ego * v_ego, 1.0))
       raw_ff = _clip(combined, -ff_cap, ff_cap)
       # Hard zero-crossing guard on curve exit: unwinding FF may straighten toward 0, never pull opposite.
       if unwinding:
@@ -720,7 +722,8 @@ class ExactFopdtInverseFF:
     # Critically-damped 2nd-order S-curve LPF on FOPDT inverse FF: same low-frequency group delay
     # as a 1st-order LPF of lpf_tau, but C1-smooth zero initial slope (-40 dB/dec) eliminates
     # discrete 20 Hz modelV2 step jerks on corner turn-in ("robotic wheel snap" fix, Route 32).
-    lpf_tau = _interp_1d(v_ego, (16.0, 24.0), (m.inv_lpf_city_s, m.inv_lpf_hwy_s))
+    # During active lane changes, keep crisp city LPF so counter-steer settle reverses promptly.
+    lpf_tau = m.inv_lpf_city_s if lane_change else _interp_1d(v_ego, (16.0, 24.0), (m.inv_lpf_city_s, m.inv_lpf_hwy_s))
     stage_tau = max(0.5 * lpf_tau, 1e-3)
     alpha_ff = self.dt / (stage_tau + self.dt)
     self._ff_lpf1 += alpha_ff * (raw_ff - self._ff_lpf1)
@@ -753,8 +756,9 @@ class ExactFopdtInverseFF:
         in_scale = _clip(float(inward_ff_scale), 0.0, 1.0) if math.isfinite(inward_ff_scale) else 1.0
         scale_lc *= in_scale
       ff_act = _clip(abs(self._ff_lpf) / 0.00015, 0.0, 1.0)
-      lc_cap = min(m.inv_max_abs_kappa, m.inv_max_lat_accel / max(v_ego * v_ego, 1.0))
-      lead_bonus = _clip(tau_plant * 0.80 * df_dt, -lc_cap, lc_cap) * scale_lc * (1.0 - ff_act)
+      lc_cap = min(m.inv_max_abs_kappa, max(m.inv_max_lat_accel, 0.36) / max(v_ego * v_ego, 1.0))
+      lead_blend = (1.0 - 0.45 * ff_act) if lc_unwinding else (1.0 - ff_act)
+      lead_bonus = _clip(tau_plant * 0.85 * df_dt, -lc_cap, lc_cap) * scale_lc * lead_blend
       straight_out = float(kappa_ref) + lead_bonus
       self.last_dead_ff = dead_ff
       self.last_pole_ff = pole_ff + lead_bonus
@@ -878,6 +882,7 @@ class StratosphereController:
     self.press_timer_s = 0.0
     self._canfd_atten_hold_s = 0.0
     self._post_override_fade_s = 0.0
+    self._lc_settle_s = 0.0
     self.angle_stall_blip_active = False
     self.recovery_ramp_frames_left = 0
 
@@ -895,6 +900,7 @@ class StratosphereController:
     self.last_smith_trim = 0.0
     self.last_hunt_intensity = 0.0
     self._post_override_fade_s = 0.0
+    self._lc_settle_s = 0.0
     self._autotune_accum_dt = 0.0
     self._autotune_dirty = False
     self._autotune_damper_active = False
@@ -1070,11 +1076,18 @@ class StratosphereController:
     self.angle_stall_blip_active = False
 
     # 1. Lane change detection (preserve 100% of road curvature; scale ONLY lane-change delta)
+    #    Keep a 1.5 s post-LC settle window after laneChangeState returns to off so CD6's counter-steer
+    #    settle into the target lane finishes crisply without overshooting the far lane edge (Route 2e).
     if self.inputs.model is not None:
       lc_state = self.inputs.model.meta.laneChangeState
       self.lane_change = lc_state in (1, 2, 3)
     else:
       self.lane_change = False
+    if self.lane_change:
+      self._lc_settle_s = 1.50
+    elif self._lc_settle_s > 0.0:
+      self._lc_settle_s = max(0.0, self._lc_settle_s - self._steer_dt)
+    lc_settle_active = bool(self.lane_change or self._lc_settle_s > 0.0)
     self.shared.precision_type = 1
 
     pscm_lim = int(getattr(CS, "lat_ctl_lim_stat", 0))
@@ -1117,7 +1130,7 @@ class StratosphereController:
           kappa_ref = desired_curvature * lc_factor
 
     # 4. Stage 1: Straightaway Anti-Hunt Damper (road-curvature-aware, DC-preserving, 0 on curves & LCs)
-    damper_bypass = bool(CS.out.steeringPressed or self.lane_change or in_hard_sat or pscm_lim >= 1)
+    damper_bypass = bool(CS.out.steeringPressed or lc_settle_active or in_hard_sat or pscm_lim >= 1)
     # Keep FOPDT model-horizon inverse active during lane changes and approaching EPS limits:
     # taper inward FF cleanly near EPS walls (0.55x at lim=1, 0.0x at lim=2/hard-sat) while preserving
     # unwinding FF so curved lane changes and tight corners exit crisply without 0.36 s lag/overshoot.
@@ -1143,7 +1156,7 @@ class StratosphereController:
       ff_scale=ff_release_scale,
       inward_ff_scale=inward_ff_scale,
       road_k_damper=road_k_damper,
-      lane_change=self.lane_change,
+      lane_change=lc_settle_active,
     )
     self.last_fopdt_ff = self.fopdt_inverse.last_total_ff
 
@@ -1244,7 +1257,7 @@ class StratosphereController:
     #     (100% phase margin at 0.25 Hz weave & crisp 90-deg turns) while rounding off sudden
     #     20 Hz modelV2 staircase step spikes above pa_knee cleanly without momentum overshoot
     #     + Panda-safe Soft ROC & Nexteer EPS Current/Thermal/SteerReactnLimr Guards.
-    if self._is_cd6 and not CS.out.steeringPressed and not in_hard_sat:
+    if self._is_cd6 and not CS.out.steeringPressed and not in_hard_sat and not lc_settle_active:
       pa_delta = path_angle - self.shared.path_angle_last
       pa_knee = _interp_1d(v_ego, _CD6_STEP_KNEE_V_BP, _CD6_STEP_KNEE_VALS)
       if abs(pa_delta) > pa_knee:
