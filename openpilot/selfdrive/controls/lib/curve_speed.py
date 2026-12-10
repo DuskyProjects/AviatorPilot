@@ -19,13 +19,18 @@ CRUISE_COAST_MAX = 0.50
 CRUISE_TRUE_COAST = -0.15
 CRUISE_MAX_BRAKE = 1.45
 CRUISE_HIGH_CURV_LO = 0.0042
-CRUISE_HIGH_CURV_HI = 0.0060
+CRUISE_HIGH_CURV_HI = 0.0058
 CRUISE_HIGH_CURV_MIN_SPEED = 7.0
-CRUISE_SHARP_CURV_START = 0.0075
-CRUISE_SHARP_CURV_LAT_A = 0.62
+CRUISE_HIGH_CURV_MIN_LAT_A = 0.98
+CRUISE_HIGH_CURV_HOLD_ACCEL = 0.14     # true steady speed-hold (matches SUV aero+rolling drag) when lat_demand < 1.52 m/s^2
+CRUISE_HIGH_CURV_COAST_LAT_A = 1.52
+CRUISE_SHARP_CURV_START = 0.0080
+CRUISE_SHARP_CURV_LAT_A = 0.65
+CRUISE_SHARP_MIN_SPEED_MPS = 6.9       # ~15.4 mph floor for 8-25 /km corners (clean 90-deg city turn entry)
+CRUISE_HAIRPIN_MIN_SPEED_MPS = 6.8     # ~15.2 mph floor for extreme >= 25 /km hairpins (Route 2f Seg 23/33)
 STEER_SHORTFALL_MIN_SPEED = 6.5
 STEER_SHORTFALL_MIN_CURV = 0.0020
-STEER_SHORTFALL_MIN_LAT_A = 1.10
+STEER_SHORTFALL_MIN_LAT_A = 1.45
 STEER_SHORTFALL_CONFIRM_S = 0.15
 STEER_SHORTFALL_SHAVE_S = 0.55
 CRUISE_LIFT_JERK = 1.60
@@ -41,7 +46,7 @@ ROUGH_THRESH_HI = 1.05
 ROUGH_CURVE_REDUCTION_MAX = 0.12
 ROUGH_COAST_START_FRAC = 0.45
 ROUGH_COAST_MAX_DECEL = 0.22
-ROUGH_COAST_MIN_SPEED = 11.0
+ROUGH_COAST_MIN_SPEED = 13.5
 
 
 def lat_accel_limit_for_mass(mass_kg: float) -> float:
@@ -140,6 +145,7 @@ class CurveSpeed:
     best_coast_need = 0.0
     best_brake_need = 0.0
     best_high_curv = 0.0
+    best_high_curv_lat = 0.0
 
     xs = model.position.x
     ts = model.position.t
@@ -158,13 +164,14 @@ class CurveSpeed:
       lat_mod = abs(v * yaw_rate)
       lat_demand = max(lat_ego, lat_mod)
 
-      # Twisty suburban/backroad curves (>= 2.8 /km) push EPS authority well before banked highway
-      # sweepers (<= 1.6 /km): leaves gentle 0.95-1.15 m/s^2 sweepers untouched while lifting to true
-      # coast on real tight turns (1.15-1.35 m/s^2) instead of powering through the apex (Route 2d Seg 9/10/44).
+      # Twisty suburban/backroad curves (>= 2.8 /km) need slightly earlier throttle lift than banked
+      # highway sweepers (<= 1.6 /km), WITHOUT double-scaling heavy SUVs into over-slowing on 45 mph
+      # suburban curves (Route 2f Seg 4/7/17/33/35): leaves benign <= 1.40 m/s^2 bends untouched while
+      # smoothly coasting on 1.64+ m/s^2 tight curves and braking only above 2.11 m/s^2.
       tight_blend = float(np.clip((curv - 0.0016) / (0.0028 - 0.0016), 0.0, 1.0))
-      lift_lat = (0.72 - 0.13 * tight_blend) * eff_limit    # 1.40 hwy -> 1.15 tight on 2300 kg SUV
-      coast_lat = (0.84 - 0.15 * tight_blend) * eff_limit   # 1.64 hwy -> 1.35 tight on 2300 kg SUV
-      brake_lat = (1.04 - 0.08 * tight_blend) * eff_limit   # 2.03 hwy -> 1.87 tight on 2300 kg SUV
+      lift_lat = (0.84 - 0.11 * tight_blend) * eff_limit    # 1.64 hwy -> 1.42 tight on 2220 kg SUV
+      coast_lat = (0.96 - 0.12 * tight_blend) * eff_limit   # 1.87 hwy -> 1.64 tight on 2220 kg SUV
+      brake_lat = (1.16 - 0.08 * tight_blend) * eff_limit   # 2.26 hwy -> 2.11 tight on 2220 kg SUV
 
       if lat_demand >= lift_lat:
         consec_lift += 1
@@ -177,7 +184,7 @@ class CurveSpeed:
       if lat_demand >= coast_lat and curv > 1e-4:
         consec_coast += 1
         if consec_coast >= 2:
-          v_safe = math.sqrt(coast_lat / curv)
+          v_safe = max(CRUISE_HAIRPIN_MIN_SPEED_MPS, math.sqrt(coast_lat / curv))
           if v_ego > v_safe:
             need = (v_safe * v_safe - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
             best_coast_need = min(best_coast_need, need)
@@ -187,9 +194,9 @@ class CurveSpeed:
       if lat_demand >= brake_lat and curv > 1e-4:
         consec_brake += 1
         if consec_brake >= 2:
-          # Target comfortable cornering speed (0.84 * brake_lat) over >= 14 m horizon so braking
-          # shaves excess overspeed smoothly without stabbing mid-corner brakes.
-          v_safe = math.sqrt((0.84 * brake_lat) / curv)
+          # Target comfortable cornering speed (0.90 * brake_lat) over >= 14 m horizon so braking
+          # shaves excess overspeed smoothly without dropping 45 mph roads down to 20 mph.
+          v_safe = max(CRUISE_HAIRPIN_MIN_SPEED_MPS, math.sqrt((0.90 * brake_lat) / curv))
           if v_ego > v_safe:
             need = (v_safe * v_safe - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
             best_brake_need = min(best_brake_need, need)
@@ -200,10 +207,12 @@ class CurveSpeed:
         consec_high_curv += 1
         if consec_high_curv >= 2:
           best_high_curv = max(best_high_curv, curv)
+          best_high_curv_lat = max(best_high_curv_lat, lat_demand)
           if curv >= CRUISE_SHARP_CURV_START:
-            # Tight 90-deg city corners & hairpins (>= 7.5 /km, < 133 m radius): slow smoothly before
-            # turn-in so steering rate & EPS curvature ceilings (~14 /km) keep clean margin without running wide.
-            v_sharp = math.sqrt(CRUISE_SHARP_CURV_LAT_A / curv)
+            # Tight 90-deg city corners & hairpins (>= 10 /km, < 100 m radius): slow smoothly before
+            # turn-in while respecting a realistic minimum corner speed floor so we never crawl at 12-14 mph.
+            v_floor = CRUISE_HAIRPIN_MIN_SPEED_MPS if curv >= 0.025 else CRUISE_SHARP_MIN_SPEED_MPS
+            v_sharp = max(v_floor, math.sqrt(CRUISE_SHARP_CURV_LAT_A / curv))
             if v_ego > v_sharp:
               need = (v_sharp * v_sharp - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
               best_brake_need = min(best_brake_need, max(-1.25, need))
@@ -220,10 +229,19 @@ class CurveSpeed:
       # Moderate curve approaching comfort/EPS limit: taper positive accel smoothly down to true coast (-0.15)
       raw_cap = float(0.25 - (0.25 - CRUISE_TRUE_COAST) * best_lift_excess)
 
-    # High-curvature accel ceiling (Route 2d Seg 39: stops +1.60 m/s^2 mid-turn blast on >= 4.2 /km corners)
-    if best_high_curv >= CRUISE_HIGH_CURV_LO:
+    # High-curvature accel ceiling (Route 2d Seg 39: stops +1.60 m/s^2 mid-turn blast on >= 4.2 /km corners),
+    # gated on real lateral demand (>= 0.98 m/s^2) for suburban bends (< 8.0 /km) so a car below the speed
+    # limit at low lateral G (Route 2f Seg 33) can accelerate smoothly, while sharp >= 8.0 /km 90-deg turns
+    # always hold coast instead of re-accelerating mid-apex once pre-slowed.
+    is_sharp_curv = best_high_curv >= CRUISE_SHARP_CURV_START
+    if best_high_curv >= CRUISE_HIGH_CURV_LO and (is_sharp_curv or best_high_curv_lat >= CRUISE_HIGH_CURV_MIN_LAT_A):
       hc_frac = float(np.clip((best_high_curv - CRUISE_HIGH_CURV_LO) / (CRUISE_HIGH_CURV_HI - CRUISE_HIGH_CURV_LO), 0.0, 1.0))
-      hc_cap = float(1.10 - (1.10 - CRUISE_TRUE_COAST) * hc_frac)
+      hc_floor = (
+        CRUISE_TRUE_COAST
+        if (is_sharp_curv or best_high_curv_lat >= CRUISE_HIGH_CURV_COAST_LAT_A)
+        else CRUISE_HIGH_CURV_HOLD_ACCEL
+      )
+      hc_cap = float(1.10 - (1.10 - hc_floor) * hc_frac)
       raw_cap = hc_cap if raw_cap is None else min(raw_cap, hc_cap)
 
     # Closed-loop steering-limit / curvature-shortfall coast guard: if the steering actuator is saturated

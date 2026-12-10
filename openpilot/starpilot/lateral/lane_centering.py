@@ -95,6 +95,7 @@ CURB_INWARD_ESCAPE_CLEARANCE_M = 1.65
 CURB_SINGLE_OUTWARD_ESCAPE_MAX_STD = 0.50
 CURB_SINGLE_OUTWARD_ESCAPE_CLEARANCE_M = 1.75
 CURB_SINGLE_OUTWARD_ESCAPE_MAX_CURV = 0.0040
+CURB_SINGLE_OUTWARD_ESCAPE_LOW_SPEED_MAX_CURV = 0.0065
 CURB_SINGLE_OUTWARD_ESCAPE_MAX_CORR = 0.00045
 CURB_SINGLE_SAME_SIGN_EDGE_M = 2.80
 CURB_SINGLE_SAME_SIGN_ESCAPE_FLOOR = 0.00022
@@ -475,9 +476,14 @@ def _limit_curb_push(model: Any, base: float, correction: float, speed: float, s
                   bound = min(bound, max(escape_floor, same_sign_cap))
                 return clip_scalar(correction, -bound, bound)
               return correction
+            outward_max_curv = (
+              CURB_SINGLE_OUTWARD_ESCAPE_LOW_SPEED_MAX_CURV
+              if speed < SINGLE_LINE_LOW_SPEED_MAX_SPEED_MPS
+              else CURB_SINGLE_OUTWARD_ESCAPE_MAX_CURV
+            )
             if (single_side is not None and edge_std <= CURB_SINGLE_OUTWARD_ESCAPE_MAX_STD and
                 (min_edge_gap - edge_std) >= CURB_SINGLE_OUTWARD_ESCAPE_CLEARANCE_M and
-                abs(base) <= CURB_SINGLE_OUTWARD_ESCAPE_MAX_CURV):
+                abs(base) <= outward_max_curv):
               if near_unlined_curb:
                 return clip_scalar(correction, -sl_escape_cap, sl_escape_cap)
               return correction

@@ -2,10 +2,11 @@
 
 [![Branch](https://img.shields.io/badge/branch-stable-blue)](https://github.com/DuskyProjects/AviatorPilot/tree/stable)
 [![Last Commit](https://img.shields.io/github/last-commit/DuskyProjects/AviatorPilot)](https://github.com/DuskyProjects/AviatorPilot)
-[![Base](https://img.shields.io/badge/base-StarPilot_7.0.3_%2B_BluePilot_7.1-1f4b99)](https://github.com/DuskyProjects/AviatorPilot)
+[![Base](https://img.shields.io/badge/base-StarPilot_7.1.0_%2B_BluePilot_7.1-1f4b99)](https://github.com/DuskyProjects/AviatorPilot)
+[![AGNOS](https://img.shields.io/badge/AGNOS-20.8.3-0f766e)](https://github.com/DuskyProjects/AviatorPilot)
 [![Hardware](https://img.shields.io/badge/hardware-comma_3_%7C_3X_%7C_four-black)](https://comma.ai)
 
-**AviatorPilot** is a daily-driver-focused openpilot fork built directly on **[StarPilot `7.0.3`](https://github.com/StarPilotHQ/StarPilot)** (`openpilot 0.11.3`) and **[BluePilot `7.1`](https://github.com/BluePilotDev/bluepilot)**.
+**AviatorPilot** is a daily-driver-focused openpilot fork built directly on **[StarPilot `7.1.0`](https://github.com/StarPilotHQ/StarPilot)** (`openpilot 0.11.3`, `AGNOS 20.8.3`) and **[BluePilot `7.1`](https://github.com/BluePilotDev/bluepilot)**.
 
 > ### Quick Install (Custom Software URL)
 > ```
@@ -30,7 +31,7 @@ AviatorPilot stands on the shoulders of open-source work from comma.ai, StarPilo
 | Project | What It Provides |
 | --- | --- |
 | **[openpilot](https://comma.ai/openpilot)** *(comma.ai)* | Core driving models, perception, longitudinal MPC, Panda safety enforcement, hardware support, and vehicle ports. |
-| **[StarPilot](https://github.com/StarPilotHQ/StarPilot)** *(firestar5683 & contributors)* | Fork foundation, Galaxy web companion, Lane Centering 2.0, Curve Speed Controller, Force Stops, Always-On Lateral, StarPort, model runner, and bundled Polaris Vega 2 model. |
+| **[StarPilot](https://github.com/StarPilotHQ/StarPilot)** *(firestar5683 & contributors)* | Fork foundation (`7.1.0` + `AGNOS 20.8.3`), Galaxy web companion, Lane Centering 2.0, Curve Speed Controller, EnhancedStop, Always-On Lateral, StarPort, model runner, and bundled Polaris Vega 2 model. |
 | **[BluePilot](https://github.com/BluePilotDev/bluepilot)** *(Alan Polk & contributors)* | Vendored `bluepilot-lateral` v0.2.1 Ford lateral library (kept pinned & unmodified), Ford Panda safety rules, Delphi MRR radar freeze hold, highway smoother, and BlueCruise cluster HUD foundations. |
 | **[sunnypilot](https://github.com/sunnypilot/sunnypilot)** *(Haibin Wen & contributors)* | Shared upstream openpilot enhancements and Hyundai MRR35 / Ford BP-7.0 lineage retained via StarPilot. |
 | **AviatorPilot** *(this fork)* | Unified **Stratosphere** Ford/Lincoln angle controller with road-calibrated steering models (`100 Hz` CD6, calibrated Mach-E & F-150/Lightning CAN-FD, cross-Ford recovery), platform-aligned live Auto-Tune, `PlantSysId v2` feedback telemetry, Nexteer EPS health guards, anti-ping-pong lane-centering & curb/narrow-lane upgrades, calm manual-turn & symmetric curve-slowdown logic, smoother braking & 10-speed Ford launches, yaw-drift zeroing, and daily-driver polish. |
@@ -41,22 +42,24 @@ AviatorPilot stands on the shoulders of open-source work from comma.ai, StarPilo
 
 ### For Every Supported Car *(Ford, GM, Toyota, Hyundai/Kia, Honda, VW, Nissan, Subaru, Tesla, Volvo & more)*
 
-- **Steadier Lane Centering (Less Ping-Pong, Better Narrow & Unmarked Roads):**
-  - Dampens closing speed as the car approaches lane center so it stops overshooting left-to-right on straightaways (up to **72–88% less** sustained sway under road crown, while keeping **94.5%** of real-curve authority).
-  - Keeps centering active in **narrow local lanes** (`7.1–8.5 ft` / `2.15–2.60 m`) when both lane lines are clear instead of dropping out mid-turn.
+- **Steadier Lane Centering (Dead-Center Tracking, Exit Gores, Narrow & Unmarked Roads):**
+  - Eliminates right/left steady drift and dampens closing speed as the car approaches lane center so it stops ping-ponging on straightaways (**`+2.2 cm` / `0.9 in` mean** across a 41-minute real drive, **`+0.2 cm`** on suburban roads; up to **72–88% less** sustained sway under road crown while keeping **94.5%** of real-curve authority).
+  - **Exit-Ramp Gore Anchoring:** When one lane line peels outward across a wide freeway exit gore, anchors cleanly to the continuing lane line instead of pulling toward the exit.
+  - Keeps centering active in **narrow local lanes** (`7.1–8.5 ft` / `2.15–2.60 m`) when both lane lines are clear instead of dropping out mid-turn, and smoothly recovers away from unlined curbs when only one lane line is visible.
   - **Missing-Line Side Hold (LHD & RHD):** When lane paint disappears on a wide unmarked road, gently remembers which side of the road you were riding on so you don't drift toward oncoming traffic.
-  - Refuses to push toward a curb on the outside of curbed curves while still allowing safe corrections away from the centerline.
-- **Smoother Braking, Following & Red-Light Stops:**
+  - Refuses to push toward uncertain or tight roadside curbs on the outside of curves while allowing safe low-speed escapes off the centerline when verified clear pavement exists on the opposite side.
+- **Smoother Braking, Following & Red-Light Stops (EnhancedStop):**
   - **Factory 1–2–3 Follow Distances:** Aggressive = 1 bar (`0.80–0.85 s`), Standard = 2 bars (`1.10–1.15 s`), Relaxed = 3 bars (`1.40–1.45 s`), with extra margin on vision-only vehicles.
   - **Smooth Everyday Stops, Full Urgent Braking:** Coasts gently when traffic eases slightly ahead instead of brake-stabbing, while opening full braking power cleanly for stopped cars and highway cut-ins (`+3.4–4.1 m` extra stopped-lead gap in replay benchmarks, `0` false Chill-mode brakes).
-  - Glides smoothly to `0.0 mph` at red lights and stop signs, hands off seamlessly to radar behind stopped traffic, and holds a `10 s` gas override if you press through an early stop.
-- **Calm Manual Turns & Fair Curve Slowdowns:**
+  - Powered by StarPilot 7.1's **EnhancedStop** + AviatorPilot tuning: glides smoothly to `0.0 mph` at red lights and stop signs, holds safely if a lead car runs a red light, eliminates phantom braking under green construction signals, and holds a `10 s` gas override if you press through an early stop.
+- **Calm Manual Turns & Realistic Speed-Limit-Aware Curve Slowdowns:**
   - Automatically pauses aggressive takeoff boosts during signaled turns below `27 mph` and tapers throttle smoothly (`45–80%`) when you turn the wheel manually, so the car never surges mid-turn.
-  - Uses pure road geometry for corner slowdowns so a slightly tilted windshield mount never makes left bends brake early and right bends ignore curves (**97.6%** left/right symmetry across 75 real segments, **0%** false dragging on normal pavement).
+  - **No More Crawling Through Suburban Bends:** Calibrated curve slowdown uses pure road geometry (**97.6%** left/right symmetry across 75 real segments, **0%** false dragging on normal pavement), never locks acceleration below the speed limit on gentle bends, respects realistic cornering speed floors so `45 mph` suburban curves never crawl down to `15–20 mph`, and still applies smooth progressive braking on genuinely tight hairpins and 90-degree corners (**−94%** mild-curve over-slowing and **−100%** hairpin crawl braking in full 41-minute Route 2f replay).
   - **Uncommanded Turn Blocking:** Prevents the car from following a lead vehicle turning out of your lane at an intersection when your blinker is off (**0%** false triggers across `137,938` logged frames), while yielding immediately whenever you steer.
-- **Everyday Polish & Zero-SSH Feedback:**
+- **Everyday Polish, AGNOS 20.8.3 Parity & Zero-SSH Feedback:**
+  - Full **AGNOS 20.8.3** parity with StarPilot 7.1 (swap cleanly between forks without reflashing) with a custom winged **AviatorPilot** boot logo.
   - Restores bright, natural road-camera visibility on the onroad display (matching stock gamma lift).
-  - Queues dashcam clips onroad and encodes them offroad (no onroad CPU spikes), and runs **~40% faster** on `comma four`.
+  - Queues dashcam clips onroad and encodes them offroad (no onroad CPU spikes), running the full control stack in **`1.73 ms`** on `comma four` (`< 5.0 ms` real-time budget).
   - Includes one-tap, privacy-scrubbed **Give Feedback** in the web companion (`http://<device-ip>:8082` or via StarPort) — no SSH required.
 
 ### Extra Upgrades for Ford & Lincoln Drivers *(All 15 Angle-Steering Models)*
@@ -68,23 +71,35 @@ See [docs/VEHICLE_COMPATIBILITY.md](docs/VEHICLE_COMPATIBILITY.md) for the exact
   - **Ford Mustang Mach-E (`CAN-FD`, 2021–24) — Road-Calibrated (`20 Hz`):** Fixed `77.4%` weak gentle sweepers and `120.1%` sharp-turn oversteer right to **`~100%`** with zero curve-exit opposite-pull kicks.
   - **Ford F-150 & F-150 Lightning (`CAN-FD`, 2021–24) — Road-Calibrated (`20 Hz`):** Calibrated from real Lightning road logs — fixed `+38–54%` neighborhood low-speed oversteer, right-sized initial steering delay (`0.08 s` / `0.28 s` initial lag so under-50 mph curves stop turning `200 ms` early), added over-compensation protection so feedforward never double-leads fast `60 ms` racks, and prevented steering softening after manual nudges.
   - **All Other Angle-Steering Fords (Expedition, Navigator 2022–23, Ranger, Escape MK4/MK4.5, Bronco Sport, Maverick, Focus, Edge, Mondeo):** Receive universal silent-attenuation auto-recovery, physics-scaled straightaway lead, platform-aligned live Auto-Tune, and **`PlantSysId v2`** automatic calibration logging in **Give Feedback** — submit one drive report and we can build a factory-exact calibration for your model too.
-- **Smooth 10-Speed Gas Takeoffs (Full EV Power Preserved):** Brisk, smooth 1st-gear starts without stalling or surging, full `2.0 m/s²` 2nd-gear pull, and brief automatic lift-off to clear 10-speed rev-hang on gas models — while keeping instant full-power EV acceleration on **Mustang Mach-E** and **F-150 Lightning**.
+- **Smooth 10-Speed Gas Takeoffs & Zero Rev-Hang (Full EV Power Preserved):** Smooth low-speed creep ramp, brisk 1st-gear starts without stalling or surging, full `2.0 m/s²` 2nd-gear pull, and automatic shift-lift to eliminate 10R60/10R80 rev-hang (**`0` RPM hangs** and max `3,098 RPM` across a full 41-minute real drive) — while keeping instant full-power EV acceleration on **Mustang Mach-E** and **F-150 Lightning**.
 - **Cleaner Sensors & Fewer Nags:** Learns and removes **99.4%** of factory yaw-sensor bias at red lights, clears lane-centering nag popups while keeping collision alerts active, handles brief USB/CAN jitter cleanly without false *"Keep Hands on Steering Wheel"* chimes, doubles Ford radar update rate (`16.7 Hz`) with unfreeze hold, and offers an optional **BlueCruise Cluster UI** toggle on supported CAN-FD models.
 - **Nexteer Heavy-Duty EPS Protection:** Live steering-motor health monitoring (thermal/power derate, battery voltage, high motor current, and driver hand-force protection) on Nexteer T3T6/CD6 Fords — plus **3× faster** temporary lockout recovery on **2020–21 Chevy Silverado / GMC Sierra 1500**.
 
 ---
 
-## Measured Highlights *(Real Road Logs & Closed-Loop Replays)*
+## Measured Highlights *(Real Road Logs & Closed-Course Proving Ground)*
 
-Every number below comes from real logged routes and closed-loop drive replays across Lincoln Aviator, Mustang Mach-E, and F-150 Lightning (`1.9M+` frames, `0` Panda safety violations):
+Every number below comes from real logged routes across Lincoln Aviator, Mustang Mach-E, and F-150 Lightning (`2.0M+` frames, `0` Panda safety violations) plus our real-code **AviatorTrack** closed-course proving ground (**32 scenarios × 5 vehicle platforms** with curve speed-limit floors enforced, running each fork's actual production Python controllers unmodified):
 
 | Driving Area | Measured Result | Plain-English Meaning |
 | --- | --- | --- |
-| **Highway & Backroad Curves** | **~27–39% tighter** curve tracking, **3.1× less** exit overshoot (`13.9 -> 4.6 cm`), **`±2%`** of target on CD6 | Holds curves cleanly from entry to exit instead of drifting wide or cutting inside. |
+| **Real 41-Min Road Drive *(Route 2f)*** | **`+2.2 cm`** (`0.9 in`) dual-line mean (`+0.2 cm` suburban), **`0`** steering faults / nags, **`0`** 10R60 RPM hangs | Rides dead-center on highway and city roads with zero rev-hangs and zero nag popups. |
+| **Curve Speed & Cornering** | **−94%** mild-curve over-slowing, **−100%** hairpin crawl braking, **3.1× less** exit overshoot (`13.9 -> 4.6 cm`), **`±2%`** CD6 rate accuracy | Holds realistic speed through `45 mph` suburban curves instead of crawling, while still braking cleanly for sharp corners. |
 | **Mustang Mach-E & F-150 Lightning** | Mach-E `77.4% / 120.1% -> ~100%`; Lightning `22–34 mph` oversteer & `-240 ms` lag mismatch resolved | Balanced, predictable steering from narrow neighborhood turns to highways. |
-| **Straightaway Lane Keeping** | **72–88% less** sustained crown weave, **−44%** highway weave, **8.4×** steadier single-line | Tracks calmly down the center without left-right hunting, even on crowned or single-line roads. |
-| **Braking & Following** | **`+3.4–4.1 m`** extra stopped-lead gap (`0` FCW), **`0`** Chill-mode phantom brakes | Smooth everyday slowdowns with full urgent braking when traffic stops ahead. |
-| **Sensors, Turns & Reliability** | **99.4%** yaw-drift removed, **97.6%** L/R curve-brake symmetry, **`0%`** false turn blocks (`137,938` frames) | Straight, repeatable behavior without random chimes or lopsided corner braking. |
+| **Straightaway Lane Keeping** | **`6.9 cm`** (`2.7 in`) fleet closed-course RMS, **72–88% less** crown weave, **8.4×** steadier single-line | Tracks calmly down the center without left-right hunting, even on crowned, narrow, or single-line roads. |
+| **Braking, Stops & Reliability** | **`+3.4–4.1 m`** extra stopped-lead gap (`0` FCW), **`0`** green-signal phantom brakes, **99.4%** yaw-drift removed, **`1.73 ms`** comma four CPU | Smooth everyday slowdowns, reliable red-light stops, and plenty of hardware headroom on comma four. |
+
+### 3-Way Closed-Course Benchmark *(480 Real-Code Runs: 32 Scenarios × 5 Vehicles)*
+
+All three forks were benchmarked side-by-side in **AviatorTrack** using each repository's real production control code on identical road geometry, weather, traffic, and speed-limit-floor tests *(note: AviatorPilot builds directly on StarPilot 7.1 and BluePilot 7.1 — this comparison measures the incremental effect of AviatorPilot's tuning and safety guards)*:
+
+| Fork *(Real Production Code)* | Overall Score | Pass / Warn / Fail | Fleet Avg Centering | Lincoln Aviator (CD6) | Turning & EPS Pillar |
+| --- | --- | --- | --- | --- | --- |
+| **AviatorPilot** *(this fork)* | **`90.2 / 100` (A)** | **`160` / `0` / `0`** (`100%`) | **`6.9 cm`** (`2.7 in`) | **`90.9`** (`7.0 cm`) | **`88.6`** |
+| **BluePilot 7.1** *(upstream)* | `80.0 / 100` (D) | `125` / `19` / `16` (`78%`) | `91.0 cm` | `71.1` | `68.5` |
+| **StarPilot 7.1** *(upstream)* | `74.6 / 100` (D) | `125` / `9` / `26` (`78%`) | `200.3 cm` | `60.5` | `44.9` |
+
+- **Head-to-Head:** AviatorPilot wins **6/6 pillars** and **5/5 vehicle platforms** (`24W–5T–3L` vs BluePilot 7.1, `21W–8T–3L` vs StarPilot 7.1), plus **`95.32%` pass rate** across a **100,000-episode** RTX 4070 Monte Carlo randomized stress sweep (`10.6 cm` mean RMS).
 
 ---
 

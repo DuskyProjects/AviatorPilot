@@ -829,12 +829,12 @@ class TestDeepAuditBatchD(unittest.TestCase):
         velocity=SimpleNamespace(x=[v] * len(t_idx)),
         orientationRate=SimpleNamespace(z=[v * curv] * len(t_idx)),
       )
-    # Seg 39: 28.5 mph (12.7 m/s), 6.5 /km corner -> caps +1.60 down to true coast <= -0.15
+    # Seg 39: 28.5 mph (12.7 m/s), 6.5 /km corner -> caps +1.60 mid-turn blast down to steady speed-hold (<= +0.15)
     cap39 = None
     for _ in range(30):
       cap39 = cs.cruise_accel_cap(make_m(12.7, 0.0065), 0.0, 12.7, 1.60)
     assert cap39 is not None
-    self.assertLessEqual(cap39, -0.14)
+    self.assertLessEqual(cap39, 0.15)
     # Closed-loop steering saturation coasts & shaves while steering_pressed bypasses completely
     cs.reset()
     for _ in range(12):
@@ -911,6 +911,46 @@ class TestDeepAuditBatchD(unittest.TestCase):
     cs.reset()
     for _ in range(20):
       self.assertIsNone(cs.cruise_accel_cap(make_m(29.0, 0.0015), 0.0, 29.0, 0.2))
+
+  def test_route2f_curve_speed_no_overslow_and_hairpin_floor(self):
+    from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
+
+    cs = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2220.0))
+    t_idx = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+
+    def make_m(v, curv):
+      return SimpleNamespace(
+        position=SimpleNamespace(x=[v * t for t in t_idx], t=t_idx),
+        velocity=SimpleNamespace(x=[v] * len(t_idx)),
+        orientationRate=SimpleNamespace(z=[v * curv] * len(t_idx)),
+      )
+
+    # 1. Route 2f Seg 4: 43.5 mph (19.45 m/s) mild 3.2 /km bend (1.21 m/s^2) -> untouched (None, zero false coast!)
+    for _ in range(20):
+      self.assertIsNone(cs.cruise_accel_cap(make_m(19.45, 0.0032), 0.0, 19.45, 0.3))
+
+    # 2. Route 2f Seg 33: 24.8 mph (11.1 m/s) in a 40 mph zone on 5.8 /km curve (0.71 m/s^2) -> unlocked accel (None)!
+    cs.reset()
+    for _ in range(20):
+      self.assertIsNone(cs.cruise_accel_cap(make_m(11.1, 0.0058), 0.0, 11.1, 0.9))
+
+    # 3. Route 2f Seg 23/33 hairpin speed floor: already at 15.0 mph (6.7 m/s) on 44 /km spike -> never slams hard brakes!
+    cs.reset()
+    cap_crawl = None
+    for _ in range(25):
+      cap_crawl = cs.cruise_accel_cap(make_m(6.7, 0.044), 0.0, 6.7, 0.2)
+    assert cap_crawl is not None
+    self.assertGreaterEqual(cap_crawl, -0.20)
+
+    # 4. Route 2f 45 mph suburban curve (6.4 /km at 33.5 mph = 15.0 m/s, lat=1.44 m/s^2): holds steady speed (>= +0.05),
+    #    never drags down to 20-30 mph while STILL cutting hard mid-turn blasts.
+    cs.reset()
+    cap_sub = None
+    for _ in range(30):
+      cap_sub = cs.cruise_accel_cap(make_m(15.0, 0.0064), 0.0, 15.0, 1.0)
+    assert cap_sub is not None
+    self.assertGreaterEqual(cap_sub, 0.05)
+    self.assertLessEqual(cap_sub, 0.25)
 
 
 if __name__ == "__main__":

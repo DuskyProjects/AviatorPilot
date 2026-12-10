@@ -2089,6 +2089,24 @@ class TestUniversalCurbGuard(unittest.TestCase):
     self.assertGreater(res_curb.correction, 0.0)
     self.assertLessEqual(res_curb.correction, MAX_SINGLE_LINE_CORRECTION + 1e-9)
 
+  def test_route2f_low_speed_single_line_outward_escape_with_verified_edge(self):
+    # Reproduces Route 2f Seg 33 (24.8 mph = 11.1 m/s, -5.2 /km left curve, left-only line at -0.89 m)
+    # with verified clear opposite right edge (2.54 m, std=0.42 <= 0.50, margin 2.12 m >= 1.75 m):
+    # low-speed single-line outward escape MUST rescue the vehicle off the double yellow line,
+    # while uncertain opposite edge (std=0.62) MUST remain safely blocked.
+    from openpilot.starpilot.lateral.lane_centering import _limit_curb_push
+
+    m_clear = single(missing_right=True, line=-0.89, edge=2.54)
+    m_clear.roadEdgeStds = [0.65, 0.42]
+    rescued = _limit_curb_push(m_clear.as_reader(), -0.0052, 0.00050, 11.1, 0)
+    self.assertGreater(rescued, 0.00035)
+
+    # Same geometry at higher speed (45 mph = 20.1 m/s) or with uncertain curb std (0.62) stays blocked (0.0)
+    self.assertEqual(_limit_curb_push(m_clear.as_reader(), -0.0052, 0.00050, 20.1, 0), 0.0)
+    m_unc = single(missing_right=True, line=-0.89, edge=2.54)
+    m_unc.roadEdgeStds = [0.65, 0.62]
+    self.assertEqual(_limit_curb_push(m_unc.as_reader(), -0.0052, 0.00050, 11.1, 0), 0.0)
+
 
 class TestCenteredDamping(unittest.TestCase):
   def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):
