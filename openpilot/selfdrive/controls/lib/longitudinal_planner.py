@@ -740,6 +740,27 @@ class LongitudinalPlanner:
           preview_accel = (preview_speed - initial_speed) / ModelConstants.T_IDXS[preview_index]
           regen_target = max(-1.7, personality_model - .4, a_prev - .7 * self.dt, preview_accel)
           output_a_target_e2e = min(output_a_target_e2e, regen_target)
+    elif (not self.bolt_regen_preview and e2e_active and self.CP.openpilotLongitudinalControl and
+          not reset_state and not self.force_stop_plan.forcing and not self.force_stop_plan.approach_distance_m and
+          not (self.fcw or sm['controlsState'].forceDecel or output_should_stop_e2e or output_should_stop_mpc or cruise_should_stop) and
+          cs.canValid and not (cs.canTimeout or cs.standstill or cs.gasPressed or cs.brakePressed) and
+          math.isfinite(v_ego) and v_ego >= 8. and -2.2 < output_a_target_e2e <= -0.35 and
+          all(fresh_service(sm, service, drive_id, sample_now_ns) for service in ('carState', 'modelV2'))):
+      # Universal E2E full-stop braking preview (Route 2f Seg 34 red-light bookmark fix):
+      # When the driving model has already committed to braking (<= -0.35 m/s^2) and its horizon predicts
+      # a genuine full stop (terminal <= 25% v_ego, >= 15% drop by 3.2 s), start progressive braking
+      # ~0.4 s earlier to offset hydraulic/actuator lag instead of forcing late -3..-7 m/s^2 stops.
+      speeds = sm['modelV2'].velocity.x
+      if len(speeds) == ModelConstants.IDX_N:
+        preview_index = 18  # 3.24 seconds
+        initial_speed, preview_speed, terminal_speed = speeds[0], speeds[preview_index], speeds[-1]
+        if (all(math.isfinite(x) for x in (initial_speed, preview_speed, terminal_speed)) and
+            abs(initial_speed - v_ego) < 2.5 and 0. <= terminal_speed <= 0.25 * v_ego and
+            terminal_speed < preview_speed < 0.85 * initial_speed):
+          preview_accel = (preview_speed - initial_speed) / ModelConstants.T_IDXS[preview_index]
+          if preview_accel < output_a_target_e2e - 0.15:
+            e2e_stop_target = max(-2.4, output_a_target_e2e - 0.55, a_prev - 1.8 * self.dt, preview_accel)
+            output_a_target_e2e = min(output_a_target_e2e, e2e_stop_target)
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]

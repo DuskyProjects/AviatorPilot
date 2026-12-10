@@ -45,6 +45,11 @@ NARROW_LOW_SPEED_MAX_CORRECTION = 0.0036
 NARROW_LOW_SPEED_MAX_LAT_ACCEL = 0.30
 NARROW_LOW_SPEED_MAX_LANE_W_M = 3.00
 NARROW_LOW_SPEED_MAX_SPEED_MPS = 16.5
+SUBURBAN_ENCROACH_MAX_CORRECTION = 0.0020
+SUBURBAN_ENCROACH_MAX_LAT_ACCEL = 0.48
+SUBURBAN_ENCROACH_MAX_SPEED_MPS = 19.0
+SUBURBAN_ENCROACH_MAX_LANE_W_M = 3.55
+SUBURBAN_ENCROACH_MIN_CURV = 0.0020
 DISTURBANCE_MAX_ACCEL = 0.45
 DISTURBANCE_OBS_MAX_ACCEL = 0.85
 DISTURBANCE_DEADBAND_ACCEL = 0.04
@@ -1177,6 +1182,7 @@ class LaneCenteringController:
     eff_raw = raw
     restore_frac = 0.0
     narrow_low_speed_frac = 0.0
+    suburban_encroach_frac = 0.0
     sl_low_speed_escape = False
     sl_return_away_from_curb = False
     # Painted-line encroachment barrier (highway + narrow-lane suburban, Route 2d + Issue #14 + AviatorTrack):
@@ -1230,7 +1236,18 @@ class LaneCenteringController:
                   w_blend = clip_scalar((NARROW_LOW_SPEED_MAX_LANE_W_M - lane_w_near) / 0.20, 0.0, 1.0)
                   v_blend = clip_scalar((NARROW_LOW_SPEED_MAX_SPEED_MPS - speed) / 2.5, 0.0, 1.0)
                   narrow_low_speed_frac = sub_frac * w_blend * v_blend
-              restore_frac = max(hwy_frac, sub_frac)
+              if (not narrow_city and speed < SUBURBAN_ENCROACH_MAX_SPEED_MPS and
+                  lane_w_near < SUBURBAN_ENCROACH_MAX_LANE_W_M and abs(base) >= SUBURBAN_ENCROACH_MIN_CURV and
+                  0.0 < enc_dist < 0.5 * lane_w_near - 0.06 and opp_dist >= 1.50):
+                off_center = 0.5 * lane_w_near - enc_dist
+                trim_hold = clip_scalar((abs(self._position_trim) - 0.20) / 0.12, 0.0, 1.0) if (self._position_trim * raw > 0.0) else 0.0
+                off_frac = max(clip_scalar((off_center - 0.09) / 0.15, 0.0, 1.0), trim_hold)
+                if off_frac > 0.0:
+                  v_sub_blend = clip_scalar((SUBURBAN_ENCROACH_MAX_SPEED_MPS - speed) / 2.5, 0.0, 1.0)
+                  k_sub_blend = clip_scalar((abs(base) - SUBURBAN_ENCROACH_MIN_CURV) / 0.0012, 0.0, 1.0)
+                  w_sub_blend = clip_scalar((SUBURBAN_ENCROACH_MAX_LANE_W_M - lane_w_near) / 0.15, 0.0, 1.0)
+                  suburban_encroach_frac = off_frac * v_sub_blend * k_sub_blend * w_sub_blend
+              restore_frac = max(hwy_frac, sub_frac, suburban_encroach_frac)
               if restore_frac > 0.0:
                 unatt = raw_correction(observation.model, speed, offset, 0.0, _paths=paths, _single_target=single_target, _gore_target=gore_target)
                 if unatt is not None and unatt * raw > 0.0 and abs(unatt) > abs(raw):
@@ -1299,9 +1316,13 @@ class LaneCenteringController:
         )
       else:
         corr_ceiling = MAX_SINGLE_LINE_CORRECTION
-    elif narrow_low_speed_frac > 0.0:
+    elif narrow_low_speed_frac > 0.0 or suburban_encroach_frac > 0.0:
       low_v_cap = min(NARROW_LOW_SPEED_MAX_CORRECTION, NARROW_LOW_SPEED_MAX_LAT_ACCEL / max(speed * speed, 25.0))
-      corr_ceiling = MAX_CORRECTION + narrow_low_speed_frac * max(0.0, low_v_cap - MAX_CORRECTION)
+      sub_v_cap = min(SUBURBAN_ENCROACH_MAX_CORRECTION, SUBURBAN_ENCROACH_MAX_LAT_ACCEL / max(speed * speed, 25.0))
+      corr_ceiling = max(
+        MAX_CORRECTION + narrow_low_speed_frac * max(0.0, low_v_cap - MAX_CORRECTION),
+        MAX_CORRECTION + suburban_encroach_frac * max(0.0, sub_v_cap - MAX_CORRECTION),
+      )
     else:
       corr_ceiling = MAX_CORRECTION
     target = clip_scalar(eff_raw * 0.30, -corr_ceiling, corr_ceiling)

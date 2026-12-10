@@ -52,9 +52,10 @@ def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *
       creep_accel = float(np.interp(accel, [0.0, fade_hi], [creep_accel, 0.0]))
       return float(accel - creep_accel)
     # While braking below 0.50 m/s (1.1 mph) behind a stopped queue before `stopping` latches,
-    # ramp smoothly from 0.20 up to 0.45 m/s^2 so 10R60 torque-converter idle creep cannot push
-    # the car into a late hard-brake stab at 0.5 mph.
-    creep_accel = float(np.interp(v_ego, [0.0, 0.50, 2.0], [0.45, 0.20, 0.0]))
+    # ramp smoothly from 0.20 up to 0.45 m/s^2 for gentle rolling stops, tapering the extra +0.25
+    # away when active braking (accel <= -0.80) already overpowers idle creep (avoids 0.1 mph head-nod).
+    brake_fade = float(np.interp(accel, [-0.80, -0.30], [0.0, 1.0]))
+    creep_accel = float(np.interp(v_ego, [0.0, 0.50, 2.0], [0.20 + 0.25 * brake_fade, 0.20, 0.0]))
     creep_accel = float(np.interp(accel, [0.0, 0.10], [creep_accel, 0.0]))
     return float(accel - creep_accel)
   creep_accel = np.interp(v_ego, [1., 3.], [0.6, 0.])
@@ -131,9 +132,11 @@ def apply_ford_ice_launch_slew(
       gas_pressed or brake_pressed or not math.isfinite(gas) or not math.isfinite(v_ego)):
     return float(gas), 0.0
   if standstill:
-    # Seed post-release baseline smoothly so clearing VehStop_D_Stat launches crisply without a +2.0 m/s^2 jolt.
-    seed = min(max(float(gas), 0.0), 0.85)
-    return float(gas), seed
+    # Cap standstill propulsion request at 1.10 m/s^2 (matching ABS Auto-Hold breakaway) so a raw +2.0 m/s^2
+    # launch request never slams into the torque converter right at 0.0->0.1 mph before slewing back down.
+    capped = min(float(gas), 1.10) if gas > 0.0 else float(gas)
+    seed = min(max(capped, 0.0), 0.85)
+    return capped, seed
   if gas <= 0.0:
     return float(gas), 0.0
   if v_ego >= 6.0:
@@ -298,6 +301,7 @@ class FordEpsTurnCoastGuard:
   """
 
   APPROACH_CONFIRM_S = 0.12
+  RAMP_OUT_S = 0.22
   HOLD_RELEASE_S = 0.40
   RAMP_BACK_S = 0.25
   MIN_SPEED_MPS = 7.0
@@ -309,6 +313,7 @@ class FordEpsTurnCoastGuard:
   def reset(self) -> None:
     self._approach_s = 0.0
     self._hold_s = 0.0
+    self._ramp_out_s = 0.0
     self._ramp_s = 0.0
 
   @property
@@ -344,10 +349,15 @@ class FordEpsTurnCoastGuard:
     if in_turn and lat_ctl_lim_stat == 2:
       self._approach_s = self.APPROACH_CONFIRM_S
       self._hold_s = self.HOLD_RELEASE_S
+      self._ramp_out_s = 0.0
       self._ramp_s = 0.0
     elif in_turn and lat_ctl_lim_stat == 1:
       self._approach_s += dt
       if self._approach_s >= self.APPROACH_CONFIRM_S:
+        if not was_coasting:
+          # Smooth throttle feather-out on instant-torque EVs (Mach-E / Lightning) & all Fords
+          # when EPS reports ApproachingLimit (lim=1) so torque cut never clunks mid-sweeper.
+          self._ramp_out_s = self.RAMP_OUT_S if car_fingerprint in FORD_EV_CARS else 0.0
         self._hold_s = self.HOLD_RELEASE_S
         self._ramp_s = 0.0
     else:
@@ -355,9 +365,15 @@ class FordEpsTurnCoastGuard:
       if self._hold_s > 0.0:
         self._hold_s = max(0.0, self._hold_s - dt)
         if self._hold_s <= 0.0 and was_coasting:
+          self._ramp_out_s = 0.0
           self._ramp_s = self.RAMP_BACK_S
 
     if self._hold_s > 0.0 and gas > 0.0:
+      if self._ramp_out_s > 0.0:
+        self._ramp_out_s = max(0.0, self._ramp_out_s - dt)
+        frac = max(0.0, min(1.0, self._ramp_out_s / self.RAMP_OUT_S))
+        if frac > 0.05:
+          return float(gas) * frac
       return float(CarControllerParams.INACTIVE_GAS)
     if self._ramp_s > 0.0:
       self._ramp_s = max(0.0, self._ramp_s - dt)

@@ -952,6 +952,94 @@ class TestDeepAuditBatchD(unittest.TestCase):
     self.assertGreaterEqual(cap_sub, 0.05)
     self.assertLessEqual(cap_sub, 0.25)
 
+  def test_cycle7_stop_smoothness_ev_turn_coast_and_e2e_full_stop_preview(self):
+    from opendbc.car import gen_empty_fingerprint
+    from opendbc.car.ford.carcontroller import (
+      FordEpsTurnCoastGuard,
+      apply_creep_compensation,
+      apply_ford_ice_launch_slew,
+    )
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR, CarControllerParams
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.selfdrive.modeld.constants import ModelConstants
+    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
+
+    # 1. Standstill launch cap: raw +2.0 m/s^2 at standstill is capped at 1.10 m/s^2 (seed <= 0.85)
+    g_stand, seed = apply_ford_ice_launch_slew(
+      2.0, 0.0, 0.0, CAR.LINCOLN_AVIATOR_MK2,
+      long_active=True, stopping=False, standstill=True, gas_pressed=False, brake_pressed=False,
+    )
+    self.assertAlmostEqual(g_stand, 1.10, places=4)
+    self.assertAlmostEqual(seed, 0.85, places=4)
+
+    # 2. Creep compensation rolling brake fade: firm braking (-0.80 @ 0.15 m/s) tapers extra +0.25 pre-stop spike,
+    #    while full -0.60 uphill hold at standstill=True and stopping=True stays intact.
+    firm_roll = apply_creep_compensation(-0.80, 0.15, CAR.LINCOLN_AVIATOR_MK2, standstill=False, stopping=False)
+    gentle_roll = apply_creep_compensation(-0.20, 0.15, CAR.LINCOLN_AVIATOR_MK2, standstill=False, stopping=False)
+    self.assertGreater(firm_roll, -1.05)  # only ~-0.20 comp instead of -0.38
+    self.assertLess(gentle_roll - (-0.20), -0.32)  # gentle stop retains stronger creep offset
+    self.assertAlmostEqual(
+      apply_creep_compensation(-2.0, 0.0, CAR.LINCOLN_AVIATOR_MK2, standstill=True, stopping=True), -2.6, places=4,
+    )
+
+    # 3. EV FordEpsTurnCoastGuard smooth throttle feather-out on lim=1 (instant coast on lim=2 & ICE lim=1)
+    eg_ev = FordEpsTurnCoastGuard()
+    ekw = dict(lat_active=True, long_active=True, stopping=False, gas_pressed=False, brake_pressed=False,
+               steering_pressed=False, dt=0.02)
+    for _ in range(5):
+      self.assertEqual(eg_ev.update(1.0, 22.0, 0.0035, 1, CAR.FORD_MUSTANG_MACH_E_MK1, **ekw), 1.0)
+    feather1 = eg_ev.update(1.0, 22.0, 0.0035, 1, CAR.FORD_MUSTANG_MACH_E_MK1, **ekw)
+    self.assertGreater(feather1, 0.50)
+    self.assertLess(feather1, 1.0)
+    for _ in range(15):
+      feather_end = eg_ev.update(1.0, 22.0, 0.0035, 1, CAR.FORD_MUSTANG_MACH_E_MK1, **ekw)
+    self.assertEqual(feather_end, CarControllerParams.INACTIVE_GAS)
+    # Hard limit (lim=2) on EV still cuts to INACTIVE_GAS immediately with zero delay
+    eg_ev.reset()
+    self.assertEqual(
+      eg_ev.update(1.0, 22.0, 0.0035, 2, CAR.FORD_F_150_LIGHTNING_MK1, **ekw), CarControllerParams.INACTIVE_GAS,
+    )
+
+    # 4. Universal E2E full-stop braking preview (Route 2f Seg 34 red-light fix):
+    #    Triggers earlier progressive braking when ExperimentalMode=1 commits to a stop (16 -> 10.5 -> 0 m/s),
+    #    and stays completely inactive during steady 16 m/s cruising.
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+
+    def _run_e2e(v_prof, desired_a):
+      pl = LongitudinalPlanner(cp_av, init_v=16.0)
+      pl.a_desired = desired_a
+      pl.output_a_target = desired_a
+      for tick in range(4):
+        now = NOW + (tick + 1) * 50_000_000
+        sm = Frame()
+        sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+        sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+        sm['carState'].vEgo = 16.0
+        sm['carState'].aEgo = desired_a
+        sm['carState'].vCruise = 72.0
+        sm['carState'].canValid = True
+        sm['carControl'].longActive = True
+        sm['selfdriveState'].experimentalMode = True
+        sm['radarState'].leadOne.present = False
+        sm['radarState'].leadTwo.present = False
+        sm['modelV2'].action.desiredAcceleration = desired_a
+        sm['modelV2'].action.shouldStop = False
+        sm['modelV2'].position.x = [float(16.0 * t) for t in ModelConstants.T_IDXS]
+        sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+        sm['modelV2'].velocity.x = list(v_prof)
+        sm['modelV2'].orientationRate.z = [0.0] * ModelConstants.IDX_N
+        sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 1.0]
+        pl.update(sm, now_ns=now, drive_id=DRIVE)
+      return pl.output_a_target
+
+    t_idxs = ModelConstants.T_IDXS
+    v_stop = [max(0.0, 16.0 - 1.75 * t) for t in t_idxs]
+    v_cruise = [16.0] * ModelConstants.IDX_N
+    a_stop_out = _run_e2e(v_stop, -0.55)
+    a_cruise_out = _run_e2e(v_cruise, -0.55)
+    self.assertLess(a_stop_out, a_cruise_out - 0.20)
+
 
 if __name__ == "__main__":
   unittest.main()

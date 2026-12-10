@@ -2158,6 +2158,42 @@ class TestUniversalCurbGuard(unittest.TestCase):
     assert res_nc is not None
     self.assertLess(res_nc.correction, -0.0018)
 
+  def test_cycle7_suburban_curve_encroachment_ceiling_and_highway_invariance(self):
+    from openpilot.starpilot.lateral.lane_centering import SUBURBAN_ENCROACH_MAX_CORRECTION
+    # 1. Tight suburban curve (3.20 m lane @ 35 mph = 15.6 m/s, base=-4.5/km, +32 cm right drift):
+    #    curved lane lines follow 0.5*base*x^2 - 0.32 so authority opens above MAX_CORRECTION (0.00120/m)
+    #    up to <= 0.48 / v^2 (<= 0.0020/m).
+    x = np.asarray(XS)
+    base_k = -0.0045
+    center = 0.5 * base_k * x ** 2 - 0.32
+    m_sub = model(left=-1.92, right=1.28, prob=0.95, std=0.07)
+    m_sub.laneLines[1].y = (center - 1.60).tolist()
+    m_sub.laneLines[2].y = (center + 1.60).tolist()
+    m_sub.position.y = (0.5 * base_k * x ** 2).tolist()
+    ctrl_sub = LaneCenteringController()
+    res_sub = None
+    for tick in range(160):
+      res_sub = ctrl_sub.update(observation(
+        m_sub, base_curvature=base_k, measured_curvature=base_k, speed_mps=15.6,
+        settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.5),
+        model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    assert res_sub is not None
+    self.assertLess(res_sub.correction, -MAX_CORRECTION - 0.00015)
+    self.assertGreaterEqual(res_sub.correction, -SUBURBAN_ENCROACH_MAX_CORRECTION - 1e-9)
+
+    # 2. Highway (>= 45 mph = 20.1 m/s) stays strictly bounded <= MAX_CORRECTION.
+    ctrl_hwy = LaneCenteringController()
+    res_hwy = None
+    for tick in range(160):
+      res_hwy = ctrl_hwy.update(observation(
+        m_sub, base_curvature=base_k, measured_curvature=base_k, speed_mps=20.1,
+        settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.5),
+        model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    assert res_hwy is not None
+    self.assertGreaterEqual(res_hwy.correction, -MAX_CORRECTION - 1e-9)
+
 
 class TestCenteredDamping(unittest.TestCase):
   def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):
