@@ -1516,10 +1516,11 @@ class TestUniversalCurbGuard(unittest.TestCase):
           m_miss = make_edges_model(left_e=drift_l, right_e=drift_r, probs=(0.0, 0.05, 0.05, 0.0))
           res_drift = ctrl.update(observation(m_miss, base_curvature=0.0, measured_curvature=0.0,
                                               speed_mps=17.0, model_sample_id=tick + 1, elapsed_seconds=0.05))
+        from openpilot.starpilot.lateral.lane_centering import EDGE_HOLD_MAX_CORRECTION
         assert res_drift is not None
         self.assertEqual(res_drift.reason, "qualified")
         self.assertGreater(exp_sign * res_drift.correction, 0.00005)
-        self.assertLessEqual(abs(res_drift.correction), 0.00050 + 1e-9)
+        self.assertLessEqual(abs(res_drift.correction), EDGE_HOLD_MAX_CORRECTION + 1e-9)
 
         # Turn signal clears edge memory immediately (driver intentionally changing lane / turning)
         res_sig = ctrl.update(observation(
@@ -2106,6 +2107,56 @@ class TestUniversalCurbGuard(unittest.TestCase):
     m_unc = single(missing_right=True, line=-0.89, edge=2.54)
     m_unc.roadEdgeStds = [0.65, 0.62]
     self.assertEqual(_limit_curb_push(m_unc.as_reader(), -0.0052, 0.00050, 11.1, 0), 0.0)
+
+  def test_cycle6_exit_gore_persistence_dropout_trim_recall_and_narrow_city_encroachment(self):
+    # 1. Exit-ramp gore anchor stays locked across near/mid samples even after far lookahead narrows back:
+    ctrl_g = LaneCenteringController()
+    for tick in range(15):
+      ctrl_g.update(observation(
+        model(left=-1.80, right=1.80, prob=0.95, std=0.07),
+        base_curvature=0.0, measured_curvature=0.0, speed_mps=29.0,
+        model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    # Gore flares +1.4 m right at near/mid distances (0..18 m) while lookahead (29 m) narrows back to normal
+    m_gore = model(left=-1.95, right=1.65, prob=0.95, std=0.07)
+    m_gore.laneLines[2].y = [1.65 + (1.40 if x <= 18.0 else 0.05) for x in XS]
+    res_g = ctrl_g.update(observation(
+      m_gore, base_curvature=0.00015, measured_curvature=0.00015, speed_mps=29.0,
+      model_sample_id=16, elapsed_seconds=0.05, lateral_delay_s=0.35,
+    ))
+    self.assertTrue(ctrl_g._tracker.gore_anchor)
+    self.assertLessEqual(res_g.correction, 0.0)  # never pulls positive into the flaring right exit gore!
+
+    # 2. Brief (< 4 s) unqualified_model intersection dropout zeroes live trim during dropout
+    #    (safe zero blind steer) and smoothly recalls decayed trim when lines return on the same side.
+    ctrl_d = LaneCenteringController()
+    src_bias = TestCurvePositionFeedback.source(0.25, 0.0, authority=0.25)
+    src_bias.model.laneLineStds = [0.5, 0.07, 0.07, 0.5]
+    TestCurvePositionFeedback.run_fresh(ctrl_d, src_bias, 250, following=False)
+    trim_pre = ctrl_d._position_trim
+    self.assertLess(trim_pre, -0.05)
+    m_drop = model(prob=0.1, std=0.8)
+    for tick in range(1, 21):  # 1.0 s dropout
+      ctrl_d.update(observation(
+        m_drop, base_curvature=0.0, measured_curvature=0.0, speed_mps=17.0,
+        model_sample_id=300 + tick, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    self.assertEqual(ctrl_d._position_trim, 0.0)
+    ctrl_d.update(replace(src_bias, model_sample_id=400, elapsed_seconds=0.05))
+    self.assertLess(ctrl_d._position_trim, trim_pre * 0.50)
+
+    # 3. Width-aware narrow city street (2.70 m lane @ 18 mph, +13 cm right): opens narrow-lane ceiling above 0.0018/m
+    ctrl_nc = LaneCenteringController()
+    m_nc = model(left=-1.48, right=1.22, prob=0.95, std=0.07)
+    res_nc = None
+    for tick in range(120):
+      res_nc = ctrl_nc.update(observation(
+        m_nc, base_curvature=0.0018, measured_curvature=0.0018, speed_mps=8.0,
+        settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.5),
+        model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    assert res_nc is not None
+    self.assertLess(res_nc.correction, -0.0018)
 
 
 class TestCenteredDamping(unittest.TestCase):

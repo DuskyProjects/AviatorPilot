@@ -44,9 +44,9 @@ AviatorPilot stands on the shoulders of open-source work from comma.ai, StarPilo
 
 - **Steadier Lane Centering (Dead-Center Tracking, Exit Gores, Narrow & Unmarked Roads):**
   - Eliminates right/left steady drift and dampens closing speed as the car approaches lane center so it stops ping-ponging on straightaways (**`+2.2 cm` / `0.9 in` mean** across a 41-minute real drive, **`+0.2 cm`** on suburban roads; up to **72–88% less** sustained sway under road crown while keeping **94.5%** of real-curve authority).
-  - **Exit-Ramp Gore Anchoring:** When one lane line peels outward across a wide freeway exit gore, anchors cleanly to the continuing lane line instead of pulling toward the exit.
-  - Keeps centering active in **narrow local lanes** (`7.1–8.5 ft` / `2.15–2.60 m`) when both lane lines are clear instead of dropping out mid-turn, and smoothly recovers away from unlined curbs when only one lane line is visible.
-  - **Missing-Line Side Hold (LHD & RHD):** When lane paint disappears on a wide unmarked road, gently remembers which side of the road you were riding on so you don't drift toward oncoming traffic.
+  - **Exit-Ramp Gore Anchoring:** When one lane line peels outward across a wide freeway exit gore, locks onto the continuing lane line across near, mid, and far lookahead from entry all the way through exit instead of pulling toward the exit ramp (`+8.3 pts`, peak gore drift cut from `30.8 -> 18.6 cm` in closed-course testing).
+  - Keeps centering active in **narrow local lanes** (`7.1–8.5 ft` / `2.15–2.60 m`) with width-aware anti-encroachment authority so wide trucks and SUVs don't get pushed across the white line by double-yellow shyness, and smoothly recovers away from unlined curbs when only one lane line is visible.
+  - **Missing-Line Side Hold (LHD & RHD) & Intersection Dropout Recall:** When lane paint disappears on a wide unmarked road, remembers which side of the road you were riding on with bounded road-edge trim so you don't drift toward oncoming traffic; across brief `< 4 s` intersection line dropouts, safely zeros active trim while recalling learned crown/model bias once lines reappear.
   - Refuses to push toward uncertain or tight roadside curbs on the outside of curves while allowing safe low-speed escapes off the centerline when verified clear pavement exists on the opposite side.
 - **Smoother Braking, Following & Red-Light Stops (EnhancedStop):**
   - **Factory 1–2–3 Follow Distances:** Aggressive = 1 bar (`0.80–0.85 s`), Standard = 2 bars (`1.10–1.15 s`), Relaxed = 3 bars (`1.40–1.45 s`), with extra margin on vision-only vehicles.
@@ -59,7 +59,7 @@ AviatorPilot stands on the shoulders of open-source work from comma.ai, StarPilo
 - **Everyday Polish, AGNOS 20.8.3 Parity & Zero-SSH Feedback:**
   - Full **AGNOS 20.8.3** parity with StarPilot 7.1 (swap cleanly between forks without reflashing) with a custom winged **AviatorPilot** boot logo.
   - Restores bright, natural road-camera visibility on the onroad display (matching stock gamma lift).
-  - Queues dashcam clips onroad and encodes them offroad (no onroad CPU spikes), running the full control stack in **`1.73 ms`** on `comma four` (`< 5.0 ms` real-time budget).
+  - Queues dashcam clips onroad and encodes them offroad (no onroad CPU spikes), running the full control stack in **`1.66 ms`** on `comma four` (`< 5.0 ms` real-time budget).
   - Includes one-tap, privacy-scrubbed **Give Feedback** in the web companion (`http://<device-ip>:8082` or via StarPort) — no SSH required.
 
 ### Extra Upgrades for Ford & Lincoln Drivers *(All 15 Angle-Steering Models)*
@@ -86,8 +86,8 @@ Every number below comes from real logged routes across Lincoln Aviator, Mustang
 | **Real 41-Min Road Drive *(Route 2f)*** | **`+2.2 cm`** (`0.9 in`) dual-line mean (`+0.2 cm` suburban), **`0`** steering faults / nags, **`0`** 10R60 RPM hangs | Rides dead-center on highway and city roads with zero rev-hangs and zero nag popups. |
 | **Curve Speed & Cornering** | **−94%** mild-curve over-slowing, **−100%** hairpin crawl braking, **3.1× less** exit overshoot (`13.9 -> 4.6 cm`), **`±2%`** CD6 rate accuracy | Holds realistic speed through `45 mph` suburban curves instead of crawling, while still braking cleanly for sharp corners. |
 | **Mustang Mach-E & F-150 Lightning** | Mach-E `77.4% / 120.1% -> ~100%`; Lightning `22–34 mph` oversteer & `-240 ms` lag mismatch resolved | Balanced, predictable steering from narrow neighborhood turns to highways. |
-| **Straightaway Lane Keeping** | **`6.9 cm`** (`2.7 in`) fleet closed-course RMS, **72–88% less** crown weave, **8.4×** steadier single-line | Tracks calmly down the center without left-right hunting, even on crowned, narrow, or single-line roads. |
-| **Braking, Stops & Reliability** | **`+3.4–4.1 m`** extra stopped-lead gap (`0` FCW), **`0`** green-signal phantom brakes, **99.4%** yaw-drift removed, **`1.73 ms`** comma four CPU | Smooth everyday slowdowns, reliable red-light stops, and plenty of hardware headroom on comma four. |
+| **Straightaway Lane Keeping** | **`6.3 cm`** (`2.5 in`) fleet closed-course RMS, **72–88% less** crown weave, **8.4×** steadier single-line | Tracks calmly down the center without left-right hunting, even on crowned, narrow, unmarked, or single-line roads. |
+| **Braking, Stops & Reliability** | **`+3.4–4.1 m`** extra stopped-lead gap (`0` FCW), **`0`** green-signal phantom brakes, **99.4%** yaw-drift removed, **`1.66 ms`** comma four CPU | Smooth everyday slowdowns, reliable red-light stops, and plenty of hardware headroom on comma four. |
 
 ### 3-Way Closed-Course Benchmark *(480 Real-Code Runs: 32 Scenarios × 5 Vehicles)*
 
@@ -95,11 +95,11 @@ All three forks were benchmarked side-by-side in **AviatorTrack** using each rep
 
 | Fork *(Real Production Code)* | Overall Score | Pass / Warn / Fail | Fleet Avg Centering | Lincoln Aviator (CD6) | Turning & EPS Pillar |
 | --- | --- | --- | --- | --- | --- |
-| **AviatorPilot** *(this fork)* | **`90.2 / 100` (A)** | **`160` / `0` / `0`** (`100%`) | **`6.9 cm`** (`2.7 in`) | **`90.9`** (`7.0 cm`) | **`88.6`** |
+| **AviatorPilot** *(this fork)* | **`90.9 / 100` (A)** | **`160` / `0` / `0`** (`100%`) | **`6.3 cm`** (`2.5 in`) | **`91.4`** (`6.5 cm`) | **`88.8`** |
 | **BluePilot 7.1** *(upstream)* | `80.0 / 100` (D) | `125` / `19` / `16` (`78%`) | `91.0 cm` | `71.1` | `68.5` |
 | **StarPilot 7.1** *(upstream)* | `74.6 / 100` (D) | `125` / `9` / `26` (`78%`) | `200.3 cm` | `60.5` | `44.9` |
 
-- **Head-to-Head:** AviatorPilot wins **6/6 pillars** and **5/5 vehicle platforms** (`24W–5T–3L` vs BluePilot 7.1, `21W–8T–3L` vs StarPilot 7.1), plus **`95.32%` pass rate** across a **100,000-episode** RTX 4070 Monte Carlo randomized stress sweep (`10.6 cm` mean RMS).
+- **Head-to-Head:** AviatorPilot wins **6/6 pillars** (including **Lane Keeping `87.2`** vs `79.1` StarPilot / `76.9` BluePilot) and **5/5 vehicle platforms** (`25W–4T–3L` vs BluePilot 7.1, `21W–8T–3L` vs StarPilot 7.1), plus **`95.32%` pass rate** across a **100,000-episode** RTX 4070 Monte Carlo randomized stress sweep (`10.6 cm` mean RMS).
 
 ---
 

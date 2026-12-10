@@ -142,27 +142,36 @@ class SingleLineTracker:
         # When both painted lines remain visible as ONE line peels outward into an exit gore (> 0.28 m
         # wider than established lane width, even past 4.8 m), anchor to the continuing non-flaring line
         # at 0.5 * width instead of averaging into the gore or dropping out mid-ramp.
+        # Check asymmetry across near/mid/far samples so anchoring stays locked as the gore passes under the car!
         gore_anchor_y = None
-        if recent_width and self.width is not None and (over_wide or widths[2] > self.width + 0.28 or width > self.width + 0.28):
+        if recent_width and self.width is not None and (over_wide or max(widths) > self.width + 0.28):
           position = self._points(model.position)
           if position is not None:
-            pos_la = self._at(position, lookahead)
-            l_la = self._at(left, lookahead)
-            r_la = self._at(right, lookahead)
-            if pos_la is not None and l_la is not None and r_la is not None:
-              l_dist = pos_la - l_la
-              r_dist = r_la - pos_la
+            best_asym = 0.0
+            best_anchor_side: int | None = None
+            for d_chk in samples:
+              p_y = self._at(position, d_chk)
+              l_y = self._at(left, d_chk)
+              r_y = self._at(right, d_chk)
+              if p_y is None or l_y is None or r_y is None:
+                continue
+              l_d = p_y - l_y
+              r_d = r_y - p_y
+              if r_d - l_d >= 0.30 and 0.85 <= l_d <= self.width * 0.80 and (r_d - l_d) > best_asym:
+                best_asym = r_d - l_d
+                best_anchor_side = 0
+              elif l_d - r_d >= 0.30 and 0.85 <= r_d <= self.width * 0.80 and (l_d - r_d) > best_asym:
+                best_asym = l_d - r_d
+                best_anchor_side = 1
+            if best_anchor_side is not None:
               half_w = 0.5 * self.width
-              if r_dist - l_dist >= 0.30 and 0.90 <= l_dist <= self.width * 0.78:
+              if best_anchor_side == 0:
                 anchored = np.clip(left_y_s + half_w, left_y_s + self.MIN_CLEARANCE, right_y_s - self.MIN_CLEARANCE)
-                self.path = x, anchored
-                self.gore_anchor = True
-                gore_anchor_y = self._at(self.path, lookahead)
-              elif l_dist - r_dist >= 0.30 and 0.90 <= r_dist <= self.width * 0.78:
+              else:
                 anchored = np.clip(right_y_s - half_w, left_y_s + self.MIN_CLEARANCE, right_y_s - self.MIN_CLEARANCE)
-                self.path = x, anchored
-                self.gore_anchor = True
-                gore_anchor_y = self._at(self.path, lookahead)
+              self.path = x, anchored
+              self.gore_anchor = True
+              gore_anchor_y = self._at(self.path, lookahead)
         if gore_anchor_y is not None:
           self.blocked = False
           return TrackingTarget(y=gore_anchor_y, gore_anchor=True)
@@ -187,13 +196,17 @@ class SingleLineTracker:
       slopes = np.gradient(y, x)
       samples = (lookahead * 0.25, lookahead * 0.5, lookahead)
       distances = []
+      # When lane width is already established (e.g. freeway exit-ramp gore where the flaring line's std
+      # rises > 0.30 and tracking hands off to the continuing line), allow up to 0.80 * width (<= 2.90 m)
+      # so model pull toward the gore doesn't drop SingleLineTracker right when it is needed most.
+      max_normal = max(2.4, min(2.90, self.width * 0.80)) if self.width is not None else 2.4
       for distance in samples:
         line_y, path_y, std = self._at(line, distance), self._at(position, distance), self._at(uncertainty, distance)
         if line_y is None or path_y is None or std is None or not 0.0 <= std <= 0.35:
           raise ValueError
         signed = (path_y - line_y) * (1 if side == 0 else -1)
         normal = signed / math.hypot(1.0, float(np.interp(distance, x, slopes)))
-        if not 0.5 <= normal <= 2.4:
+        if not 0.5 <= normal <= max_normal:
           raise ValueError
         distances.append(normal)
       near = self._at(line, samples[0])
