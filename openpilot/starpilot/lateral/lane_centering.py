@@ -40,7 +40,7 @@ SINGLE_LINE_LOW_SPEED_MAX_LAT_ACCEL = 0.11
 SINGLE_LINE_LOW_SPEED_MAX_SPEED_MPS = 15.0
 SINGLE_LINE_LOW_SPEED_ENCROACH_M = 1.15
 SINGLE_LINE_LOW_SPEED_CURB_CLEAR_M = 1.75
-FORD_ANGLE_HIGHWAY_CENTER_DAMPING = 0.10
+FORD_ANGLE_HIGHWAY_CENTER_DAMPING = 0.28
 NARROW_LOW_SPEED_MAX_CORRECTION = 0.0036
 NARROW_LOW_SPEED_MAX_LAT_ACCEL = 0.30
 NARROW_LOW_SPEED_MAX_LANE_W_M = 3.00
@@ -89,6 +89,8 @@ DROPOUT_TRIM_DECAY_TAU_S = 5.0
 
 CURB_EDGE_MAX_STD = 1.20
 CURB_SINGLE_LINE_EDGE_M = 2.45
+CURB_SINGLE_LINE_RAMP_M = 3.05
+CURB_SINGLE_LINE_UNVERIFIED_EDGE_M = 3.10
 CURB_SINGLE_LINE_CURVE_EDGE_M = 3.60
 CURB_SINGLE_LINE_CURVE_MIN = 0.00025
 CURB_BOTH_LINE_EDGE_M = 2.90
@@ -412,6 +414,7 @@ def _limit_curb_push(
   _edge_paths=None,
   measured: float | None = None,
   road_curv: float | None = None,
+  verified_width: bool = True,
 ) -> float:
   """Prevent Lane Centering from pushing toward an observed curb or outside a curbed curve.
 
@@ -453,18 +456,20 @@ def _limit_curb_push(
 
     # Single-line anti-overdrive toward a nearby unlined curb (Route 2d Seg 45 bookmark fix):
     # if the model (`base`) is ALREADY steering toward the unlined side (`correction * base > 0`),
-    # never pile a huge additional +0.8..+1.1 /km push on top of it toward a < 2.80 m road edge,
-    # which triggers violent curb-avoidance limit cycles.
-    near_unlined_curb = single_side is not None and edge_index != single_side and min_edge_gap < CURB_SINGLE_SAME_SIGN_EDGE_M
+    # never pile a huge additional +0.8..+1.1 /km push on top of it toward a nearby road edge,
+    # which triggers violent curb-avoidance limit cycles. When lane width is unverified, keep the
+    # curb-protection zone consistent up to CURB_SINGLE_LINE_CURVE_EDGE_M so there is no step flip at 2.80 m.
+    curb_zone_m = CURB_SINGLE_SAME_SIGN_EDGE_M if verified_width else CURB_SINGLE_LINE_CURVE_EDGE_M
+    near_unlined_curb = single_side is not None and edge_index != single_side and min_edge_gap < curb_zone_m
     same_sign_cap: float | None = None
     if near_unlined_curb and correction * base > 0.0 and abs(base) > 0.00025:
       same_sign_cap = max(0.0, 0.00040 - 0.35 * abs(base))
 
     # Safety escape: if the car is actually encroaching on the opposite visible painted line,
     # keep the line-avoidance correction active:
-    # - In single-line mode near an unlined curb (< 2.80 m), bound outward escape to
-    #   CURB_SINGLE_OUTWARD_ESCAPE_MAX_CORR and same-sign curb overdrive to a calm line-avoidance
-    #   ceiling so we never cross the visible centerline AND never trigger curb limit cycles.
+    # - In single-line mode near an unlined curb, ramp smoothly from 0 at CURB_VISIBLE_LINE_SAFE_M (1.25 m)
+    #   to 100% by 1.00 m so hovering at 1.24 <-> 1.26 m never creates a bang-bang step jump, while true
+    #   encroachment (< 1.05 m) retains full protection against crossing the visible painted line.
     # - In both-lines mode (both painted lane boundaries validated), allow anti-corner-cutting even
     #   in curves whenever the car is encroaching on the inside line while the outside painted line
     #   and outside road edge still retain clear room.
@@ -476,27 +481,36 @@ def _limit_curb_push(
         opp_path = _path(model.laneLines[opp_idx])
         if opp_path is not None:
           opp_near = _at(opp_path, max(0.0, float(opp_path[0][0])))
-          if opp_near is not None and (-sign) * opp_near < CURB_VISIBLE_LINE_SAFE_M:
+          opp_safe_m = CURB_VISIBLE_LINE_SAFE_M if (verified_width or not near_unlined_curb) else 1.08
+          if opp_near is not None and (-sign) * opp_near < opp_safe_m:
+            opp_dist = (-sign) * opp_near
+            ramp_span = 0.25 if (verified_width or not near_unlined_curb) else 0.12
+            sl_enc_ramp = clip_scalar((opp_safe_m - opp_dist) / ramp_span, 0.0, 1.0)
+            # On an unverified-width curbed suburban street (>= 33 mph), never fight a turn outward
+            # into the nearby curb unless the car is genuinely crowding (< 0.98 m) the painted line.
+            if (not verified_width and near_unlined_curb and correction * base < 0.0 and
+                speed >= SINGLE_LINE_LOW_SPEED_MAX_SPEED_MPS and opp_dist > 0.98):
+              return 0.0
             low_v_sl_escape = (
               near_unlined_curb
               and speed < SINGLE_LINE_LOW_SPEED_MAX_SPEED_MPS
-              and (-sign) * opp_near < SINGLE_LINE_LOW_SPEED_ENCROACH_M
+              and opp_dist < SINGLE_LINE_LOW_SPEED_ENCROACH_M
               and (min_edge_gap - edge_std) >= SINGLE_LINE_LOW_SPEED_CURB_CLEAR_M
             )
             sl_escape_cap = (
               max(CURB_SINGLE_OUTWARD_ESCAPE_MAX_CORR,
                   min(SINGLE_LINE_LOW_SPEED_MAX_CORR, SINGLE_LINE_LOW_SPEED_MAX_LAT_ACCEL / max(speed * speed, 25.0)))
               if low_v_sl_escape else CURB_SINGLE_OUTWARD_ESCAPE_MAX_CORR
-            )
+            ) * sl_enc_ramp
             if abs(base) < CURB_ESCAPE_MAX_CURV:
               if near_unlined_curb:
                 bound = sl_escape_cap
                 if same_sign_cap is not None:
                   escape_floor = max(
-                    CURB_SINGLE_SAME_SIGN_ESCAPE_FLOOR,
+                    CURB_SINGLE_SAME_SIGN_ESCAPE_FLOOR * sl_enc_ramp,
                     min(sl_escape_cap, 0.085 / max(speed * speed, 25.0)),
                   )
-                  bound = min(bound, max(escape_floor, same_sign_cap))
+                  bound = min(bound, max(escape_floor, same_sign_cap * sl_enc_ramp))
                 return clip_scalar(correction, -bound, bound)
               return correction
             if (correction * base > 0.0 and edge_std <= CURB_INWARD_ESCAPE_MAX_STD and
@@ -505,10 +519,10 @@ def _limit_curb_push(
                 bound = sl_escape_cap
                 if same_sign_cap is not None:
                   escape_floor = max(
-                    CURB_SINGLE_SAME_SIGN_ESCAPE_FLOOR,
+                    CURB_SINGLE_SAME_SIGN_ESCAPE_FLOOR * sl_enc_ramp,
                     min(sl_escape_cap, 0.085 / max(speed * speed, 25.0)),
                   )
-                  bound = min(bound, max(escape_floor, same_sign_cap))
+                  bound = min(bound, max(escape_floor, same_sign_cap * sl_enc_ramp))
                 return clip_scalar(correction, -bound, bound)
               return correction
             outward_max_curv = (
@@ -535,11 +549,20 @@ def _limit_curb_push(
         return 0.0
 
     # Case A: single-line mode pushing toward the unlined/curbed side.
+    # Use a C0-continuous linear ramp instead of a hard step cliff at 2.45 m so hovering near a
+    # curb never creates a bang-bang limit cycle. When lane width is unverified (blind DEFAULT_SPACING
+    # 1.70 m guess without a recent two-line measurement) and the car is safely clear of the visible
+    # painted line (safety escape above handles < 1.25 m), never push into a nearby curb (< 3.10 m).
     if single_side is not None and edge_index != single_side:
-      if min_edge_gap < CURB_SINGLE_LINE_EDGE_M:
-        return 0.0
       if correction * base < 0.0 and abs(base) >= CURB_SINGLE_LINE_CURVE_MIN:
         return 0.0
+      edge_floor = CURB_SINGLE_LINE_EDGE_M if verified_width else CURB_SINGLE_LINE_UNVERIFIED_EDGE_M
+      edge_ceil = CURB_SINGLE_LINE_RAMP_M if verified_width else CURB_SINGLE_LINE_CURVE_EDGE_M
+      if min_edge_gap <= edge_floor:
+        return 0.0
+      if min_edge_gap < edge_ceil:
+        scale = clip_scalar((min_edge_gap - edge_floor) / max(edge_ceil - edge_floor, 0.05), 0.0, 1.0)
+        return correction * scale
 
     # Case B: both-lines mode pushing outside a genuine curve toward a nearby road edge.
     # Require painted-road or measured-yaw curvature agreement with `base` so a biased driving model
@@ -617,20 +640,30 @@ def _damp_centering_reinforcement(correction: float, base: float, speed: float, 
 
 
 def _damp_highway_curve_resistance(correction: float, base: float, speed: float, position_error: float) -> float:
-  """Avoid fighting model turn-in on freeway curves while the car is still centered at x=0.
+  """Calm centered AC chatter on highway curves while preserving steady _position_trim & corner-cutting guard.
 
-  At 55-70 mph, static painted lane lines at 28-31 m lookahead lag the driving model's
-  anticipatory curve entry, creating outward disagreement even when |position_error| <= 6 cm
-  (Route 2c Seg 31/40). Smoothly damp outward (correction * base < 0) resistance up to 70%
-  inside the quiet zone (<= 6 cm), releasing completely by 9.5 cm so steady curve bias still
-  settles inside 10 cm and anti-corner-cutting stays at 100%.
+  At 50-75 mph in curves (|base| >= 0.00045/m):
+  - Outward (correction * base < 0): static painted lane lines at 28-31 m lookahead lag the driving
+    model's anticipatory curve entry. Smoothly damp outward AC resistance up to 70% inside +-6 cm,
+    releasing by 9.5 cm so steady curve bias settles cleanly without creating a mid-lane cliff.
+  - Inward same-sign reinforcement (correction * base > 0): damp up to 45% inside +-12 cm, releasing
+    by 20 cm so model+LC double-steering does not amplify high-speed curve weave while steady
+    _position_trim stays at 100%.
   """
-  if correction * base >= 0.0:
-    return correction
   hwy = clip_scalar((speed - 21.0) / 5.0, 0.0, 1.0)
+  if hwy <= 0.0:
+    return correction
   curved = clip_scalar((abs(base) - 0.00045) / 0.00035, 0.0, 1.0)
-  centered = clip_scalar((0.095 - abs(position_error)) / 0.035, 0.0, 1.0)
-  return correction * (1.0 - 0.70 * hwy * curved * centered)
+  if curved <= 0.0:
+    return correction
+  if correction * base < 0.0:
+    centered = clip_scalar((0.095 - abs(position_error)) / 0.035, 0.0, 1.0)
+    return correction * (1.0 - 0.70 * hwy * curved * centered)
+  if correction * base > 0.0:
+    gentle_inward = clip_scalar((0.0025 - abs(base)) / 0.0010, 0.0, 1.0)
+    centered = clip_scalar((0.200 - abs(position_error)) / 0.080, 0.0, 1.0)
+    return correction * (1.0 - 0.45 * hwy * curved * centered * gentle_inward)
+  return correction
 
 
 
@@ -1522,7 +1555,24 @@ class LaneCenteringController:
                              (POSITION_TRACKING_ERROR_HWY - POSITION_TRACKING_ERROR) *
                              clip_scalar((speed - 22.0) / 8.0, 0.0, 1.0))
           dc_crown_stuck = (abs(self._pingpong_dc) > CENTER_ERROR_DEADBAND and error * self._pingpong_dc > 0.0)
-          if ((hunt <= 0.2 or dc_crown_stuck) and remaining_frac >= CLOSING_TRIM_PAUSE_FRAC and
+          unverified_curb_push = False
+          if (self._tracker.side is not None
+              and not self._tracker.verified_spacing
+              and ((self._tracker.side == 0 and error > 0.0) or (self._tracker.side == 1 and error < 0.0))):
+            u_edge_idx = 1 if self._tracker.side == 0 else 0
+            u_edge_sign = 1.0 if self._tracker.side == 0 else -1.0
+            try:
+              if (len(observation.model.roadEdges) > u_edge_idx and len(observation.model.roadEdgeStds) > u_edge_idx):
+                u_estd = _finite_number(observation.model.roadEdgeStds[u_edge_idx])
+                u_epath = (edge_paths[u_edge_idx] if (edge_paths is not None and len(edge_paths) > u_edge_idx)
+                           else _path(observation.model.roadEdges[u_edge_idx]))
+                u_enear = _at(u_epath, 0.0) if u_epath is not None else None
+                if (u_estd is not None and u_enear is not None and u_estd <= CURB_EDGE_MAX_STD
+                    and u_edge_sign * u_enear < CURB_SINGLE_LINE_CURVE_EDGE_M):
+                  unverified_curb_push = True
+            except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+              pass
+          if (not unverified_curb_push and (hunt <= 0.2 or dc_crown_stuck) and remaining_frac >= CLOSING_TRIM_PAUSE_FRAC and
               self._position_age >= POSITION_ACQUIRE_SECONDS and tracking_error is not None and
               (error * tracking_error <= 0. or abs(tracking_error) <= track_err_limit)):
             limit = corr_ceiling * speed * speed
@@ -1533,8 +1583,7 @@ class LaneCenteringController:
             centered = clip_scalar((0.22 - abs(position_error)) / 0.08, 0.0, 1.0)
             straight = clip_scalar((0.0009 - abs(base)) / 0.0004, 0.0, 1.0)
             target *= 1.0 - self._highway_center_damping * highway * centered * straight
-          if self._tracker.side is None:
-            target = _damp_centering_reinforcement(target, base, speed, position_error)
+          target = _damp_centering_reinforcement(target, base, speed, position_error)
           target = _damp_highway_curve_resistance(target, base, speed, position_error)
           if remaining_frac < 1.0 and target * position_error > 0.0:
             target *= remaining_frac
@@ -1605,6 +1654,7 @@ class LaneCenteringController:
     curb_allowed = _limit_curb_push(
       observation.model, base, target, speed, self._tracker.side,
       _paths=paths, _edge_paths=edge_paths, measured=measured, road_curv=road_curv_now,
+      verified_width=self._tracker.verified_spacing,
     )
     curb_limited = False
     if curb_allowed != target and target != 0.:
@@ -1612,9 +1662,16 @@ class LaneCenteringController:
       self._position_trim = clip_scalar(self._position_trim, -curb_cap, curb_cap)
       target = curb_allowed
       curb_limited = True
-    tau = RELEASE_TAU if closing_release else ACQUIRE_TAU
+    hwy_calm = 0.0
+    if position_error_now is not None and speed > 22.0:
+      gentle_road = clip_scalar((0.0025 - abs(base)) / 0.0010, 0.0, 1.0)
+      hwy_calm = (clip_scalar((speed - 22.0) / 6.0, 0.0, 1.0) *
+                  clip_scalar((0.26 - abs(position_error_now)) / 0.08, 0.0, 1.0) *
+                  gentle_road)
+    tau = (RELEASE_TAU if closing_release else ACQUIRE_TAU) + 0.45 * hwy_calm
     step = (target - self._correction) * (1.0 - math.exp(-dt / tau))
-    max_step = MAX_CORRECTION_JERK * dt / speed / speed
+    max_jerk = MAX_CORRECTION_JERK * (1.0 - 0.45 * hwy_calm)
+    max_step = max_jerk * dt / speed / speed
     self._correction += clip_scalar(step, -max_step, max_step)
     self._correction = clip_scalar(self._correction, -corr_ceiling, corr_ceiling)
     return self._result(base, "clearance_limited" if curb_limited else "qualified")

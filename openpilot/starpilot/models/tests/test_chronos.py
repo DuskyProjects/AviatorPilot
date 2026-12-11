@@ -12,26 +12,28 @@ from openpilot.starpilot.models.manager import ModelError, ModelManager, catalog
 def chronos_manifest():
   document = read_json(CATALOG_PATH)
   document["manifest_version"] = MANIFEST_VERSION
-  document["models"].append({
-    "id": "chronos", "name": "Chronos", "version": "v16", "model_lab_eligible": False,
-    "artifact_format": CHRONOS_FORMAT, "artifact_sha256": CHRONOS_SHA256,
-    "artifact_size": CHRONOS_SIZE, "artifact_chunk_count": 3,
-  })
+  if not any(row.get("id") == "chronos" for row in document["models"]):
+    document["models"].append({
+      "id": "chronos", "name": "Chronos", "version": "v16", "model_lab_eligible": False,
+      "artifact_format": CHRONOS_FORMAT, "artifact_sha256": CHRONOS_SHA256,
+      "artifact_size": CHRONOS_SIZE, "artifact_chunk_count": 3,
+    })
   return document
 
 
-def test_chronos_comes_from_versioned_online_catalog(tmp_path):
+def test_chronos_is_bundled_and_admitted_in_versioned_catalog(tmp_path):
   def request(url, timeout):
     assert url.endswith(f"/manifests/model_names_v{MANIFEST_VERSION}.json")
     return io.BytesIO(json.dumps(chronos_manifest()).encode())
 
-  assert "chronos" not in catalog(tmp_path)
+  assert catalog(tmp_path)["chronos"]["artifact_format"] == CHRONOS_FORMAT
   manager = ModelManager(root=tmp_path, parked=lambda: True, gpu_present=lambda: False, opener=request)
   try:
     manager._refresh()
     assert catalog(tmp_path)["chronos"]["artifact_format"] == CHRONOS_FORMAT
+    legacy = {key: value for key, value in read_json(CATALOG_PATH).items() if key != "manifest_version"}
     with pytest.raises(ModelError):
-      validate_manifest(read_json(CATALOG_PATH), online=True)
+      validate_manifest(legacy, online=True)
   finally:
     manager.close()
 

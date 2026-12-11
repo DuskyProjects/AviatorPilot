@@ -41,7 +41,9 @@ from openpilot.starpilot.longitudinal.ioniq6_start import eligible as ioniq6_lon
 from openpilot.starpilot.longitudinal.lane_change_gap import LaneChangeGap, project as project_lane_gap
 from openpilot.starpilot.longitudinal.experimental_release import ConditionalHandoff, ExperimentalRelease, project as project_release
 from openpilot.starpilot.longitudinal.enhanced_stop import StopPlan
-from openpilot.starpilot.longitudinal.enhanced_stop_braking import distance_target, eligible as distance_braking_eligible, kona_eligible, model_approach_target
+from openpilot.starpilot.longitudinal.enhanced_stop_braking import (
+  distance_target, eligible as distance_braking_eligible, kona_eligible, model_approach_target, smooth_handoff_target,
+)
 from openpilot.starpilot.longitudinal.follow_jerk import FollowJerk
 from openpilot.starpilot.longitudinal.highlander_cruise import owner_for as highlander_cruise_owner
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
@@ -764,32 +766,27 @@ class LongitudinalPlanner:
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
-    if (self.force_stop_distance_braking and self.force_stop_plan.forcing and self.force_stop_plan.obstacle_m is not None and
-        (not self.distance_handoff_only or self.force_stop_plan.should_stop)):
-      use_existing_brake = not self.ioniq6_throttle_gate_enabled and str(self.CP.carFingerprint) != 'HYUNDAI_IONIQ_5_PE'
-      stop_target = distance_target(max(0.0, v_ego), sm['carState'].aEgo, self.force_stop_plan.obstacle_m, action_t,
-                                    existing_brake=use_existing_brake,
-                                    approach_decel=self.force_stop_plan.sign_approach_decel)
-      if self.distance_handoff_only and not self.fcw:
-        # At creeping speeds (< 2.5 m/s) with ample room ahead, soften distance_target's 1/remaining spike,
-        # but never cap braking weaker than the kinematic deceleration required to reach 0.0 mph at the stop bar.
-        obs_m = float(self.force_stop_plan.obstacle_m)
-        kinematic_need = -(v_ego * v_ego) / (2.0 * max(obs_m - 0.5, 0.25)) - 0.5
-        if v_ego < 2.5 and obs_m > 1.5 and kinematic_need > -1.8:
-          stop_target = max(stop_target, -float(np.interp(v_ego, [0.0, 1.0, 2.5], [1.4, 1.7, 2.4])))
-        elif v_ego < 2.5:
-          stop_target = max(stop_target, min(-1.4, max(-3.2, kinematic_need)))
-        if stop_target > -2.4 or v_ego < 2.5:
-          slew = 1.5 if v_ego < 1.2 else (2.0 if (obs_m > 2.5 and stop_target > -2.4) else 4.0)
-          stop_target = max(stop_target, min(a_prev, 0.0) - slew * self.dt)
-      if (self.force_stop_plan.model_approach_age_s is not None and sm['selfdriveState'].experimentalMode and
-          not sm['controlsState'].forceDecel and not self.fcw and
-          not output_should_stop_mpc and not output_should_stop_e2e and output_a_target_e2e < 0. and not relevant_lead and
-          not sm['radarState'].leadTwo.present):
-        stop_target = model_approach_target(stop_target, a_prev, v_ego, sm['carState'].aEgo,
-                                            self.force_stop_plan.obstacle_m, action_t,
-                                            self.force_stop_plan.model_approach_age_s, self.dt)
-      candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
+    if self.force_stop_distance_braking and self.force_stop_plan.forcing and self.force_stop_plan.obstacle_m is not None:
+      if self.distance_handoff_only:
+        stop_target = smooth_handoff_target(
+          v_ego, sm['carState'].aEgo, self.force_stop_plan.obstacle_m, action_t, a_prev, self.dt,
+          should_stop=bool(self.force_stop_plan.should_stop), fcw=bool(self.fcw),
+          approach_decel=self.force_stop_plan.sign_approach_decel,
+        )
+      else:
+        use_existing_brake = not self.ioniq6_throttle_gate_enabled and str(self.CP.carFingerprint) != 'HYUNDAI_IONIQ_5_PE'
+        stop_target = distance_target(max(0.0, v_ego), sm['carState'].aEgo, self.force_stop_plan.obstacle_m, action_t,
+                                      existing_brake=use_existing_brake,
+                                      approach_decel=self.force_stop_plan.sign_approach_decel)
+      if stop_target is not None:
+        if (self.force_stop_plan.model_approach_age_s is not None and sm['selfdriveState'].experimentalMode and
+            not sm['controlsState'].forceDecel and not self.fcw and
+            not output_should_stop_mpc and not output_should_stop_e2e and output_a_target_e2e < 0. and not relevant_lead and
+            not sm['radarState'].leadTwo.present):
+          stop_target = model_approach_target(stop_target, a_prev, v_ego, sm['carState'].aEgo,
+                                              self.force_stop_plan.obstacle_m, action_t,
+                                              self.force_stop_plan.model_approach_age_s, self.dt)
+        candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
       # Universal radar queue pull-up: when slowly closing right behind a vision+radar confirmed
       # in-lane stopped car (4.8-12 m), vision-only E2E frequently hits shouldStop at 6-10 m back while

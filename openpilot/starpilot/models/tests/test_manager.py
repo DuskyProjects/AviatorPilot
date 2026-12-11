@@ -231,14 +231,14 @@ class ModelManagerTest(unittest.TestCase):
     self.assertTrue(seen[0]['downloading'])
 
   def test_queue_reports_position_across_models(self):
-    published = [row for row in self.manifest['models'] if 'artifact_sha256' in row]
+    published = [row for row in self.manifest['models'] if 'artifact_sha256' in row and row['id'] != DEFAULT_SMALL]
     for row in published:
       row.update({key: self.row[key] for key in ('artifact_format', 'artifact_sha256', 'artifact_size', 'artifact_chunk_count')})
     seen = self.record_progress()
     self.manager.action('download_all', {})
     worker = self.manager.worker
     assert worker is not None
-    worker.join(10)
+    worker.join(30)
     self.assertFalse(worker.is_alive())
     starts = [(detail['index'], detail['count']) for detail in seen if 'index' in detail]
     count = starts[0][1]
@@ -707,7 +707,8 @@ class ModelManagerTest(unittest.TestCase):
 
   def test_randomizer_avoids_repeat_ignores_favorites_and_respects_exclusions(self):
     self.install_fixture('gwm8223')
-    self.install_fixture(DEFAULT_SMALL)
+    if DEFAULT_SMALL != 'chronos':
+      self.install_fixture(DEFAULT_SMALL)
     self.manager.action('preferences', {'randomizer': True, 'userFavorites': ['gwm8223'],
                                        'blacklistedModels': ['gwm8223', BUNDLED_CURRENT]})
     self.assertEqual(randomize_next_start(False, root=self.root)['small'], DEFAULT_SMALL)

@@ -66,7 +66,7 @@ def load_verified_model(cam_w: int, cam_h: int, artifact_path: Path, behavior_ve
       model = ChronosModelState(cam_w, cam_h, artifact_path)
     else:
       model = CatalogModelState(cam_w, cam_h, artifact_path, behavior_version, chestnut)
-    if coherent_warp is not None:
+    if coherent_warp is not None and model_id != "chronos":
       model.move_warp_output(coherent_warp)
     model.warmup()
     if artifact_identity(artifact_path) != identity:

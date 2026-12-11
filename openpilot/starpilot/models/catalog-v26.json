@@ -1,4 +1,5 @@
 {
+  "manifest_version": 27,
   "generation": "v26",
   "compiler_revision": "9d0446a4ba8a532c8b674fb6ad795af015cd9dcf",
   "artifact_abi": "tinygrad_single_v1_arena",
@@ -1296,6 +1297,20 @@
       "released": "2026-11-22",
       "series": "Polaris Series",
       "version": "v15"
+    },
+    {
+      "artifact_chunk_count": 3,
+      "artifact_format": "sunny_chronos_qcom_v1",
+      "artifact_sha256": "5d8d09419fe0aaffbf145243b76eab866fecb37718c37ce42894112629a668f0",
+      "artifact_size": 132877253,
+      "community_favorite": false,
+      "id": "chronos",
+      "model_lab_eligible": false,
+      "model_size": "small",
+      "name": "Chronos",
+      "released": "2026-12-02",
+      "series": "sunnypilot Custom",
+      "version": "v16"
     }
   ]
 }

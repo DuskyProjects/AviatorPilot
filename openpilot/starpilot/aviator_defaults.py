@@ -229,7 +229,7 @@ def enroll_aviator_defaults(params, storage, *, model_root: Path | None = None) 
     converge_marker = storage / "aviator-converge-v2-once" / f"{digest(str(namespace).encode())}.json"
     lc_aol_marker = storage / "aviator-lc-aol-defaults-once" / f"{digest(str(namespace).encode())}.json"
     c13_reset_marker = storage / "aviator-c13-autotune-reset-once" / f"{digest(str(namespace).encode())}.json"
-    ch2_model_marker = storage / "aviator-default-model-ch2-once" / f"{digest(str(namespace).encode())}.json"
+    chronos_model_marker = storage / "aviator-default-model-chronos-once" / f"{digest(str(namespace).encode())}.json"
     already_enrolled = _marker_complete(marker, identity)
     changed = False
 
@@ -360,7 +360,7 @@ def enroll_aviator_defaults(params, storage, *, model_root: Path | None = None) 
         _append_autotune_reset_history(storage, reset_records)
       _write_complete_marker(storage, "aviator-c13-autotune-reset-once", namespace, identity)
 
-    if not _marker_complete(ch2_model_marker, identity):
+    if not _marker_complete(chronos_model_marker, identity):
       try:
         from openpilot.common.hardware import PC
         from openpilot.starpilot.models.catalog import DEFAULT_SMALL, GENERATION
@@ -382,7 +382,7 @@ def enroll_aviator_defaults(params, storage, *, model_root: Path | None = None) 
               changed = True
       except Exception:
         pass
-      _write_complete_marker(storage, "aviator-default-model-ch2-once", namespace, identity)
+      _write_complete_marker(storage, "aviator-default-model-chronos-once", namespace, identity)
 
     return changed
 

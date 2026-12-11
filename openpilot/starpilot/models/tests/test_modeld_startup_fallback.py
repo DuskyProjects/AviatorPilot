@@ -409,7 +409,7 @@ def test_failed_selected_small_uses_only_verified_rdf_or_refuses_startup(monkeyp
   if fallback_failure is None:
     assert env['load_small']() == (rdf, 'rdf-prepared', True)
   else:
-    with pytest.raises(RuntimeError, match='Shipped Smoked Cheddar' if fallback_failure == 'missing' else 'RDF failed'):
+    with pytest.raises(RuntimeError, match='Shipped Chronos' if fallback_failure == 'missing' else 'RDF failed'):
       env['load_small']()
   stock.assert_not_called()
   if fallback_failure != 'missing':

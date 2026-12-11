@@ -4,7 +4,7 @@ import math
 import tempfile
 from unittest.mock import patch
 
-from openpilot.starpilot.longitudinal.enhanced_stop_braking import current_braking, distance_target, model_approach_target
+from openpilot.starpilot.longitudinal.enhanced_stop_braking import current_braking, distance_target, model_approach_target, smooth_handoff_target
 
 BASE = 100_000_000_000
 NOW = BASE+1_000_000_000
@@ -82,6 +82,24 @@ class ForceStopBrakingTests(TestCase):
     self.assertEqual(model_approach_target(target, -.91, speed, accel, distance, delay, None, .05), target)
     close = distance_target(speed, accel, 60., delay)
     self.assertEqual(model_approach_target(close, -.91, speed, accel, 60., delay, 0., .05), close)
+
+  def test_cycle14_smooth_handoff_target_progressive_slew_and_early_envelope(self):
+    # 1. Comfortable approach (should_stop=False): stays completely silent (None) so strong models stop cleanly.
+    self.assertIsNone(smooth_handoff_target(8.5, -2.0, 22.0, 0.20, -2.0, 0.05, should_stop=False))
+    # 2. Late-braking hot approach (v=10.1 m/s at 14.0 m): activates smooth early safety envelope instead of waiting for 4.5 m cliff!
+    early = smooth_handoff_target(10.1, -2.0, 14.0, 0.20, -2.2, 0.05, should_stop=False)
+    self.assertIsNotNone(early)
+    assert early is not None
+    self.assertLess(early, -2.2)
+    self.assertGreaterEqual(early, -2.2 - 3.4 * 0.05 - 1e-6)
+    # 3. Handoff at v >= 2.5 m/s (old slew-bypass bug): progressive jerk limit prevents 1-tick -2.60 -> -3.50 slam!
+    handoff = smooth_handoff_target(5.5, -2.6, 3.7, 0.20, -2.6, 0.05, should_stop=True)
+    self.assertIsNotNone(handoff)
+    assert handoff is not None
+    self.assertGreaterEqual(handoff, -2.6 - 4.5 * 0.05 - 1e-6)
+    self.assertGreater(handoff, -3.5)
+    # 4. FCW still retains immediate un-slewed emergency authority.
+    self.assertEqual(smooth_handoff_target(5.5, -2.6, 3.7, 0.20, -2.6, 0.05, should_stop=True, fcw=True), -3.5)
 
 
 class NativeForceStopBrakingTests(TestCase):

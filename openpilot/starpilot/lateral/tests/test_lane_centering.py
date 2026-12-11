@@ -2047,7 +2047,7 @@ class TestUniversalCurbGuard(unittest.TestCase):
       MAX_SINGLE_LINE_CORRECTION,
       SINGLE_LINE_RETURN_MAX_CORR,
     )
-    self.assertAlmostEqual(FORD_ANGLE_HIGHWAY_CENTER_DAMPING, 0.10, places=4)
+    self.assertAlmostEqual(FORD_ANGLE_HIGHWAY_CENTER_DAMPING, 0.28, places=4)
     settings = LaneCenteringSettings(True, 0.0, 0.25, True, 1.5)
     # 1. Single-line mode (only left line visible, unlined right curb): car drifted +0.55 m RIGHT
     #    toward unlined side (vis_dist = 2.35 m) -> pulling LEFT AWAY from curb opens up to 0.00105/m!
@@ -2265,6 +2265,54 @@ class TestUniversalCurbGuard(unittest.TestCase):
     self.assertEqual(invalid_res.correction, 0.0)
     self.assertEqual(ctrl_tr._position_trim, 0.0)
     self.assertEqual(EDGE_HOLD_MAX_CORRECTION, MAX_CORRECTION)
+
+  def test_cycle14_single_line_unverified_curb_smooth_ramp_and_zero_trim_windup(self):
+    """Cycle-14: eliminate single-line bang-bang curb cliff, unverified DEFAULT_SPACING curb push, and trim windup."""
+    from openpilot.starpilot.lateral.lane_centering import _limit_curb_push
+
+    # 1. Unverified single-line curbed urban street (left=-1.35 m, right curb=+2.55 m, width=None):
+    #    must output 0.0 correction and zero _position_trim windup into the unlined curb.
+    ctrl = LaneCenteringController()
+    m_urban = single(missing_right=True, line=-1.35, edge=2.55)
+    m_urban.roadEdgeStds = [0.50, 0.45]
+    for tick in range(40):
+      res = ctrl.update(observation(
+        m_urban.as_reader(), base_curvature=0.0, measured_curvature=0.0,
+        speed_mps=19.5, lateral_delay_s=0.38,
+        settings=LaneCenteringSettings(True, 0.0, 0.35, True, 1.5),
+        model_sample_id=tick + 1, elapsed_seconds=0.05,
+      ))
+    self.assertAlmostEqual(res.correction, 0.0, places=6)
+    self.assertAlmostEqual(ctrl._position_trim, 0.0, places=6)
+
+    # 2. C0-continuous encroachment escape on unverified curb road (0.0 at 1.15 m, tiny nudge at 1.07 m,
+    #    ramping smoothly to full protection by 0.85 m without any bang-bang step cliff!).
+    m_clear = single(missing_right=True, line=-1.15, edge=2.50)
+    m_clear.roadEdgeStds = [0.50, 0.45]
+    self.assertEqual(_limit_curb_push(m_clear.as_reader(), 0.0, 0.00045, 19.5, 0, verified_width=False), 0.0)
+    m_barely = single(missing_right=True, line=-1.07, edge=2.50)
+    m_barely.roadEdgeStds = [0.50, 0.45]
+    c_barely = _limit_curb_push(m_barely.as_reader(), 0.0, 0.00045, 19.5, 0, verified_width=False)
+    self.assertGreater(c_barely, 0.0)
+    self.assertLess(c_barely, 0.00005)
+    m_close = single(missing_right=True, line=-0.85, edge=2.50)
+    m_close.roadEdgeStds = [0.50, 0.45]
+    c_close = _limit_curb_push(m_close.as_reader(), 0.0, 0.00045, 19.5, 0, verified_width=False)
+    self.assertAlmostEqual(c_close, 0.00045, places=6)
+
+    # 3. Verified two-line width uses C0-continuous linear ramp across 2.45..3.05 m (no step jump at 2.45 m).
+    m_246 = single(missing_right=True, line=-1.35, edge=2.46)
+    m_246.roadEdgeStds = [0.50, 0.40]
+    m_275 = single(missing_right=True, line=-1.35, edge=2.75)
+    m_275.roadEdgeStds = [0.50, 0.40]
+    m_310 = single(missing_right=True, line=-1.35, edge=3.10)
+    m_310.roadEdgeStds = [0.50, 0.40]
+    c_246 = _limit_curb_push(m_246.as_reader(), 0.0, 0.00040, 19.5, 0, verified_width=True)
+    c_275 = _limit_curb_push(m_275.as_reader(), 0.0, 0.00040, 19.5, 0, verified_width=True)
+    c_310 = _limit_curb_push(m_310.as_reader(), 0.0, 0.00040, 19.5, 0, verified_width=True)
+    self.assertLess(c_246, 0.00002)
+    self.assertAlmostEqual(c_275, 0.00020, places=5)
+    self.assertAlmostEqual(c_310, 0.00040, places=6)
 
 
 class TestCenteredDamping(unittest.TestCase):

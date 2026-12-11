@@ -36,6 +36,7 @@ class SingleLineTracker:
     self.width_at = self.width_travel = 0.0
     self.side = None
     self.spacing = None
+    self.verified_spacing = False
     self.pending = None
     self.acquired_at = 0.0
     self.last_good_at = None
@@ -50,6 +51,7 @@ class SingleLineTracker:
 
   def _clear_line(self):
     self.side = self.spacing = self.pending = self.path = None
+    self.verified_spacing = False
     self.last_near = self.last_slope = self.last_good_at = None
     self.gore_anchor = False
 
@@ -230,10 +232,12 @@ class SingleLineTracker:
           and self.travel - self.width_travel <= self.WIDTH_MAX_DISTANCE
         ):
           self.spacing = min(self.width * 0.5, self.MAX_SINGLE_SPACING)
+          self.verified_spacing = True
       elif self.spacing is None and sample_id != previous_id:
         # Confirm the line on a second distinct model frame. Its spacing target
         # is already known, so model-path drift must not restart acquisition.
         self.spacing = self.DEFAULT_SPACING
+        self.verified_spacing = False
       self.last_good_at, self.last_near, self.last_slope = self.clock, near, slope
       self.blocked = jump
       if self.spacing is None:

@@ -683,6 +683,28 @@ class MovingPreviewTests(unittest.TestCase):
     plan_next = owner.step(preview_frame(17, speed_mps=10.0, horizon_m=55.0, moving_preview=True), tune)
     self.assertLess(plan_next.tracked_distance_m, plan_lock.tracked_distance_m)
 
+  def test_cycle14_unbiased_red_light_recovery_stays_bounded_by_odometry_cap(self):
+    # Transient downward depth jitter must not permanently ratchet tracked_distance_m 3 m short
+    # when subsequent frames confirm the true stop bar <= odometry distance_cap, while hesitating
+    # horizons > 45 m or > distance_cap remain strictly blocked.
+    owner = EnhancedStop()
+    tune = vehicle_tune('LINCOLN_AVIATOR_MK2')
+    for tick in range(15):
+      plan = owner.step(frame(tick, speed_mps=8.0, horizon_m=30.0, raw_model_stopped=True), tune)
+    self.assertTrue(plan.forcing)
+    d_before = plan.tracked_distance_m
+    # Transient 1-frame -3.5 m depth dip pulls distance slightly down
+    dipped = owner.step(frame(15, speed_mps=8.0, horizon_m=d_before - 3.9, raw_model_stopped=True), tune)
+    self.assertLess(dipped.tracked_distance_m, d_before - 0.5)
+    # Next frame cleanly confirms true stop bar (odometry d_before - 0.8 <= distance_cap): recovers smoothly toward truth!
+    true_bar = d_before - 0.8
+    rec = owner.step(frame(16, speed_mps=8.0, horizon_m=true_bar, raw_model_stopped=True), tune)
+    self.assertGreater(rec.tracked_distance_m, dipped.tracked_distance_m - 0.4)
+    self.assertLessEqual(rec.tracked_distance_m, true_bar + 1e-6)
+    # Hesitating horizon reopening to 60 m still counts down strictly by odometry
+    reopened = owner.step(frame(17, speed_mps=8.0, horizon_m=60.0, raw_model_stopped=False), tune)
+    self.assertAlmostEqual(reopened.tracked_distance_m, rec.tracked_distance_m - 0.4, places=5)
+
 
 class Ioniq5PreviewTests(unittest.TestCase):
   def test_only_pe_selects_the_distance_control_tune(self):

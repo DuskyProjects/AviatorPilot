@@ -67,6 +67,71 @@ def distance_target(speed, acceleration, distance, delay, *, existing_brake=Fals
   return target
 
 
+def smooth_handoff_target(
+  v_ego: float,
+  a_ego: float,
+  obstacle_m: float,
+  delay: float,
+  a_prev: float,
+  dt: float,
+  *,
+  should_stop: bool,
+  fcw: bool = False,
+  approach_decel: float | None = None,
+) -> float | None:
+  """Continuous physics-based stop target for smooth_handoff vehicles (approach safety envelope + final handoff).
+
+  - During approach (`should_stop=False`): stays completely silent (returns None) while normal
+    comfortable braking (`>= -2.35 m/s^2`) suffices, so strong E2E models stop smoothly on their
+    own without extra jerk. If a late-braking model approaches too fast (`raw_target < -2.35`),
+    ramps braking smoothly early instead of waiting for a 4.5 m panic cliff and overshooting.
+  - During final stop (`should_stop=True`): preserves creeping smoothness (< 2.5 m/s) AND replaces
+    the > 2.5 m/s slew-limiter bypass with a physics-progressive jerk limiter (1.5..4.5 m/s^3)
+    so handoff never injects a single-tick 20 m/s^3 brake slam.
+  """
+  if not all(math.isfinite(x) for x in (v_ego, a_ego, obstacle_m, delay, a_prev, dt)) or dt <= 0.0:
+    return None
+  v = max(0.0, float(v_ego))
+  obs_m = max(0.0, float(obstacle_m))
+  raw_target = distance_target(v, float(a_ego), obs_m, float(delay), existing_brake=True, approach_decel=approach_decel)
+  if not should_stop:
+    # Early kinematic safety envelope: only intervene before handoff when the model is genuinely
+    # coming in too hot (< -2.55 m/s^2 required) to stop cleanly before the stop bar.
+    if raw_target >= -2.55 or v < 2.5 or obs_m > 32.0:
+      return None
+    if fcw:
+      return raw_target
+    slew = 2.3 if raw_target > -2.95 else 3.4
+    return max(raw_target, min(float(a_prev), 0.0) - slew * dt)
+
+  stop_target = raw_target
+  if not fcw:
+    kinematic_need = -(v * v) / (2.0 * max(obs_m - STOP_RESERVE_M, 0.25))
+    if v < 2.5 and obs_m > 1.5 and (kinematic_need - 0.5) > -1.8:
+      # Linear interpolation [0.0, 1.0, 2.5] -> [-1.4, -1.7, -2.4]
+      if v <= 1.0:
+        floor_a = -1.4 - 0.3 * v
+      else:
+        floor_a = -1.7 - 0.7 * ((v - 1.0) / 1.5)
+      stop_target = max(stop_target, floor_a)
+    elif v < 2.5:
+      stop_target = max(stop_target, min(-1.4, max(-3.2, kinematic_need - 0.5)))
+
+    # Progressive jerk limit across ALL speeds (eliminates the v >= 2.5 m/s slew bypass slam):
+    # calm 1.5..2.0 m/s^3 for comfortable stops, opening to 3.5..4.5 m/s^3 only when kinematic
+    # demand is genuinely urgent (< -2.6 m/s^2).
+    if v < 1.2:
+      slew = 1.5
+    elif kinematic_need >= -2.2 and stop_target > -2.4:
+      slew = 2.0
+    elif kinematic_need >= -2.9:
+      slew = 2.8
+    else:
+      slew = 4.5
+    stop_target = max(stop_target, min(float(a_prev), 0.0) - slew * dt)
+  return stop_target
+
+
 def model_approach_target(target, previous_target, speed, acceleration, distance, delay, age, dt):
   if (age is None or not 0. <= age < MODEL_HANDOFF_S or not math.isfinite(previous_target) or
       not math.isfinite(dt) or dt <= 0. or

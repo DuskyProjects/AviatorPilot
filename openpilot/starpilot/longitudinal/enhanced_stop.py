@@ -29,10 +29,11 @@ QUEUE_CLEAR_M = 5.0
 QUEUE_SIGN_RECENT_NS = 10_000_000_000
 QUEUE_MAX_SPEED_MPS = 6.0
 # Default stop-line margin for smooth_handoff vehicles:
-# modelV2's stop horizon is already trained on human camera-view stops behind the stop line, so
-# adding only a modest 0.45 m margin (+ 0.50 m STOP_RESERVE_M = 0.95 m) keeps the front bumper
-# cleanly behind the stop bar without stopping 10-12 ft short of stoplight road lines.
-SMOOTH_HANDOFF_BUMPER_BACKOFF_M = 0.45
+# modelV2's stop horizon is already trained on human camera-view stops behind the stop line, and
+# obstacle = distance * 0.93 + STOP_RESERVE_M (0.50 m) already provides ~0.8-1.0 m of stop-bar
+# margin at handoff. Adding only a light 0.15 m camera-to-bumper backoff keeps the front bumper
+# cleanly behind the stop bar without triple-stacking margins and stopping 10 ft early.
+SMOOTH_HANDOFF_BUMPER_BACKOFF_M = 0.15
 SMOOTH_HANDOFF_RESERVE_M = STOP_RESERVE_M + SMOOTH_HANDOFF_BUMPER_BACKOFF_M
 
 
@@ -455,10 +456,16 @@ class EnhancedStop:
           self.distance = horizon
         elif available:
           if (tune.smooth_handoff and self.from_light and not self.sign_confirmed and
-              not frame.sign and not self.stop_requested and not frame.model_should_stop and
-              horizon < self.distance):
-            # Smooth downward depth jitter on red-light approaches instead of latching 1-frame -3 m dips forever.
-            self.distance += 0.25 * (horizon - self.distance)
+              not frame.sign and not self.stop_requested and not frame.model_should_stop):
+            if horizon < self.distance:
+              # Smooth downward depth jitter on red-light approaches instead of latching 1-frame -3 m dips forever.
+              self.distance += 0.25 * (horizon - self.distance)
+            elif (frame.raw_model_stopped and horizon <= 45.0 and
+                  horizon <= self.distance_cap and (horizon - self.distance) <= 5.0):
+              # Unbiased bounded recovery when a transient downward horizon dip resolves back toward the
+              # true stop bar, strictly capped by odometry `distance_cap` so a hesitating model can never
+              # push the stop line outward.
+              self.distance += 0.35 * (horizon - self.distance)
           else:
             self.distance = min(self.distance, horizon)
         self.distance_cap = max(0.0, self.distance_cap - speed * dt)
