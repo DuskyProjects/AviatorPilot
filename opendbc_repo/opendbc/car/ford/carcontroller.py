@@ -426,6 +426,90 @@ class FordEpsTurnCoastGuard:
     return float(gas)
 
 
+class FordManualTurnCoastGuard:
+  """Zero-brake, foot-off-gas coast guard during hard manual intersection/driveway turns.
+
+  When the driver takes over a sharp turn (>= 35 deg below 40 mph with active steering/blinker or
+  >= 55 deg, e.g., 90-deg turns past Ford EPS's 0.02 /m ceiling), drop propulsion smoothly to
+  INACTIVE_GAS (literal foot off the gas) and suppress hydraulic brake pre-charge/drag on neutral
+  coast commands (actuators.accel > -0.25), while preserving 100% hydraulic braking on real lead,
+  stop, or FCW commands and smoothly ramping propulsion back in over 0.35 s as the wheel unwinds.
+  """
+
+  ENGAGE_ANGLE_DEG = 35.0
+  RELEASE_ANGLE_DEG = 25.0
+  AUTO_ANGLE_DEG = 55.0
+  MAX_SPEED_MPS = 18.0
+  RELEASE_SPEED_MPS = 19.0
+  RAMP_OUT_S = 0.14
+  RAMP_BACK_S = 0.35
+
+  def __init__(self) -> None:
+    self.reset()
+
+  def reset(self) -> None:
+    self._active = False
+    self._ramp_out_s = 0.0
+    self._ramp_back_s = 0.0
+
+  @property
+  def coasting(self) -> bool:
+    return self._active
+
+  def update(
+    self,
+    gas: float,
+    v_ego: float,
+    steering_angle_deg: float,
+    car_fingerprint: str,
+    *,
+    long_active: bool,
+    stopping: bool,
+    fcw: bool,
+    gas_pressed: bool,
+    brake_pressed: bool,
+    steering_pressed: bool,
+    blinker: bool,
+    dt: float = CarControllerParams.ACC_CONTROL_STEP * DT_CTRL,
+  ) -> tuple[float, bool]:
+    if (car_fingerprint not in FORD_ANGLE_CARS or not long_active or stopping or fcw or
+        gas_pressed or brake_pressed or not math.isfinite(gas) or not math.isfinite(v_ego) or
+        not math.isfinite(steering_angle_deg)):
+      self.reset()
+      return float(gas), False
+
+    abs_ang = abs(float(steering_angle_deg))
+    was_active = self._active
+    if not self._active:
+      if (0.0 <= v_ego < self.MAX_SPEED_MPS and abs_ang >= self.ENGAGE_ANGLE_DEG and
+          (steering_pressed or blinker or abs_ang >= self.AUTO_ANGLE_DEG)):
+        self._active = True
+        self._ramp_out_s = self.RAMP_OUT_S if gas > 0.0 else 0.0
+        self._ramp_back_s = 0.0
+    else:
+      if abs_ang < self.RELEASE_ANGLE_DEG or v_ego >= self.RELEASE_SPEED_MPS:
+        self._active = False
+        self._ramp_out_s = 0.0
+        self._ramp_back_s = self.RAMP_BACK_S
+
+    if self._active:
+      if gas > 0.0 and self._ramp_out_s > 0.0:
+        self._ramp_out_s = max(0.0, self._ramp_out_s - dt)
+        frac = max(0.0, min(1.0, self._ramp_out_s / self.RAMP_OUT_S))
+        if frac > 0.05:
+          return float(gas) * frac, True
+      return float(CarControllerParams.INACTIVE_GAS), True
+
+    if was_active:
+      self._ramp_back_s = self.RAMP_BACK_S
+    if self._ramp_back_s > 0.0:
+      self._ramp_back_s = max(0.0, self._ramp_back_s - dt)
+      if gas > 0.0:
+        frac = 1.0 - (self._ramp_back_s / self.RAMP_BACK_S)
+        return float(gas) * max(0.0, min(1.0, frac)), False
+    return float(gas), False
+
+
 def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: float, car_fingerprint: str,
                           *, stopping: bool, standstill: bool, fcw: bool) -> tuple[float, float]:
   # Instant bypass for real-speed FCW (>= 4.5 mph) or urgent braking (<= -1.8 m/s^2),
@@ -474,6 +558,7 @@ class CarController(CarControllerBase):
     self.launch_gas_last = 0.0
     self.rpm_shift_guard = FordIceRpmShiftGuard()
     self.eps_turn_coast_guard = FordEpsTurnCoastGuard()
+    self.manual_turn_coast_guard = FordManualTurnCoastGuard()
     self.bp_speed_allow = False
     self.bp_accel_last = 0.0
     self.brake_request = False
@@ -623,6 +708,7 @@ class CarController(CarControllerBase):
       accel_max = ACCEL_MAX_TAKEOFF if self.CP.carFingerprint in FORD_EV_CARS else CarControllerParams.ACCEL_MAX
       accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, accel_max))
       gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, accel_max))
+      manual_turn_coast = False
       if CC.longActive:
         gas = self.rpm_shift_guard.update(
           gas, getattr(CS, "engine_rpm", 0.0), CS.out.vEgo, self.CP.carFingerprint,
@@ -635,6 +721,14 @@ class CarController(CarControllerBase):
           lat_active=bool(CC.latActive), long_active=bool(CC.longActive), stopping=stopping,
           gas_pressed=bool(CS.out.gasPressed), brake_pressed=bool(CS.out.brakePressed),
           steering_pressed=bool(CS.out.steeringPressed),
+        )
+        gas, manual_turn_coast = self.manual_turn_coast_guard.update(
+          gas, CS.out.vEgo, float(CS.out.steeringAngleDeg), self.CP.carFingerprint,
+          long_active=bool(CC.longActive), stopping=stopping,
+          fcw=bool(fcw_alert or CS.out.stockFcw or CS.out.stockAeb),
+          gas_pressed=bool(CS.out.gasPressed), brake_pressed=bool(CS.out.brakePressed),
+          steering_pressed=bool(CS.out.steeringPressed),
+          blinker=bool(CS.out.leftBlinker or CS.out.rightBlinker),
         )
         if self.CP.carFingerprint in FORD_EV_CARS:
           gas, self.launch_gas_last = apply_ford_ev_standstill_launch_slew(
@@ -662,6 +756,7 @@ class CarController(CarControllerBase):
       else:
         self.rpm_shift_guard.reset()
         self.eps_turn_coast_guard.reset()
+        self.manual_turn_coast_guard.reset()
         self.launch_gas_last = 0.0
 
       # Both gas and accel are in m/s^2, accel is used solely for braking
@@ -743,6 +838,11 @@ class CarController(CarControllerBase):
         )
         ev_mid_stop_hold = is_ev and stopping and self.brake_request
         if not CC.longActive:
+          self.precharge_request = False
+          self.brake_request = False
+        elif manual_turn_coast and not standstill_hold and not stopping and actuators.accel > -0.25:
+          # Pure foot-off-gas coast through hard manual turn: no hydraulic pre-charge or brake drag
+          # (real lead/stop/FCW braking <= -0.25 m/s^2 still engages hydraulic brakes immediately).
           self.precharge_request = False
           self.brake_request = False
         elif downhill_launch_release or (not standstill_hold and not ev_mid_stop_hold and accel_pitch_compensated > release_thresh):

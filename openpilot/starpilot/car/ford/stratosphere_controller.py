@@ -896,6 +896,7 @@ class StratosphereController:
     self.sim_curvature_last = 0.0
     self.angle_human_turn_active = False
     self._human_turn_release_hold = False
+    self._fast_manual_turn_s = 0.0
     self.stall_blip_hold_s = 0.0
     self.stall_blip_frames_left = 0
     self.stall_blip_cooldown_s = 0.0
@@ -1012,6 +1013,7 @@ class StratosphereController:
       self.shared.precision_type = 1
       self.angle_human_turn_active = False
       self._human_turn_release_hold = False
+      self._fast_manual_turn_s = 0.0
       self.shared.human_turn_detector.reset()
       self.stall_blip_hold_s = 0.0
       self.stall_blip_frames_left = 0
@@ -1025,20 +1027,35 @@ class StratosphereController:
       return LateralResult(0.0, 0.0, 0.0, 0.0, 0, 1, 0.0, 0)
 
     # Human turn override detector (sustained driver press + large wheel angle -> mode 0 reset).
-    # Keep Mode 0 held through manual unwind until the driver releases steering torque so we never
-    # slam LatCtl_D_Rq=1 mid-turn into active driver input (Route 2b Seg 12/13 CD6 PSCM lockout fix),
-    # then re-enter cleanly with Nexteer ramp_type=3.
+    # Also yield rapidly (0.15 s) on clear low/mid-speed hard manual turns (< 40 mph): blinker
+    # matching turn direction past 35 deg OR active press past 75 deg (beyond Ford EPS's 0.02 /m
+    # ceiling) so the driver never fights 3-4 Nm for 1.5-3.0 s on 90-deg turns (Drive 39 Seg 6/11).
+    # Keep Mode 0 held through manual unwind until the wheel is back < 45 deg and driver releases
+    # steering torque, then re-enter cleanly with Nexteer ramp_type=3.
     human_turn_raw = self.shared.human_turn_detector.update(
       True, CS.out.steeringPressed, CS.out.steeringAngleDeg, dt=self._steer_dt,
     )
-    if human_turn_raw:
+    ang_deg = float(CS.out.steeringAngleDeg)
+    blinker_turn = (
+      (bool(CS.out.leftBlinker) and ang_deg >= 35.0) or
+      (bool(CS.out.rightBlinker) and ang_deg <= -35.0)
+    )
+    fast_turn_intent = bool(
+      CS.out.steeringPressed and 0.0 <= v_ego < 18.0 and (blinker_turn or abs(ang_deg) >= 75.0)
+    )
+    if fast_turn_intent:
+      self._fast_manual_turn_s += self._steer_dt
+    else:
+      self._fast_manual_turn_s = 0.0
+    fast_manual_turn = self._fast_manual_turn_s >= 0.15
+    if human_turn_raw or fast_manual_turn:
       self._human_turn_release_hold = True
     elif self._human_turn_release_hold:
-      if not CS.out.steeringPressed and abs(float(CS.out.steeringTorque)) < 0.8:
+      if not CS.out.steeringPressed and abs(float(CS.out.steeringTorque)) < 0.8 and abs(ang_deg) < 45.0:
         self._human_turn_release_hold = False
         if self._is_nexteer_eps:
           self.recovery_ramp_frames_left = self._recovery_ramp_frames
-    human_turn = bool(human_turn_raw or self._human_turn_release_hold)
+    human_turn = bool(human_turn_raw or fast_manual_turn or self._human_turn_release_hold)
     self.angle_human_turn_active = human_turn
     if human_turn:
       self.shared.path_angle_last = 0.0

@@ -129,6 +129,7 @@ class CurveSpeed:
     measured_curvature: float = 0.0,
     steer_limited: bool = False,
     steering_pressed: bool = False,
+    manual_turn_coast: bool = False,
   ) -> float | None:
     """Progressive coast-and-brake cap for harsh/extreme curves & steering-limited turns.
 
@@ -308,6 +309,11 @@ class CurveSpeed:
       rough_cap = -ROUGH_COAST_MAX_DECEL * rough_coast_f
       raw_cap = rough_cap if raw_cap is None else min(raw_cap, rough_cap)
 
+    if manual_turn_coast:
+      # Hard manual turn takeover (e.g., 90-deg right/left turn past EPS ceiling): let off the gas
+      # to gentle zero-brake coast (-0.10 m/s^2) instead of slamming -1.0..-1.45 m/s^2 curve brakes.
+      raw_cap = -0.10 if raw_cap is None else max(min(raw_cap, -0.10), -0.10)
+
     if raw_cap is None:
       if self.cruise_cap is None:
         return None
@@ -323,5 +329,6 @@ class CurveSpeed:
     # ease off positive throttle smoothly at CRUISE_LIFT_JERK, then ramp negative braking at CRUISE_BRAKE_JERK.
     prev = a_cruise if self.cruise_cap is None else self.cruise_cap
     down_jerk = CRUISE_LIFT_JERK if prev > 0.0 else CRUISE_BRAKE_JERK
-    self.cruise_cap = float(np.clip(raw_cap, prev - down_jerk * self.dt, prev + CRUISE_RELEASE_JERK * self.dt))
+    up_jerk = 4.5 if manual_turn_coast else CRUISE_RELEASE_JERK
+    self.cruise_cap = float(np.clip(raw_cap, prev - down_jerk * self.dt, prev + up_jerk * self.dt))
     return self.cruise_cap

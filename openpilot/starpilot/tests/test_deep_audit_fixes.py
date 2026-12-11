@@ -1411,6 +1411,160 @@ class TestDeepAuditBatchD(unittest.TestCase):
       pl_lead.update(sm, now_ns=now, drive_id=DRIVE)
     self.assertGreaterEqual(pl_lead.output_a_target, -0.60)
 
+  def test_cycle19b_hard_manual_turn_zero_brake_coast_and_fast_eps_yield(self):
+    """Hard manual turn takeover (Drive 39 Seg 6/11): zero-brake foot-off-gas coast in CurveSpeed,
+    LongitudinalPlanner (preserving lead/stop/FCW safety), FordManualTurnCoastGuard, and 0.15 s
+    fast EPS Mode-0 yield in StratosphereController."""
+    from types import SimpleNamespace
+    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car.ford.carcontroller import FordManualTurnCoastGuard
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR, CarControllerParams
+    from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.selfdrive.modeld.constants import ModelConstants
+    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
+    from openpilot.starpilot.tests.test_stratosphere_controller import _make_ctrl
+
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+
+    # 1. CurveSpeed.cruise_accel_cap switches from -1.25 m/s^2 sharp-curve brake to -0.10 m/s^2 coast
+    t_idxs = ModelConstants.T_IDXS
+    def _curve_model(v, k):
+      return SimpleNamespace(
+        position=SimpleNamespace(x=[v * t for t in t_idxs], t=list(t_idxs)),
+        velocity=SimpleNamespace(x=[v] * len(t_idxs)),
+        orientationRate=SimpleNamespace(z=[k * v] * len(t_idxs)),
+      )
+    cs_mod = CurveSpeed(0.05, max_lat_accel=1.95)
+    for _ in range(35):
+      cap_auto = cs_mod.cruise_accel_cap(_curve_model(11.0, 0.025), 0.0, 11.0, 0.0, manual_turn_coast=False)
+    self.assertLess(cap_auto, -0.80)
+    for _ in range(10):
+      cap_manual = cs_mod.cruise_accel_cap(_curve_model(11.0, 0.025), 0.0, 11.0, 0.0, manual_turn_coast=True)
+    self.assertAlmostEqual(cap_manual, -0.10, places=3)
+
+    # 2. LongitudinalPlanner releases E2E/curve turn braking into -0.10 m/s^2 zero-brake coast on a
+    #    clear hard manual right turn (Drive 39 Seg 11: ang=-124 deg, bl=1, no-lead), while preserving
+    #    100% braking behind a close slowing lead (Seg 6), on shouldStop, and on emergency E2E <= -3.0.
+    def _run_manual_turn(*, ang=-124.0, sp=True, bl=True, a_e2e=-1.60, horizon_m=28.0,
+                         should_stop=False, has_lead=False):
+      pl = LongitudinalPlanner(cp_av, init_v=7.5, init_a=-1.0)
+      pl.output_a_target = -1.0
+      for tick in range(8):
+        now = NOW + (tick + 1) * 50_000_000
+        sm = Frame()
+        sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+        sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+        sm.freq_ok = dict.fromkeys(sm, True)
+        sm['carState'].vEgo = 7.5
+        sm['carState'].aEgo = -0.5
+        sm['carState'].vCruise = 72.4
+        sm['carState'].steeringAngleDeg = ang
+        sm['carState'].steeringPressed = sp
+        sm['carState'].rightBlinker = bl
+        sm['carState'].canValid = True
+        sm['carControl'].longActive = True
+        sm['selfdriveState'].experimentalMode = True
+        sm['selfdriveState'].personality = 'aggressive'
+        l1 = sm['radarState'].leadOne
+        if has_lead:
+          l1.present, l1.radar, l1.modelProb = True, True, 0.99
+          l1.dRel, l1.vLead, l1.vLeadK, l1.vRel, l1.aLeadK, l1.yRel = 7.5, 4.0, 4.0, -3.5, -1.0, 0.0
+        else:
+          l1.present = False
+        sm['radarState'].leadTwo.present = False
+        sm['modelV2'].action.desiredAcceleration = a_e2e
+        sm['modelV2'].action.shouldStop = should_stop
+        sm['modelV2'].position.x = [horizon_m * t / ModelConstants.T_IDXS[-1] for t in ModelConstants.T_IDXS]
+        sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+        sm['modelV2'].velocity.x = [7.5] * ModelConstants.IDX_N
+        sm['modelV2'].orientationRate.z = [0.25] * ModelConstants.IDX_N
+        sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 0.2]
+        pl.update(sm, now_ns=now, drive_id=DRIVE)
+      return pl.output_a_target
+
+    # Clear hard right turn -> smooth coast at -0.10 (no -1.60 brake slam!)
+    self.assertAlmostEqual(_run_manual_turn(), -0.10, places=3)
+    # Close slower lead ahead -> radar MPC keeps full braking authority!
+    self.assertLess(_run_manual_turn(has_lead=True), -0.60)
+    # Stop sign / red light shouldStop -> full braking preserved!
+    self.assertLess(_run_manual_turn(should_stop=True), -1.00)
+    # Emergency AEB slam (-3.2 m/s^2) or imminent obstacle (< 12 m) -> full braking preserved!
+    self.assertLess(_run_manual_turn(a_e2e=-3.2), -2.50)
+    self.assertLess(_run_manual_turn(horizon_m=9.0), -1.00)
+
+    # 3. FordManualTurnCoastGuard: feathers gas -> INACTIVE_GAS during hard turn, holds hysteresis down to 25 deg,
+    #    ramps back smoothly over 0.35 s after unwinding, and resets immediately on FCW / pedal press.
+    mtg = FordManualTurnCoastGuard()
+    kw = dict(long_active=True, stopping=False, fcw=False, gas_pressed=False, brake_pressed=False,
+              steering_pressed=True, blinker=True, dt=0.02)
+    g1, active1 = mtg.update(0.8, 8.0, -40.0, CAR.LINCOLN_AVIATOR_MK2, **kw)
+    self.assertTrue(active1)
+    self.assertLess(g1, 0.8)
+    for _ in range(10):
+      g_coast, active_c = mtg.update(0.8, 8.0, -90.0, CAR.LINCOLN_AVIATOR_MK2, **kw)
+    self.assertTrue(active_c)
+    self.assertEqual(g_coast, CarControllerParams.INACTIVE_GAS)
+    # Hysteresis: 30 deg stays coasting; unwinding to 20 deg releases into smooth ramp-back
+    g_hyst, active_h = mtg.update(0.8, 8.0, -30.0, CAR.LINCOLN_AVIATOR_MK2, **kw)
+    self.assertTrue(active_h)
+    self.assertEqual(g_hyst, CarControllerParams.INACTIVE_GAS)
+    g_rel, active_r = mtg.update(0.8, 8.0, -20.0, CAR.LINCOLN_AVIATOR_MK2, **kw)
+    self.assertFalse(active_r)
+    self.assertGreater(g_rel, 0.0)
+    self.assertLess(g_rel, 0.20)
+    # FCW resets immediately
+    mtg.update(0.8, 8.0, -90.0, CAR.LINCOLN_AVIATOR_MK2, **kw)
+    g_fcw, active_fcw = mtg.update(0.8, 8.0, -90.0, CAR.LINCOLN_AVIATOR_MK2, **{**kw, "fcw": True})
+    self.assertFalse(active_fcw)
+    self.assertEqual(g_fcw, 0.8)
+
+    # 4. StratosphereController fast 0.15 s Mode-0 yield on blinker-confirmed right turn (-40 deg)
+    #    and holds Mode 0 even if torque relaxes while still cranked (-80 deg), resuming smoothly < 45 deg.
+    ctrl = _make_ctrl(CAR.LINCOLN_AVIATOR_MK2)
+    ctrl.autotuner = None
+    cc = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc.actuators.curvature = 0.015
+    for _ in range(20):  # 0.20 s @ 100 Hz (much faster than legacy 1.5-3.0 s fight!)
+      cs_turn = SimpleNamespace(
+        out=structs.CarState.new_message(
+          vEgo=8.0, vEgoRaw=8.0, yawRate=0.0, steeringAngleDeg=-42.0,
+          steeringTorque=-1.8, steeringPressed=True, rightBlinker=True, canValid=True,
+        ).as_reader(),
+        eps_current_amps=12.0, eps_module_stat=2, eps_voltage_v=14.1,
+        lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=2, chassis_drive_mode=0,
+      )
+      res = ctrl.update_angle_strategy(cc.as_reader(), cs_turn, cc.as_reader().actuators)
+    self.assertTrue(ctrl.angle_human_turn_active)
+    self.assertEqual(res.path_angle, 0.0)
+    self.assertEqual(res.ramp_type, 0)
+    # Relaxing torque momentarily while still cranked at -80 deg stays in Mode 0 (no mid-apex snap!)
+    cs_mid = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=8.0, vEgoRaw=8.0, yawRate=0.0, steeringAngleDeg=-80.0,
+        steeringTorque=-0.4, steeringPressed=False, rightBlinker=True, canValid=True,
+      ).as_reader(),
+      eps_current_amps=8.0, eps_module_stat=2, eps_voltage_v=14.1,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    res_mid = ctrl.update_angle_strategy(cc.as_reader(), cs_mid, cc.as_reader().actuators)
+    self.assertTrue(ctrl.angle_human_turn_active)
+    self.assertEqual(res_mid.path_angle, 0.0)
+    self.assertEqual(res_mid.ramp_type, 0)
+    # Unwound to -12 deg and torque released -> smoothly resumes with Nexteer ramp_type=3
+    cs_done = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=8.0, vEgoRaw=8.0, yawRate=0.0, steeringAngleDeg=-12.0,
+        steeringTorque=0.1, steeringPressed=False, rightBlinker=False, canValid=True,
+      ).as_reader(),
+      eps_current_amps=6.0, eps_module_stat=2, eps_voltage_v=14.1,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    res_done = ctrl.update_angle_strategy(cc.as_reader(), cs_done, cc.as_reader().actuators)
+    self.assertFalse(ctrl.angle_human_turn_active)
+    self.assertEqual(res_done.ramp_type, 3)
+
 
 if __name__ == "__main__":
   unittest.main()

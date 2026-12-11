@@ -243,6 +243,14 @@ class LongitudinalPlanner:
     blinker_active = bool(sm['carState'].leftBlinker or sm['carState'].rightBlinker)
     low_speed_turn_signal = bool(blinker_active and v_ego < 12.0)
     manual_turn_active = bool(abs_steer_deg >= 25.0 or (sm['carState'].steeringPressed and abs_steer_deg >= 15.0))
+    # Hard manual intersection/driveway turn (e.g., 90-deg turn beyond Ford EPS 0.02 /m ceiling):
+    # driver is actively cranking the wheel >= 35 deg below 40 mph -> let off gas (zero-brake coast)
+    # instead of fighting driver with curve/E2E braking, while keeping 100% lead/stop/FCW braking safety.
+    hard_manual_turn = bool(
+      not sm['carState'].standstill and not sm['carState'].brakePressed and not sm['carState'].gasPressed and
+      0.0 <= v_ego < 18.0 and abs_steer_deg >= 35.0 and
+      (sm['carState'].steeringPressed or blinker_active or abs_steer_deg >= 55.0)
+    )
     model_y_no_lead_takeoff = (faster_lead_takeoff and self.CP.carFingerprint == 'TESLA_MODEL_Y' and
                                not any(lead.present for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo)))
     model_y_turn_takeoff = self.CP.carFingerprint == 'TESLA_MODEL_Y' and blinker_active
@@ -677,7 +685,7 @@ class LongitudinalPlanner:
             steer_lim = bool(getattr(sub, 'saturated', False))
           except (AttributeError, TypeError, ValueError):
             steer_lim = False
-      if e2e_active and curve.effective_mps is None:
+      if e2e_active and curve.effective_mps is None and not hard_manual_turn:
         curve_offset = self.curve_speed.update(sm['modelV2'], roll)
       else:
         self.curve_speed.accel_offset = 0.0
@@ -688,6 +696,7 @@ class LongitudinalPlanner:
         sm['modelV2'], roll, v_ego, self.a_cruise,
         desired_curvature=des_curv, measured_curvature=meas_curv,
         steer_limited=steer_lim, steering_pressed=bool(cs.steeringPressed),
+        manual_turn_coast=hard_manual_turn,
       )
       if cruise_curve_cap is not None and cruise_curve_cap < self.a_cruise:
         self.a_cruise = cruise_curve_cap
@@ -916,6 +925,26 @@ class LongitudinalPlanner:
       non_lead_floor = min((c[0] for c in candidates if c[1] not in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)),
                            default=feathered_lead)
       output_a_target = min(feathered_lead, non_lead_floor)
+    # Hard manual turn zero-brake coast (Drive 39 Seg 6/11): when the driver manually takes over a
+    # tight turn (>= 35 deg below 40 mph) with zero stop/FCW/emergency-obstacle hazards, glide off
+    # the gas to -0.10 m/s^2 coast (smoothly releasing prior turn-entry braking at 4.5 m/s^3) instead
+    # of slamming curve/E2E brakes mid-turn. Radar MPC (output_a_target_mpc) still strictly caps
+    # output_a_target so any slower/stopped lead car ahead retains 100% full braking authority.
+    if (hard_manual_turn and self.CP.openpilotLongitudinalControl and not reset_state and
+        self.mpc.solution_status == 0 and not self.fcw and not sm['controlsState'].forceDecel and
+        not self.force_stop_plan.manual_hold and not self.force_stop_plan.forcing and
+        not self.force_stop_plan.should_stop and not self.output_should_stop and
+        output_a_target_e2e > -3.0):
+      turn_pos_x = sm['modelV2'].position.x
+      turn_horizon_ok = (
+        not len(turn_pos_x) or not math.isfinite(float(turn_pos_x[-1])) or float(turn_pos_x[-1]) >= 12.0
+      )
+      if turn_horizon_ok:
+        turn_coast_target = min(float(output_a_target_mpc), -0.10)
+        if output_a_target < turn_coast_target:
+          output_a_target = min(turn_coast_target, a_prev + 4.5 * self.dt)
+        elif output_a_target > -0.10:
+          output_a_target = -0.10
     # Finish committed stop-line stops cleanly to 0.0 mph instead of creeping past at 2-3 mph,
     # slewed smoothly at 1.5 m/s^3 so final-4 m entry never injects an abrupt hydraulic brake step.
     if (self.force_stop_plan.forcing and self.output_should_stop and not reset_state and not self.fcw and
