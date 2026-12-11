@@ -1058,6 +1058,63 @@ class TestDeepAuditBatchD(unittest.TestCase):
     a_cruise_out = _run_e2e(v_cruise, -0.55)
     self.assertLess(a_stop_out, a_cruise_out - 0.20)
 
+  def test_cycle13_standstill_queue_hold_and_curve_weave_lane_centering(self):
+    """Route 38 Bookmarks #1, #4, #5, #7, #8: standstill radar queue hold + LaneCentering curve-weave damping."""
+    from opendbc.car import gen_empty_fingerprint
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.selfdrive.modeld.constants import ModelConstants
+    from openpilot.starpilot.lateral.lane_centering import LaneCenteringController
+    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
+
+    # 1. Bookmark #1 (Seg 3): at standstill (v_ego=0.0, standstill=True) 4.9 m behind a stopped lead,
+    #    radar_queue_pullup MUST NOT drop E2E shouldStop (zero ABS brake pumping at red lights!).
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+    pl = LongitudinalPlanner(cp_av, init_v=0.0)
+    for tick in range(6):
+      now = NOW + (tick + 1) * 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+      sm['carState'].vEgo = 0.0
+      sm['carState'].standstill = True
+      sm['carState'].vCruise = 65.0
+      sm['carState'].canValid = True
+      sm['carControl'].longActive = True
+      sm['selfdriveState'].experimentalMode = True
+      sm['radarState'].leadOne.present = True
+      sm['radarState'].leadOne.radar = True
+      sm['radarState'].leadOne.modelProb = 0.9
+      sm['radarState'].leadOne.dRel = 5.0
+      sm['radarState'].leadOne.vLead = 0.0
+      sm['radarState'].leadOne.yRel = 0.0
+      sm['modelV2'].action.desiredAcceleration = -0.08
+      sm['modelV2'].action.shouldStop = True
+      sm['modelV2'].position.x = [0.0] * ModelConstants.IDX_N
+      sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+      sm['modelV2'].velocity.x = [0.0] * ModelConstants.IDX_N
+      sm['modelV2'].orientationRate.z = [0.0] * ModelConstants.IDX_N
+      sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 1.0]
+      pl.update(sm, now_ns=now, drive_id=DRIVE)
+    self.assertTrue(pl.output_should_stop)
+
+    # 2. Universal LaneCentering curve-weave detector: 0.0 on monotone curve drift, activates on >= 2
+    #    AC offset reversals (>= 6.5 cm) around steady curve mean offset.
+    lc = LaneCenteringController()
+    lc._pingpong_base_dc = 0.0015
+    # Monotone steady offset on curve -> 0.0 curve weave intensity
+    for step in range(200):
+      lc._position_clock += 0.05
+      ch = lc._update_curve_weave_intensity(0.14, 19.0, 0.0015, 0.05)
+      self.assertEqual(ch, 0.0)
+    # 0.30 Hz curve-centered lateral weave (+-12 cm around +8 cm curve offset) -> ramps > 0.50
+    for step in range(180):
+      lc._position_clock += 0.05
+      err = 0.08 + 0.12 * math.sin(2.0 * math.pi * 0.30 * (step * 0.05))
+      ch = lc._update_curve_weave_intensity(err, 19.0, 0.0015, 0.05)
+    self.assertGreater(ch, 0.50)
+
 
 if __name__ == "__main__":
   unittest.main()

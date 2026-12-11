@@ -816,7 +816,8 @@ class LongitudinalPlanner:
         not self.force_stop_plan.manual_hold and
         not self.force_stop_plan.forcing and
         not self.force_stop_plan.should_stop and
-        0.0 <= v_ego < 5.0 and
+        not cs.standstill and
+        0.35 <= v_ego < 5.0 and
         lead_one.present and lead_one.radar and
         math.isfinite(float(lead_one.modelProb)) and float(lead_one.modelProb) >= 0.5 and
         math.isfinite(float(lead_one.dRel)) and math.isfinite(float(lead_one.vLead)) and math.isfinite(float(lead_one.yRel)) and

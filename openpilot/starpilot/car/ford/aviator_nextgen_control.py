@@ -394,6 +394,7 @@ class AviatorSmithPredictor:
     clean: bool,
     road_kappa_max: float | None = None,
     pinion_feedback: bool = False,
+    curve_hunt_intensity: float = 0.0,
   ) -> float:
     cfg = self.config
     r = float(kappa_ref)
@@ -467,7 +468,10 @@ class AviatorSmithPredictor:
     if r * self.u_i < 0.0 and abs_r > cfg.smith_straight_kappa_lo:
       self.u_i *= math.exp(-self.dt / 0.15)
 
-    self.u_p = cfg.smith_kp * authority * e_pred
+    # During active steady-curve pumping (Route 38 Seg 22/32/55/58), taper proportional feedback
+    # so Smith stops pumping AC phase-lag energy into the limit cycle while preserving DC integral trim.
+    ch = _clip(float(curve_hunt_intensity), 0.0, 1.0) if math.isfinite(curve_hunt_intensity) else 0.0
+    self.u_p = cfg.smith_kp * authority * (1.0 - 0.70 * ch) * e_pred
     tau_leak = cfg.smith_tau_leak_curve_s if abs_r >= cfg.smith_straight_kappa_hi else cfg.smith_tau_leak_straight_s
     # Conditional integration anti-windup: stop integrating deeper into the saturation bound.
     tentative = self.u_p + self.u_i
@@ -585,10 +589,14 @@ class AviatorPreviewFeedforward:
 
 
 class AviatorPingPongDamper:
-  """Road-curvature-aware straightaway 0.20 Hz oscillation damper.
+  """Road-curvature-aware straightaway AND steady-curve AC oscillation damper.
 
-  Only attenuates alternating zero-mean swings when modelV2 confirms the road ahead is straight,
-  preserving steady road-crown trim and genuine curve demands 100% untouched.
+  1. Straightaways (road_kappa_max <= damper_max_road_kappa): attenuates alternating zero-mean
+     swings while preserving steady road-crown trim.
+  2. Steady curves (road_kappa_max > damper_max_road_kappa, Route 38 Seg 22/32/55/58): detects
+     sustained >= 2 AC reversals around the slow DC curve mean (kappa_dc) and damps ONLY the AC
+     oscillation while preserving 100% of DC curve curvature and adding zero lag to monotone
+     curve entries/exits (0-1 AC reversals -> curve_hunt_intensity == 0.0).
   """
 
   def __init__(self, dt: float = 0.01, config: AviatorPlantConfig = DEFAULT_AVIATOR_PLANT_CONFIG):
@@ -600,6 +608,12 @@ class AviatorPingPongDamper:
     self._reversals: deque[float] = deque(maxlen=16)
     self._non_straight_s = 0.0
     self.hunt_intensity = 0.0
+    # Steady-curve AC-around-DC weave tracker
+    self._curve_dc: float | None = None
+    self._curve_last_sign = 0
+    self._curve_reversals: deque[float] = deque(maxlen=16)
+    self._curve_off_s = 0.0
+    self.curve_hunt_intensity = 0.0
 
   def reset(self) -> None:
     self._t_s = 0.0
@@ -608,6 +622,11 @@ class AviatorPingPongDamper:
     self._reversals.clear()
     self._non_straight_s = 0.0
     self.hunt_intensity = 0.0
+    self._curve_dc = None
+    self._curve_last_sign = 0
+    self._curve_reversals.clear()
+    self._curve_off_s = 0.0
+    self.curve_hunt_intensity = 0.0
 
   def update(
     self,
@@ -629,7 +648,46 @@ class AviatorPingPongDamper:
     self._curv_dc += alpha_dc * (val - self._curv_dc)
 
     road_straight = road_kappa_max is not None and road_kappa_max <= cfg.damper_max_road_kappa
+    road_curved = road_kappa_max is not None and road_kappa_max > cfg.damper_max_road_kappa
     eligible = enabled and road_straight and v_ego >= cfg.damper_min_speed_mps and abs(val) <= cfg.damper_max_cmd_kappa
+    curve_eligible = enabled and road_curved and v_ego >= 11.5 and abs(val) <= 0.0060
+
+    # 1. Steady-curve AC-around-DC weave detector (Route 38 Seg 22/32/55/58)
+    if curve_eligible:
+      self._curve_off_s = 0.0
+      if self._curve_dc is None:
+        self._curve_dc = val
+      else:
+        alpha_cdc = self.dt / (2.0 + self.dt)
+        self._curve_dc += alpha_cdc * (val - self._curve_dc)
+      ac_c = val - self._curve_dc
+      curve_thresh = _interp_1d(v_ego, (18.0, 26.0), (0.00024, 0.00016))
+      if abs(ac_c) >= curve_thresh:
+        c_sign = 1 if ac_c > 0.0 else -1
+        if self._curve_last_sign != 0 and c_sign != self._curve_last_sign:
+          if not self._curve_reversals or (self._t_s - self._curve_reversals[-1]) >= 0.55:
+            self._curve_reversals.append(self._t_s)
+        self._curve_last_sign = c_sign
+      while self._curve_reversals and (self._t_s - self._curve_reversals[0]) > 8.5:
+        self._curve_reversals.popleft()
+      n_crev = len(self._curve_reversals)
+      target_ch = 1.0 if n_crev >= 3 else (0.55 if n_crev == 2 else 0.0)
+      if target_ch > self.curve_hunt_intensity:
+        alpha_cup = self.dt / (0.40 + self.dt)
+        self.curve_hunt_intensity += alpha_cup * (target_ch - self.curve_hunt_intensity)
+      else:
+        self.curve_hunt_intensity *= math.exp(-self.dt / 2.5)
+        if self.curve_hunt_intensity < 1e-3:
+          self.curve_hunt_intensity = 0.0
+    else:
+      self.curve_hunt_intensity *= math.exp(-self.dt / 0.45)
+      if self.curve_hunt_intensity < 1e-3:
+        self.curve_hunt_intensity = 0.0
+      self._curve_off_s += self.dt
+      if self._curve_off_s >= 0.60 or not enabled:
+        self._curve_dc = None
+        self._curve_last_sign = 0
+        self._curve_reversals.clear()
 
     if not eligible:
       self.hunt_intensity *= math.exp(-self.dt / 0.6)
@@ -642,6 +700,8 @@ class AviatorPingPongDamper:
           self._last_sign = 0
       else:
         self._non_straight_s = 0.0
+      if curve_eligible and self.curve_hunt_intensity > 0.0 and self._curve_dc is not None:
+        return self._curve_dc + (val - self._curve_dc) * (1.0 - 0.28 * self.curve_hunt_intensity)
       return val
 
     self._non_straight_s = 0.0

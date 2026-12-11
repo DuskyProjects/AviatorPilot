@@ -147,6 +147,20 @@ PINGPONG_TRIM_BLEED_RATE = 2.5
 PINGPONG_ATTACK_TAU_S = 0.5
 PINGPONG_DECAY_TAU_S = 4.0
 
+# Curve-centered AC lateral-offset weave damper (Route 38 Seg 22/32/55/58, universal across all brands).
+# Zero effect on monotone curve drifts or turn-ins (0-1 reversals -> 0.0); releases completely above
+# 24-34 cm off-center so painted-line anti-encroachment authority stays 100% intact.
+CURVE_WEAVE_MIN_SPEED = 12.0
+CURVE_WEAVE_MAX_BASE_DC = 0.0045
+CURVE_WEAVE_MAX_BASE_INST = 0.0060
+CURVE_WEAVE_DC_TAU_S = 2.5
+CURVE_WEAVE_ERR_THRESH_M = 0.065
+CURVE_WEAVE_MIN_SPACING_S = 0.55
+CURVE_WEAVE_WINDOW_S = 10.0
+CURVE_WEAVE_MAX_ATTEN = 0.35
+CURVE_WEAVE_ATTACK_TAU_S = 0.45
+CURVE_WEAVE_DECAY_TAU_S = 3.0
+
 # Curvature-invariant closing-velocity (PD) damping: stops Lane Centering from continuing to
 # push across center once the vehicle is already angled back toward the lane centerline.
 CLOSING_SLOPE_DEADBAND = 0.0015
@@ -651,6 +665,12 @@ class LaneCenteringController:
     self._pingpong_single_s = 0.0
     self._pingpong_last_track_side: int | None = None
     self._pingpong_intensity = 0.0
+    self._curve_pp_dc: float | None = None
+    self._curve_pp_side = 0
+    self._curve_pp_last_flip_t = -1e9
+    self._curve_pp_reversals: deque[float] = deque(maxlen=16)
+    self._curve_pp_off_s = 0.0
+    self._curve_pp_intensity = 0.0
     self._edge_side: int | None = None
     self._edge_spacing = 0.0
     self._edge_last_dist: float | None = None
@@ -756,6 +776,12 @@ class LaneCenteringController:
     self._pingpong_single_s = 0.0
     self._pingpong_last_track_side = None
     self._pingpong_intensity = 0.0
+    self._curve_pp_dc = None
+    self._curve_pp_side = 0
+    self._curve_pp_last_flip_t = -1e9
+    self._curve_pp_reversals.clear()
+    self._curve_pp_off_s = 0.0
+    self._curve_pp_intensity = 0.0
     self._edge_travel = 0.0
     self._saved_dropout_trim = 0.0
     self._saved_dropout_at = -1e9
@@ -977,6 +1003,52 @@ class LaneCenteringController:
       self._pingpong_intensity = 0.0
     return self._pingpong_intensity
 
+  def _update_curve_weave_intensity(self, position_error: float, speed: float, base: float, dt: float) -> float:
+    """Track sustained multi-reversal AC lateral weaving around a steady curve offset."""
+    abs_base_dc = abs(self._pingpong_base_dc) if self._pingpong_base_dc is not None else abs(base)
+    on_curve = (
+      speed >= CURVE_WEAVE_MIN_SPEED
+      and PINGPONG_CLEAR_CURV < abs_base_dc <= CURVE_WEAVE_MAX_BASE_DC
+      and abs(base) <= CURVE_WEAVE_MAX_BASE_INST
+    )
+    if not on_curve:
+      self._curve_pp_intensity *= math.exp(-dt / 0.5)
+      if self._curve_pp_intensity < 1e-4:
+        self._curve_pp_intensity = 0.0
+      self._curve_pp_off_s += dt
+      if self._curve_pp_off_s >= 0.60:
+        self._curve_pp_dc = None
+        self._curve_pp_side = 0
+        self._curve_pp_reversals.clear()
+      return self._curve_pp_intensity
+    self._curve_pp_off_s = 0.0
+    if self._curve_pp_dc is None:
+      self._curve_pp_dc = position_error
+    else:
+      alpha_dc = dt / (CURVE_WEAVE_DC_TAU_S + dt)
+      self._curve_pp_dc += alpha_dc * (position_error - self._curve_pp_dc)
+    ac_err = position_error - self._curve_pp_dc
+    if abs(ac_err) >= CURVE_WEAVE_ERR_THRESH_M:
+      side = 1 if ac_err > 0.0 else -1
+      if (self._curve_pp_side != 0 and side != self._curve_pp_side
+          and (self._position_clock - self._curve_pp_last_flip_t) >= CURVE_WEAVE_MIN_SPACING_S):
+        self._curve_pp_reversals.append(self._position_clock)
+        self._curve_pp_last_flip_t = self._position_clock
+        self._curve_pp_side = side
+      elif self._curve_pp_side == 0:
+        self._curve_pp_side = side
+        self._curve_pp_last_flip_t = self._position_clock
+    while self._curve_pp_reversals and (self._position_clock - self._curve_pp_reversals[0]) > CURVE_WEAVE_WINDOW_S:
+      self._curve_pp_reversals.popleft()
+    n_rev = len(self._curve_pp_reversals)
+    desired = 1.0 if n_rev >= 3 else (0.50 if n_rev == 2 else 0.0)
+    tau = CURVE_WEAVE_ATTACK_TAU_S if desired > self._curve_pp_intensity else CURVE_WEAVE_DECAY_TAU_S
+    alpha = 1.0 - math.exp(-dt / max(tau, 1e-3))
+    self._curve_pp_intensity += alpha * (desired - self._curve_pp_intensity)
+    if self._curve_pp_intensity < 1e-4 and desired == 0.0:
+      self._curve_pp_intensity = 0.0
+    return self._curve_pp_intensity
+
   def _remember_command(self, curvature: float) -> None:
     source = self._clearance_observation
     base = source.base_curvature if source is not None else curvature
@@ -1049,6 +1121,11 @@ class LaneCenteringController:
     self._pingpong_curve_s = 0.0
     self._pingpong_last_track_side = None
     self._pingpong_intensity = 0.0
+    self._curve_pp_dc = None
+    self._curve_pp_side = 0
+    self._curve_pp_reversals.clear()
+    self._curve_pp_off_s = 0.0
+    self._curve_pp_intensity = 0.0
     self._clear_disturbance()
     fade_tau = (DROPOUT_RELEASE_TAU if (reason == "unqualified_model" and intersection_dropout and self._saved_dropout_trim != 0.0)
                 else RELEASE_TAU)
@@ -1204,6 +1281,11 @@ class LaneCenteringController:
           self._pingpong_reversals.clear()
           self._pingpong_single_s = 0.0
           self._pingpong_intensity = 0.0
+          self._curve_pp_dc = None
+          self._curve_pp_side = 0
+          self._curve_pp_reversals.clear()
+          self._curve_pp_off_s = 0.0
+          self._curve_pp_intensity = 0.0
           curb_allowed = _limit_curb_push(observation.model, base, edge_target, speed, None, _paths=paths, _edge_paths=edge_paths)
           curb_limited = curb_allowed != edge_target and edge_target != 0.0
           edge_target = curb_allowed
@@ -1435,6 +1517,7 @@ class LaneCenteringController:
           self._pingpong_last_track_side = self._tracker.side
           self._pingpong_single_s = 0.0 if self._tracker.side is None else (self._pingpong_single_s + dt)
           hunt = self._update_pingpong_intensity(position_error, speed, base, dt)
+          curve_hunt = self._update_curve_weave_intensity(position_error, speed, base, dt)
           track_err_limit = (POSITION_TRACKING_ERROR +
                              (POSITION_TRACKING_ERROR_HWY - POSITION_TRACKING_ERROR) *
                              clip_scalar((speed - 22.0) / 8.0, 0.0, 1.0))
@@ -1464,6 +1547,11 @@ class LaneCenteringController:
             # while the vehicle's DC average remains displaced outside the deadband on the same side.
             if not (abs(self._pingpong_dc) > CENTER_ERROR_DEADBAND and self._position_trim * self._pingpong_dc > 0.0):
               self._position_trim *= math.exp(-dt * PINGPONG_TRIM_BLEED_RATE * hunt)
+          elif curve_hunt > 0.0:
+            # Softly damp AC curve weaving while centered (< 24..34 cm), keeping steady DC _position_trim
+            # and full painted-line anti-encroachment authority intact near lane boundaries (Route 38).
+            cw_mask = clip_scalar((0.34 - abs(position_error)) / 0.10, 0.0, 1.0)
+            target *= 1.0 - CURVE_WEAVE_MAX_ATTEN * curve_hunt * cw_mask
           target = clip_scalar(target + self._position_trim / speed / speed, -corr_ceiling, corr_ceiling)
           closing_release = (
             remaining_frac < CLOSING_RELEASE_FRAC

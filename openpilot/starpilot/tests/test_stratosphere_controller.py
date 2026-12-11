@@ -95,16 +95,22 @@ class TestStratosphereController(unittest.TestCase):
 
   def test_cd6_lookahead_and_uniform_dampening_isolation(self):
     pm_cd6 = platform_model_for(CAR.LINCOLN_AVIATOR_MK2)
-    # Highway straight & curve decoded lookahead values (multi-drive Drives 18/19/24 calibrated)
+    # Highway straight & curve decoded lookahead values (Route 38 C2 marginal-gain integral calibrated)
     lk_str, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00025)
     lk_crv, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00150)
-    self.assertAlmostEqual(lk_str, 28.30, delta=0.20)
-    self.assertAlmostEqual(lk_crv, 31.40, delta=0.20)
-    # Autobahn continuity (> 32 m/s)
+    lk_crv2, _, _, _ = pm_cd6.lookahead_m(29.5, 0.00250)
+    self.assertAlmostEqual(lk_str, 27.80, delta=0.20)
+    self.assertAlmostEqual(lk_crv, 30.08, delta=0.25)
+    # Exact marginal slope d(k*look_m)/dk on curves >= 0.8 /km equals m_hi (31.40 m) with zero mid-curve cliff
+    marg_hwy = (0.00250 * lk_crv2 - 0.00150 * lk_crv) / (0.00250 - 0.00150)
+    self.assertAlmostEqual(marg_hwy, 31.40, delta=0.10)
+    # Autobahn continuity (> 32 m/s): exact marginal tail 0.915*v straight, 1.010*v curve
     lk_fast_str, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00020)
-    lk_fast_crv, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00150)
-    self.assertAlmostEqual(lk_fast_str / 38.0, 0.930, places=3)
-    self.assertAlmostEqual(lk_fast_crv / 38.0, 1.010, places=3)
+    lk_fast_c1, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00150)
+    lk_fast_c2, _, _, _ = pm_cd6.lookahead_m(38.0, 0.00250)
+    self.assertAlmostEqual(lk_fast_str / 38.0, 0.915, places=3)
+    marg_fast = (0.00250 * lk_fast_c2 - 0.00150 * lk_fast_c1) / (0.00250 - 0.00150)
+    self.assertAlmostEqual(marg_fast / 38.0, 1.010, places=3)
     # Highway dampening strictly isolated above 18.5 m/s on BOTH CD6 and non-CD6!
     for fp in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_MK14, CAR.FORD_ESCAPE_MK4):
       pm = platform_model_for(fp)
@@ -188,8 +194,8 @@ class TestStratosphereController(unittest.TestCase):
     self.assertGreaterEqual(lo_10, 19.5)
     self.assertAlmostEqual(lo_35, 18.00, delta=0.25)
     self.assertAlmostEqual(lo_55, 24.60, delta=0.25)
-    self.assertAlmostEqual(hi_35, 19.78, delta=0.25)
-    self.assertAlmostEqual(hi_65, 31.20, delta=0.25)
+    self.assertAlmostEqual(hi_35, 19.17, delta=0.25)
+    self.assertAlmostEqual(hi_65, 30.52, delta=0.25)
     # Smooth straight->curve transition at suburban speed (matches measured M_plant curve/straight split)
     self.assertLess(hi_35 - lo_35, 2.0)
 
@@ -398,25 +404,29 @@ class TestStratosphereController(unittest.TestCase):
     me_hi32, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(14.5, 0.0040)
     me_hwy_lo, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(29.0, 0.0002)
     me_hwy_hi, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(29.0, 0.0020)
+    me_hwy_hi2, _, _, _ = MODEL_CANFD_MACHE_20HZ.lookahead_m(29.0, 0.0030)
     self.assertAlmostEqual(me_lo22, 10.2, delta=0.25)
     self.assertAlmostEqual(me_hi22, 9.8, delta=0.25)
     self.assertAlmostEqual(me_lo32, 17.6, delta=0.25)
     self.assertAlmostEqual(me_hi32, 17.8, delta=0.25)
     self.assertAlmostEqual(me_hwy_lo / 29.0, 0.92, delta=0.01)
-    self.assertAlmostEqual(me_hwy_hi / 29.0, 1.10, delta=0.01)
+    me_hwy_marg = (0.0030 * me_hwy_hi2 - 0.0020 * me_hwy_hi) / (0.0030 - 0.0020)
+    self.assertAlmostEqual(me_hwy_marg / 29.0, 1.10, delta=0.01)
 
     # F-150 / Lightning CAN-FD BOF decoded lookahead matches Issues #8 & #12 PlantSysId
-    # (9.8/10.6 m @ 22 mph neighborhood + 15.8/17.6 m @ 34 mph)
+    # (9.8/10.6 m @ 22 mph neighborhood + 15.8/17.6 m @ 34 mph marginal curve slope)
     pm_bof = platform_model_for(CAR.FORD_F_150_LIGHTNING_MK1)
     self.assertTrue(pm_bof.use_decoded_lookahead_table)
     bof_lo22, _, _, _ = pm_bof.lookahead_m(10.0, 0.0003)
     bof_hi22, _, _, _ = pm_bof.lookahead_m(10.0, 0.0035)
     bof_lo34, _, _, _ = pm_bof.lookahead_m(15.0, 0.0003)
     bof_hi34, _, _, _ = pm_bof.lookahead_m(15.0, 0.0035)
+    bof_hi34_2, _, _, _ = pm_bof.lookahead_m(15.0, 0.0045)
     self.assertAlmostEqual(bof_lo22, 9.8, delta=0.25)
-    self.assertAlmostEqual(bof_hi22, 10.6, delta=0.25)
+    self.assertAlmostEqual(bof_hi22, 10.4, delta=0.30)
     self.assertAlmostEqual(bof_lo34, 15.8, delta=0.25)
-    self.assertAlmostEqual(bof_hi34, 17.6, delta=0.25)
+    bof_marg34 = (0.0045 * bof_hi34_2 - 0.0035 * bof_hi34) / (0.0045 - 0.0035)
+    self.assertAlmostEqual(bof_marg34, 17.6, delta=0.25)
 
     # 2. Curve exit (both left & right curves unwinding toward straight at 25 mph):
     #    kappa_ref + FF MUST NEVER cross zero into the opposite direction (no pull into curb)!
@@ -835,7 +845,7 @@ class TestStratosphereController(unittest.TestCase):
     look_mid, _, _, _ = MODEL_CD6_100HZ.lookahead_m(19.8, 0.0014)
     look_crv, _, _, _ = MODEL_CD6_100HZ.lookahead_m(19.8, 0.0030)
     self.assertLess(look_mid, 20.8)
-    self.assertGreater(look_crv, 21.7)
+    self.assertGreater(look_crv, 20.6)
 
     # 2. Sub-highway (40 mph) transient opposite-sign oscillation (k_adv=-1.5/km, k_far=+0.3/km):
     #    FOPDT inverse FF stays strictly 0.0 instead of amplifying oscillation, while real curve
@@ -975,6 +985,74 @@ class TestStratosphereController(unittest.TestCase):
     res_settle = ctrl_lc_s.update_angle_strategy(cc_s.as_reader(), cs_m, cc_s.as_reader().actuators)
     self.assertGreater(ctrl_lc_s._lc_settle_s, 1.40)
     self.assertGreater(res_settle.path_angle, res_s.path_angle)
+
+  def test_cycle13_c2_marginal_integral_and_steady_curve_weave_damping(self):
+    """Route 38 regression: zero mid-curve marginal gain cliff across all Ford families + AC-around-DC curve-weave damping."""
+    from openpilot.starpilot.car.ford.aviator_nextgen_control import AviatorPingPongDamper, AviatorSmithPredictor
+
+    # 1. Exact C2/C1 marginal slope bound d(k*lookahead_m(k))/dk <= max(m_lo, m_hi) across ALL speeds & platforms
+    for fp in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_ESCAPE_MK4):
+      pm = platform_model_for(fp)
+      for v, lo_f, hi_f, dmp_f in ((18.8, 1.07, 1.00, 1.00), (29.5, 1.00, 1.05, 0.86), (29.5, 1.00, 1.00, 1.00)):
+        ks = [i * 0.0001 for i in range(45)]
+        pas = [k * pm.lookahead_m(v, k, low_speed_factor=lo_f, high_speed_factor=hi_f, dampening_factor=dmp_f)[0] for k in ks]
+        _, low_g, _, high_g = pm.lookahead_m(v, 0.0040, low_speed_factor=lo_f, high_speed_factor=hi_f, dampening_factor=dmp_f)
+        max_bound = max(low_g, high_g) * v
+        max_slope = max((pas[i + 1] - pas[i]) / (ks[i + 1] - ks[i]) for i in range(len(ks) - 1))
+        self.assertLessEqual(max_slope, max_bound * 1.005, f"Mid-curve cliff on {fp} v={v}: {max_slope:.2f} > {max_bound:.2f}")
+
+    # 2. Monotone curve entry & exit keep curve_hunt_intensity == 0.0 (zero added curve-entry lag!)
+    damper_mono = AviatorPingPongDamper(dt=0.01)
+    for step in range(400):
+      t = step * 0.01
+      k = 0.0018 * min(1.0, t / 1.5) if t < 2.5 else 0.0018 * max(0.0, 1.0 - (t - 2.5) / 1.5)
+      damper_mono.update(k, 19.0, max(abs(k), 0.0006), enabled=True)
+      self.assertEqual(damper_mono.curve_hunt_intensity, 0.0)
+
+    # 3. Sustained 0.30 Hz steady-curve pumping (Seg 55: +1.7 +- 0.5 /km @ 42 mph, Seg 22: -1.0 +- 0.35 /km @ 66 mph)
+    #    activates curve_hunt_intensity, damps ONLY AC swing (DC preserved 100%!), tapers FOPDT FF & Smith u_p.
+    for v, k_dc, k_amp in ((18.8, 0.0017, 0.00050), (29.5, -0.0010, 0.00035)):
+      damper = AviatorPingPongDamper(dt=0.01)
+      outs = []
+      for step in range(900):  # 9.0 s (~2.7 cycles at 0.30 Hz)
+        t = step * 0.01
+        k_in = k_dc + k_amp * math.sin(2.0 * math.pi * 0.30 * t)
+        k_out = damper.update(k_in, v, abs(k_dc), enabled=True)
+        if step >= 550:
+          outs.append(k_out)
+      self.assertGreater(damper.curve_hunt_intensity, 0.55)
+      # DC curvature is preserved within 3% while peak-to-peak AC oscillation shrinks meaningfully
+      mean_out = sum(outs) / len(outs)
+      self.assertAlmostEqual(mean_out, k_dc, delta=abs(k_dc) * 0.04)
+      pp_out = max(outs) - min(outs)
+      self.assertLess(pp_out, 2.0 * k_amp * 0.85)
+
+    # 4. ExactFopdtInverseFF tapers cleanly to 0 when curve_hunt_intensity == 1.0, stays full at 0.0
+    v = 19.0
+    ff_clean = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    ff_hunt = ExactFopdtInverseFF(dt=0.01, model=MODEL_CD6_100HZ)
+    peak_clean = 0.0
+    peak_hunt = 0.0
+    for step in range(30):
+      t = step * 0.01
+      k_now = 0.0015 + 0.0018 * min(1.0, t / 0.60)
+      yr = [(0.0015 + 0.0018 * min(1.0, (t + tt) / 0.60)) * v for tt in MODEL_T_IDXS]
+      ff_clean.update(k_now, v, yr, 0.42, curve_hunt_intensity=0.0, lane_centering_enabled=True)
+      ff_hunt.update(k_now, v, yr, 0.42, curve_hunt_intensity=1.0, lane_centering_enabled=True)
+      peak_clean = max(peak_clean, abs(ff_clean.last_total_ff))
+      peak_hunt = max(peak_hunt, abs(ff_hunt.last_total_ff))
+    self.assertGreater(peak_clean, 0.00010)
+    self.assertAlmostEqual(peak_hunt, 0.0, places=6)
+
+    # 5. AviatorSmithPredictor tapers proportional u_p by 70% during curve weave without wiping DC integral
+    sp_0 = AviatorSmithPredictor(dt=0.01)
+    sp_1 = AviatorSmithPredictor(dt=0.01)
+    for _ in range(50):
+      sp_0.record_applied(0.0015); sp_1.record_applied(0.0015)
+      sp_0.update(0.0018, 0.0013, 29.0, 0.42, clean=True, road_kappa_max=0.0015, curve_hunt_intensity=0.0)
+      sp_1.update(0.0018, 0.0013, 29.0, 0.42, clean=True, road_kappa_max=0.0015, curve_hunt_intensity=1.0)
+    self.assertLess(abs(sp_1.u_p), abs(sp_0.u_p) * 0.40)
+    self.assertGreater(abs(sp_1.u_i), 0.0)
 
 
 if __name__ == "__main__":

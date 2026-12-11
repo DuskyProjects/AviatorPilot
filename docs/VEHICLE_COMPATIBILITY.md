@@ -1,6 +1,6 @@
 # Vehicle Compatibility
 
-AviatorPilot supports every vehicle supported by **StarPilot `7.0.3`** (`openpilot 0.11.3`), and adds dedicated steering, braking, and EPS-protection upgrades for Ford, Lincoln, and select GM trucks.
+AviatorPilot supports every vehicle supported by **StarPilot `7.1.0`** (`openpilot 0.11.3`, `AGNOS 20.8.3`), and adds dedicated steering, braking, and EPS-protection upgrades for Ford, Lincoln, and select GM trucks.
 
 This page is deliberately honest about **what has been road-calibrated from real driving logs** versus **what runs a safe baseline ready to calibrate via Give Feedback**.
 
@@ -8,15 +8,15 @@ This page is deliberately honest about **what has been road-calibrated from real
 
 ## Ford & Lincoln Platforms (16 Models)
 
-All 15 angle-steering Ford & Lincoln platforms run AviatorPilot's unified **Stratosphere Controller** strictly inside factory Panda safety limits. Every angle model receives universal silent-attenuation recovery, manual-turn release hold, platform-aligned live Auto-Tune, yaw-sensor auto-zeroing, and `PlantSysId v2` calibration logging in **Give Feedback**.
+All 15 angle-steering Ford & Lincoln platforms run AviatorPilot's unified **Stratosphere Controller** strictly inside factory Panda safety limits. Every angle model receives exact `C²` marginal-gain integral lookahead (zero mid-curve gain cliffs), AC-around-DC steady-curve weave damping, `C¹` S-curve turn-in filtering, universal silent-attenuation recovery, manual-turn release hold, platform-aligned live Auto-Tune, yaw-sensor auto-zeroing, and `PlantSysId v2` calibration logging in **Give Feedback**.
 
 | Vehicle | Years | Bus / Rate | Calibration Status | Key Features |
 | --- | --- | --- | --- | --- |
-| **Lincoln Aviator MK2** | 2020–24 | Classic CAN · **`100 Hz`** | **Road-Calibrated** *(primary dev vehicle)* | `100 Hz` steering, pinion yaw sensor, straightaway rack-pole cancellation, `+80 ms` sub-highway straight delay, 10-speed gas launch polish, Nexteer T3T6 EPS health guard. |
-| **Ford Explorer MK6** | 2020–24 | Classic CAN · **`100 Hz`** | **Road-Calibrated** *(shared CD6 hardware)* | Same CD6 `100 Hz` steering, pinion yaw sensor, straightaway rack-pole cancellation, 10-speed gas launch polish, Nexteer T3T6 EPS health guard. |
-| **Ford Mustang Mach-E** | 2021–24 | CAN-FD · `20 Hz` | **Road-Calibrated** *(Issues #2, #9, #10)* | Measured lookahead table (`77.4%` gentle & `120.1%` sharp -> `~100%`), curve-exit opposite-pull guard, full EV takeoff power preserved, optional BlueCruise cluster UI. |
-| **Ford F-150 Lightning** | 2022–23 | CAN-FD · `20 Hz` | **Road-Calibrated** *(Issues #7, #8, #12)* | Measured `160/60 ms` rack model, `0.08 s` initial delay (`0.28 s` lagd start), `22–34 mph` neighborhood lookahead curve, Nexteer EPS guard, full EV takeoff power, optional BlueCruise cluster UI. |
-| **Ford F-150 MK14** | 2021–23 | CAN-FD · `20 Hz` | **Shared CAN-FD BOF Calibration** | Shares Lightning's calibrated CAN-FD BOF steering model & `0.08 s` initial delay, Nexteer EPS guard, 10-speed gas launch polish, optional BlueCruise cluster UI. |
+| **Lincoln Aviator MK2** | 2020–24 | Classic CAN · **`100 Hz`** | **Road-Calibrated** *(primary dev vehicle)* | `100 Hz` steering, `C²` integral lookahead + AC curve-weave damping, soft-knee 20 Hz step rounder, pinion yaw sensor, straightaway rack-pole cancellation, `+80 ms` sub-highway straight delay, 10R60 launch/shift-lift polish, Nexteer T3T6 EPS health guard. |
+| **Ford Explorer MK6** | 2020–24 | Classic CAN · **`100 Hz`** | **Road-Calibrated** *(shared CD6 hardware)* | Same CD6 `100 Hz` steering, `C²` integral lookahead + curve-weave damping, pinion yaw sensor, straightaway rack-pole cancellation, 10-speed gas launch/shift-lift polish, Nexteer T3T6 EPS health guard. |
+| **Ford Mustang Mach-E** | 2021–24 | CAN-FD · `20 Hz` | **Road-Calibrated** *(Issues #2, #9, #10, #17, #19, #20)* | Full-speed `PlantSysId` lookahead table (`10–32 m/s`, `0.10 s` delay), `C²` cliff-free integral, Ford EV `200 ms` ABS transient debounce, hysteresis EV turn-coast feather-out, full EV takeoff power preserved, optional BlueCruise cluster UI. |
+| **Ford F-150 Lightning** | 2022–23 | CAN-FD · `20 Hz` | **Road-Calibrated** *(Issues #7, #8, #12, #13, #16, #18, #21)* | Measured `160/60 ms` rack model, `0.08 s` initial delay, `C²` cliff-free `22–34 mph` neighborhood lookahead, Ford EV `200 ms` ABS transient debounce, crisp alpha-long set-speed convergence, Nexteer EPS guard, full EV takeoff power, optional BlueCruise cluster UI. |
+| **Ford F-150 MK14** | 2021–23 | CAN-FD · `20 Hz` | **Shared CAN-FD BOF Calibration** | Shares Lightning's calibrated CAN-FD BOF `C²` steering model & `0.08 s` initial delay, Nexteer EPS guard, 10R80 gas launch/shift-lift polish, optional BlueCruise cluster UI. |
 | **Ford Expedition MK4** | 2022–24 | CAN-FD · `20 Hz` | **Baseline + Ready to Calibrate** | Uses CAN-FD BOF controller & Nexteer EPS guard; 10-speed gas launch polish; submit one Give Feedback report to verify exact wheelbase/lookahead fit. |
 | **Lincoln Navigator MK4** | 2022–23 | CAN-FD · `20 Hz` | **Baseline + Ready to Calibrate** | Uses CAN-FD BOF controller & Nexteer EPS guard; 10-speed gas launch polish; submit one Give Feedback report to fine-tune. |
 | **Ford Ranger MK2** | 2024 | CAN-FD · `20 Hz` | **Baseline + Ready to Calibrate** | Uses CAN-FD BOF controller & Nexteer EPS guard; optional BlueCruise cluster UI; submit one Give Feedback report to fine-tune. |
@@ -48,8 +48,8 @@ All 15 angle-steering Ford & Lincoln platforms run AviatorPilot's unified **Stra
 
 Every non-Ford vehicle keeps its upstream openpilot / StarPilot steering controller and safety rules intact, while gaining AviatorPilot's shared daily-driver upgrades:
 
-- **Lane Centering:** Closing-velocity anti-weave damping, narrow-lane centering (`2.15–2.60 m`), unmarked-road side hold (LHD & RHD), curb-safe curve protection, and gentle strength auto-tuning (capped at `115%`).
-- **Longitudinal & Curve Speed:** Factory 1–2–3 ACC follow bars, smooth everyday coasting/braking with full urgent stopping power, clean `0.0 mph` red-light/stop-sign finishes, calm manual-turn acceleration taper, mount-tilt-immune symmetric curve slowdowns, and rough-road comfort gating.
-- **Safety & Comfort:** Uncommanded turn blocking at intersections, natural road-camera brightness, offroad dashcam encoding, faster `comma four` model execution, and one-tap privacy-scrubbed **Give Feedback**.
+- **Lane Centering & Auto Lane Change:** Straightaway AND steady-curve AC weave damping, closing-velocity damping, exit-ramp gore anchoring, narrow-lane centering (`2.15–2.60 m`), unmarked-road side hold (LHD & RHD), curb-safe curve protection, gentle strength auto-tuning (capped at `115%`), and city-aware Auto Lane Change (`4-lane` dashed-line + road-edge fallback + 1-tick flicker smoothing + AOL-ready defaults).
+- **Longitudinal & Curve Speed:** Factory 1–2–3 ACC follow bars, smooth everyday coasting/braking with early E2E full-stop preview and full urgent stopping power, smooth walking-pace `EnhancedStop` finishes (`-1.25 m/s²` crawl floor, zero standstill queue brake pumping), calm manual-turn & corner-exit acceleration taper, realistic speed-limit-aware symmetric curve slowdowns (`25 mph` neighborhood bends never over-slowed), and rough-road comfort gating.
+- **Safety & Comfort:** Direction-specific uncommanded-turn & unblinkered-swerve blocking (active down to `3.4 mph`), AGNOS `20.8.3` parity with custom winged AviatorPilot boot logo, natural road-camera brightness, offroad dashcam encoding, GPU camera transforms, and one-tap privacy-scrubbed **Give Feedback**.
 
 For the full list of upstream openpilot vehicle ports and hardware requirements, see [opendbc_repo/docs/CARS.md](../opendbc_repo/docs/CARS.md).

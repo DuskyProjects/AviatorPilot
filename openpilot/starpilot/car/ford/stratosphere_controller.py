@@ -105,14 +105,14 @@ _EPS_HW_VEL_4NM = (20.0, 20.0, 20.0, 10.0, 5.0, 5.0)
 #   40-47 mph: 19.5 m straight / 21.3 m curve
 #   65-72 mph: 28.0-29.8 m straight / 30.8-32.4 m curve
 _CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 15.0, 17.5, 20.0, 24.5, 29.0, 32.0)
-_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 19.6, 18.6, 18.0, 18.0, 19.8, 24.6, 28.0, 29.8)
-_CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.5, 20.6, 19.8, 19.7, 22.0, 26.3, 31.2, 32.4)
+_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.0, 19.6, 18.6, 18.0, 18.0, 19.8, 24.6, 27.5, 29.3)
+_CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 20.5, 20.5, 20.4, 19.8, 19.8, 21.6, 26.2, 31.2, 32.4)
 _CD6_LOOKAHEAD_V_MAX = 32.0
-_CD6_LOOKAHEAD_LO_T_S = 0.93
+_CD6_LOOKAHEAD_LO_T_S = 0.915
 _CD6_LOOKAHEAD_HI_T_S = 1.01
 _CD6_CURV_SPEED_BP = (20.0, 25.0)
-_CD6_CURV_LO_VALS = (0.00080, 0.00040)
-_CD6_CURV_HI_VALS = (0.00220, 0.00090)
+_CD6_CURV_LO_VALS = (0.00050, 0.00030)
+_CD6_CURV_HI_VALS = (0.00160, 0.00080)
 # Smooth symmetric filter on |kappa| feeding lookahead_m(): avoids cycle-to-cycle knee chatter
 # without latching elevated curve gain M_hi across straightaway zero-crossings (Route 2a fix).
 _LOOK_KAPPA_TAU_S = 0.20
@@ -283,28 +283,24 @@ class FordPlatformModel:
       m_hi_base = ((hi_t_s * v_ego) if v_ego > v_max else _interp_1d(v_ego, v_bp, hi_m_tbl))
       curv_lo = _interp_1d(v_ego, _CD6_CURV_SPEED_BP, _CD6_CURV_LO_VALS)
       curv_hi = _interp_1d(v_ego, _CD6_CURV_SPEED_BP, _CD6_CURV_HI_VALS)
-      k_frac = _clip((abs_kappa - curv_lo) / (curv_hi - curv_lo), 0.0, 1.0)
-      k_smooth = k_frac * k_frac * (3.0 - 2.0 * k_frac)
-      m_phys = m_lo_base + k_smooth * (m_hi_base - m_lo_base)
-      # Decouple straightaway on-center dampening from the physical curve lookahead table via
-      # an exact C1 integral of marginal gain g(k): damp_scale for |k| <= 0.25 /km, ramping
-      # monotonically to 1.0 across 0.25 -> 0.95 /km. Because d(k * eff_damp)/dk == g(k) <= 1.0,
-      # low dampening (e.g. 0.86x, Issue #14) NEVER creates a mid-curve incremental gain spike!
-      k_d0 = 0.00025
-      k_d1 = 0.00095
-      if abs_kappa <= k_d0 or abs(damp_scale - 1.0) <= 1e-9:
-        eff_damp = damp_scale
-      elif abs_kappa < k_d1:
-        dk = abs_kappa - k_d0
-        eff_k = damp_scale * abs_kappa + 0.5 * (1.0 - damp_scale) * (dk * dk) / (k_d1 - k_d0)
-        eff_damp = eff_k / abs_kappa
-      else:
-        eff_k = abs_kappa - 0.5 * (1.0 - damp_scale) * (k_d0 + k_d1)
-        eff_damp = eff_k / abs_kappa
-      eff_hi = 1.0 + k_smooth * (hi_scale - 1.0)
-      look_m = m_phys * eff_damp * eff_hi
+      # Exact C2-smooth integral of marginal lookahead M_marg(u):
+      #   M_marg(u) = m_lo for u <= curv_lo, smoothstep(3t^2-2t^3) to m_hi across [curv_lo, curv_hi],
+      #   and m_hi for u >= curv_hi. Integrating Phi(k) = integral_0^k M_marg(u) du and returning
+      #   look_m = Phi(k) / k mathematically guarantees d(k * look_m)/dk == M_marg(k) strictly inside
+      #   [min(m_lo, m_hi), max(m_lo, m_hi)] everywhere — eliminating the +24-34% multiplicative
+      #   product-rule gain cliff (k * dM/dk) that pumped steady-curve oscillations (Route 38).
       m_lo = m_lo_base * damp_scale
       m_hi = m_hi_base * hi_scale
+      if abs_kappa <= curv_lo or abs_kappa <= 1e-9:
+        look_m = m_lo
+      elif abs_kappa < curv_hi:
+        dk = curv_hi - curv_lo
+        t = (abs_kappa - curv_lo) / dk
+        phi = m_lo * abs_kappa + (m_hi - m_lo) * dk * 0.5 * t * t * t * (2.0 - t)
+        look_m = phi / abs_kappa
+      else:
+        phi = m_lo * curv_lo + 0.5 * (m_lo + m_hi) * (curv_hi - curv_lo) + m_hi * (abs_kappa - curv_hi)
+        look_m = phi / abs_kappa
       inv_v = (1.0 / v_ego) if v_ego > 0.5 else 1.0
       return look_m, m_lo * inv_v, m_lo * inv_v, m_hi * inv_v
 
@@ -316,14 +312,28 @@ class FordPlatformModel:
     k_lo = _interp_1d(v_ego, _GAIN_SPEED_BP, _STD_LOW_CURV_BP)
     k_mid = _interp_1d(v_ego, _GAIN_SPEED_BP, _STD_MID_CURV_BP)
     k_hi = _interp_1d(v_ego, _GAIN_SPEED_BP, _STD_HIGH_CURV_BP)
-    if abs_kappa <= k_lo:
+    # Exact C1 integral of piecewise-linear marginal gain g(u) across [0, k_lo, k_mid, k_hi]
+    # so non-decoded C2/CD4 Fords also have zero mid-curve incremental gain cliffs.
+    if abs_kappa <= k_lo or abs_kappa <= 1e-9:
       cf = low_gain
     elif abs_kappa <= k_mid:
-      cf = low_gain + (mid_gain - low_gain) * ((abs_kappa - k_lo) / (k_mid - k_lo))
+      du = abs_kappa - k_lo
+      g_at = low_gain + (mid_gain - low_gain) * (du / (k_mid - k_lo))
+      phi_g = low_gain * k_lo + 0.5 * (low_gain + g_at) * du
+      cf = phi_g / abs_kappa
     elif abs_kappa < k_hi:
-      cf = mid_gain + (high_gain - mid_gain) * ((abs_kappa - k_mid) / (k_hi - k_mid))
+      du = abs_kappa - k_mid
+      g_at = mid_gain + (high_gain - mid_gain) * (du / (k_hi - k_mid))
+      phi_g = low_gain * k_lo + 0.5 * (low_gain + mid_gain) * (k_mid - k_lo) + 0.5 * (mid_gain + g_at) * du
+      cf = phi_g / abs_kappa
     else:
-      cf = high_gain
+      phi_g = (
+        low_gain * k_lo
+        + 0.5 * (low_gain + mid_gain) * (k_mid - k_lo)
+        + 0.5 * (mid_gain + high_gain) * (k_hi - k_mid)
+        + high_gain * (abs_kappa - k_hi)
+      )
+      cf = phi_g / abs_kappa
     return cf * v_ego, low_gain, mid_gain, high_gain
 
 
@@ -567,6 +577,7 @@ class ExactFopdtInverseFF:
     *,
     bypass: bool = False,
     hunt_intensity: float = 0.0,
+    curve_hunt_intensity: float = 0.0,
     lane_centering_enabled: bool = False,
     ff_scale: float = 1.0,
     inward_ff_scale: float = 1.0,
@@ -710,6 +721,11 @@ class ExactFopdtInverseFF:
         elif k_now > 0.0 and (kappa_ref + raw_ff) < 0.0:
           raw_ff = min(0.0, -kappa_ref)
       scale_ff = _clip(float(ff_scale), 0.0, 1.0) if math.isfinite(ff_scale) else 1.0
+      # During active steady-curve pumping (Route 38 Seg 22/32/55/58), taper derivative FF to 0
+      # so it stops pumping energy into 0.25-0.40 Hz limit cycles (monotone entries stay 1.0).
+      ch = _clip(float(curve_hunt_intensity), 0.0, 1.0) if math.isfinite(curve_hunt_intensity) else 0.0
+      if not lane_change and ch > 0.0:
+        scale_ff *= (1.0 - ch)
       # Taper ONLY inward/growing FF near EPS limits while keeping unwinding FF (straightening out of a
       # curve or settling a curved lane change) active so CD6 never suffers 0.36 s unwind lag/overshoot.
       in_scale = _clip(float(inward_ff_scale), 0.0, 1.0) if math.isfinite(inward_ff_scale) else 1.0
@@ -891,6 +907,7 @@ class StratosphereController:
     self.last_fopdt_ff: float = 0.0
     self.last_smith_trim: float = 0.0
     self.last_hunt_intensity: float = 0.0
+    self.last_curve_hunt_intensity: float = 0.0
 
   def reset_control_state(self, measured: float = 0.0) -> None:
     self.damper.reset()
@@ -899,6 +916,7 @@ class StratosphereController:
     self.last_fopdt_ff = 0.0
     self.last_smith_trim = 0.0
     self.last_hunt_intensity = 0.0
+    self.last_curve_hunt_intensity = 0.0
     self._post_override_fade_s = 0.0
     self._lc_settle_s = 0.0
     self._autotune_accum_dt = 0.0
@@ -1145,13 +1163,16 @@ class StratosphereController:
     road_k_damper = self.fopdt_inverse.road_curvature_for_damper(v_ego, yaw_rates)
     kappa_damped = self.damper.update(kappa_ref, v_ego, road_k_damper, enabled=(not damper_bypass))
     hunt_intensity = self.damper.hunt_intensity
+    curve_hunt_intensity = self.damper.curve_hunt_intensity
     self.last_hunt_intensity = hunt_intensity
+    self.last_curve_hunt_intensity = curve_hunt_intensity
 
     # 5. Stage 2: Exact FOPDT Model-Horizon Inverse Feedforward (exp(+L_res*s) * (tau*s + 1))
     kappa_ff = self.fopdt_inverse.update(
       kappa_damped, v_ego, yaw_rates, lat_delay,
       bypass=ff_bypass,
       hunt_intensity=hunt_intensity,
+      curve_hunt_intensity=curve_hunt_intensity,
       lane_centering_enabled=self._lane_centering_enabled,
       ff_scale=ff_release_scale,
       inward_ff_scale=inward_ff_scale,
@@ -1176,27 +1197,9 @@ class StratosphereController:
     if self.shared.bp_curvature_deviation_limited:
       self.fopdt_inverse.clamp_state(kappa_cmd)
 
-    # 7. Exact Pure-Pursuit Lookahead Inverse M_eff(v, |kappa|)
-    # Smooth symmetric filter on baseline |kappa_damped| avoids knee chatter without latching M_hi
-    # across straightaway zero-crossings.
-    alpha_lk = self._steer_dt / (_LOOK_KAPPA_TAU_S + self._steer_dt)
-    self._look_kappa_filt += alpha_lk * (abs(kappa_damped) - self._look_kappa_filt)
+    # 7. Nexteer T3T6/CD6 EPS health & thermal/voltage derate detection
     chassis_drive_mode = int(getattr(CS, "chassis_drive_mode", 0)) if self._is_cd6 else 0
     sport_mode = bool(self._is_cd6 and chassis_drive_mode in (3, 4))
-    lookahead_m, low_g, mid_g, high_g = self.platform.lookahead_m(
-      v_ego, self._look_kappa_filt,
-      low_speed_factor=self.low_speed_curv_factor,
-      high_speed_factor=self.high_speed_curv_factor,
-      dampening_factor=self.user_dampening_factor,
-      sport_mode=sport_mode,
-    )
-    self.low_gain_calc = low_g
-    self.mid_gain_calc = mid_g
-    self.high_gain_calc = high_g
-    self.curvature_factor = (lookahead_m / v_ego) if v_ego > 0.5 else 1.0
-    self.last_lookahead_m = lookahead_m
-
-    # 8. Nexteer T3T6/CD6 EPS health & thermal/voltage derate detection
     eps_mod_stat = int(getattr(CS, "eps_module_stat", 2)) if self._is_nexteer_eps else 2
     eps_volt = float(getattr(CS, "eps_voltage_v", 0.0)) if self._is_nexteer_eps else 0.0
     eps_derated = bool(
@@ -1205,7 +1208,7 @@ class StratosphereController:
     )
     eps_amps = abs(float(getattr(CS, "eps_current_amps", 0.0))) if self._is_nexteer_eps else 0.0
 
-    # 9. Stage 3: Post-ROC Sensor-Aligned Filtered Smith Predictor (closes plant-model mismatch only)
+    # 8. Stage 3: Post-ROC Sensor-Aligned Filtered Smith Predictor (closes plant-model mismatch only)
     trim_clean = (
       not CS.out.steeringPressed
       and not self.lane_change
@@ -1222,11 +1225,30 @@ class StratosphereController:
     smith_trim = self.smith.update(
       kappa_cmd, current_curvature, v_ego, lat_delay,
       clean=trim_clean, road_kappa_max=road_k_damper, pinion_feedback=pinion_fb,
+      curve_hunt_intensity=curve_hunt_intensity,
     )
     self.last_smith_trim = smith_trim
 
-    # 10. Exact Plant-Inverse c1 command: M_eff(v, |kappa|) * (kappa_cmd + u_Smith)
-    path_angle = (kappa_cmd + smith_trim) * lookahead_m
+    # 9. Exact C2-Smooth Pure-Pursuit Lookahead Integral Inverse: c1 = sign(u) * Phi(|u|)
+    #    Evaluating lookahead_m() directly at |kappa_total| eliminates BOTH the old 200 ms filter
+    #    phase lag and the multiplicative product-rule mid-curve gain cliff (d(c1)/du == M_marg(|u|)).
+    kappa_total = kappa_cmd + smith_trim
+    self._look_kappa_filt = abs(kappa_total)
+    lookahead_m, low_g, mid_g, high_g = self.platform.lookahead_m(
+      v_ego, self._look_kappa_filt,
+      low_speed_factor=self.low_speed_curv_factor,
+      high_speed_factor=self.high_speed_curv_factor,
+      dampening_factor=self.user_dampening_factor,
+      sport_mode=sport_mode,
+    )
+    self.low_gain_calc = low_g
+    self.mid_gain_calc = mid_g
+    self.high_gain_calc = high_g
+    self.curvature_factor = (lookahead_m / v_ego) if v_ego > 0.5 else 1.0
+    self.last_lookahead_m = lookahead_m
+
+    # 10. Exact Plant-Inverse c1 command: Phi(|kappa_total|) * sign(kappa_total)
+    path_angle = kappa_total * lookahead_m
 
     # 11. PSCM Authority Saturation Unwind & DBC Range Bounds
     # Only clamp magnitude growth / rate-limit unwind during genuine high-angle saturation (|last_pa| >= 0.15 rad):
@@ -1374,7 +1396,7 @@ class StratosphereController:
         or (30.0 <= abs(eps_amps_raw) < 135.0)
         or abs(float(CS.out.aEgo)) >= 2.0
       )
-      self._autotune_damper_active |= (hunt_intensity > 0.1)
+      self._autotune_damper_active |= (hunt_intensity > 0.1 or curve_hunt_intensity > 0.1)
       self._autotune_road_curved |= (road_k_damper is not None and road_k_damper > 0.00030)
       self._autotune_accum_dt += self._steer_dt
       if self._autotune_accum_dt >= 0.049:

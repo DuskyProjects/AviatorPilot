@@ -168,7 +168,7 @@ STRAIGHT_CONFIRM_FAST_DEV = 0.25   # highway straights require 2 agreeing window
 # across 0.7/2.5/6.0 /km (city) and 0.5/1.4/2.6 /km (highway), with a built-in 1.30x low-speed curve gain.
 # Learn low/high curve factors only where they actually dominate the 3-point curve and cap low-speed auto_max
 # at 1.15x (1.30 * 1.15 = 1.495x) so gentle-sweeper dampening deficits can never wind up sharp city turns!
-CD6_LOW_SPEED_MIN_CURV = 0.0012
+CD6_LOW_SPEED_MIN_CURV = 0.0015
 CD6_HIGH_SPEED_MIN_CURV = 0.0010
 NON_CD6_LOW_SPEED_MIN_CURV = 0.0022
 NON_CD6_HIGH_SPEED_MIN_CURV = 0.0015
