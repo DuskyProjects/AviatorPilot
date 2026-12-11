@@ -169,6 +169,25 @@ _AUTOTUNE_FEEL_KEYS = frozenset((
 ))
 
 
+def c2_marginal_integral_eff(abs_kappa: float, k_lo: float, k_hi: float, val_lo: float, val_hi: float) -> float:
+  """Return Phi(|k|) / |k| where Phi(|k|) = integral_0^|k| M_marg(u) du with C1 smoothstep M_marg(u).
+
+  Guarantees:
+    - d(k * eff)/dk == M_marg(|k|) strictly inside [min(val_lo, val_hi), max(val_lo, val_hi)]
+      everywhere (eliminates the +k * dM/dk multiplicative product-rule gain cliff).
+    - d^2(k * eff)/dk^2 == 0 continuously at both k_lo and k_hi (exact C2-smooth path angle).
+  """
+  if abs_kappa <= k_lo or abs_kappa <= 1e-9 or k_hi <= k_lo:
+    return val_lo
+  if abs_kappa < k_hi:
+    dk = k_hi - k_lo
+    t = (abs_kappa - k_lo) / dk
+    phi = val_lo * abs_kappa + (val_hi - val_lo) * dk * 0.5 * t * t * t * (2.0 - t)
+    return phi / abs_kappa
+  phi = val_lo * k_lo + 0.5 * (val_lo + val_hi) * (k_hi - k_lo) + val_hi * (abs_kappa - k_hi)
+  return phi / abs_kappa
+
+
 def _eps_steer_reactn_roc_limit(
   v_ego: float,
   opposing_tq: float,
@@ -291,49 +310,20 @@ class FordPlatformModel:
       #   product-rule gain cliff (k * dM/dk) that pumped steady-curve oscillations (Route 38).
       m_lo = m_lo_base * damp_scale
       m_hi = m_hi_base * hi_scale
-      if abs_kappa <= curv_lo or abs_kappa <= 1e-9:
-        look_m = m_lo
-      elif abs_kappa < curv_hi:
-        dk = curv_hi - curv_lo
-        t = (abs_kappa - curv_lo) / dk
-        phi = m_lo * abs_kappa + (m_hi - m_lo) * dk * 0.5 * t * t * t * (2.0 - t)
-        look_m = phi / abs_kappa
-      else:
-        phi = m_lo * curv_lo + 0.5 * (m_lo + m_hi) * (curv_hi - curv_lo) + m_hi * (abs_kappa - curv_hi)
-        look_m = phi / abs_kappa
+      look_m = c2_marginal_integral_eff(abs_kappa, curv_lo, curv_hi, m_lo, m_hi)
       inv_v = (1.0 / v_ego) if v_ego > 0.5 else 1.0
       return look_m, m_lo * inv_v, m_lo * inv_v, m_hi * inv_v
 
     low_gain = _interp_1d(v_ego, _GAIN_SPEED_BP, (1.0, self.gain_low_c_high_v * damp_scale))
     hwy_high = self.gain_high_c_high_v * high_speed_factor
-    hwy_mid = 0.5 * (self.gain_low_c_high_v * damp_scale + hwy_high)
-    mid_gain = _interp_1d(v_ego, _GAIN_SPEED_BP, (1.15 * low_speed_factor, hwy_mid))
     high_gain = _interp_1d(v_ego, _GAIN_SPEED_BP, (1.30 * low_speed_factor, hwy_high))
+    mid_gain = 0.5 * (low_gain + high_gain)
     k_lo = _interp_1d(v_ego, _GAIN_SPEED_BP, _STD_LOW_CURV_BP)
-    k_mid = _interp_1d(v_ego, _GAIN_SPEED_BP, _STD_MID_CURV_BP)
     k_hi = _interp_1d(v_ego, _GAIN_SPEED_BP, _STD_HIGH_CURV_BP)
-    # Exact C1 integral of piecewise-linear marginal gain g(u) across [0, k_lo, k_mid, k_hi]
-    # so non-decoded C2/CD4 Fords also have zero mid-curve incremental gain cliffs.
-    if abs_kappa <= k_lo or abs_kappa <= 1e-9:
-      cf = low_gain
-    elif abs_kappa <= k_mid:
-      du = abs_kappa - k_lo
-      g_at = low_gain + (mid_gain - low_gain) * (du / (k_mid - k_lo))
-      phi_g = low_gain * k_lo + 0.5 * (low_gain + g_at) * du
-      cf = phi_g / abs_kappa
-    elif abs_kappa < k_hi:
-      du = abs_kappa - k_mid
-      g_at = mid_gain + (high_gain - mid_gain) * (du / (k_hi - k_mid))
-      phi_g = low_gain * k_lo + 0.5 * (low_gain + mid_gain) * (k_mid - k_lo) + 0.5 * (mid_gain + g_at) * du
-      cf = phi_g / abs_kappa
-    else:
-      phi_g = (
-        low_gain * k_lo
-        + 0.5 * (low_gain + mid_gain) * (k_mid - k_lo)
-        + 0.5 * (mid_gain + high_gain) * (k_hi - k_mid)
-        + high_gain * (abs_kappa - k_hi)
-      )
-      cf = phi_g / abs_kappa
+    # Exact C2 smoothstep marginal-gain integral across [k_lo, k_hi] so CAN-FD SUVs (Escape MK4.5)
+    # and Classic CAN C2/CD4 Fords (Escape MK4, Bronco Sport, Maverick, Focus, Edge, Mondeo) share
+    # the identical zero-cliff, zero-kink C2 math as CD6, BOF trucks, and Mach-E.
+    cf = c2_marginal_integral_eff(abs_kappa, k_lo, k_hi, low_gain, high_gain)
     return cf * v_ego, low_gain, mid_gain, high_gain
 
 

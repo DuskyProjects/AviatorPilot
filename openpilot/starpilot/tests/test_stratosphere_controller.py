@@ -990,16 +990,37 @@ class TestStratosphereController(unittest.TestCase):
     """Route 38 regression: zero mid-curve marginal gain cliff across all Ford families + AC-around-DC curve-weave damping."""
     from openpilot.starpilot.car.ford.aviator_nextgen_control import AviatorPingPongDamper, AviatorSmithPredictor
 
-    # 1. Exact C2/C1 marginal slope bound d(k*lookahead_m(k))/dk <= max(m_lo, m_hi) across ALL speeds & platforms
-    for fp in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_ESCAPE_MK4):
+    # 1. Exact C2 marginal-gain slope bound AND smooth 2nd derivative across ALL 5 Ford platform families
+    #    (CD6, CAN-FD BOF, Mach-E, CAN-FD SUV Escape MK4.5, and Classic CAN C2/CD4) plus fallback LateralAngleExt!
+    from opendbc.bluepilot_lateral.core.lateral_angle_ext import _c2_marginal_integral_eff as bp_c2_eff
+    for fp in (
+      CAR.LINCOLN_AVIATOR_MK2,
+      CAR.FORD_F_150_LIGHTNING_MK1,
+      CAR.FORD_MUSTANG_MACH_E_MK1,
+      CAR.FORD_ESCAPE_MK4_5,
+      CAR.FORD_ESCAPE_MK4,
+      CAR.FORD_BRONCO_SPORT_MK1,
+    ):
       pm = platform_model_for(fp)
-      for v, lo_f, hi_f, dmp_f in ((18.8, 1.07, 1.00, 1.00), (29.5, 1.00, 1.05, 0.86), (29.5, 1.00, 1.00, 1.00)):
-        ks = [i * 0.0001 for i in range(45)]
+      for v, lo_f, hi_f, dmp_f in ((12.0, 1.00, 1.00, 1.00), (18.8, 1.07, 1.00, 1.00), (29.5, 1.00, 1.05, 0.86), (29.5, 1.00, 1.00, 1.00)):
+        ks = [i * 0.0001 for i in range(65)]
         pas = [k * pm.lookahead_m(v, k, low_speed_factor=lo_f, high_speed_factor=hi_f, dampening_factor=dmp_f)[0] for k in ks]
-        _, low_g, _, high_g = pm.lookahead_m(v, 0.0040, low_speed_factor=lo_f, high_speed_factor=hi_f, dampening_factor=dmp_f)
+        _, low_g, _, high_g = pm.lookahead_m(v, 0.0065, low_speed_factor=lo_f, high_speed_factor=hi_f, dampening_factor=dmp_f)
+        min_bound = min(low_g, high_g) * v
         max_bound = max(low_g, high_g) * v
-        max_slope = max((pas[i + 1] - pas[i]) / (ks[i + 1] - ks[i]) for i in range(len(ks) - 1))
-        self.assertLessEqual(max_slope, max_bound * 1.005, f"Mid-curve cliff on {fp} v={v}: {max_slope:.2f} > {max_bound:.2f}")
+        slopes = [(pas[i + 1] - pas[i]) / (ks[i + 1] - ks[i]) for i in range(len(ks) - 1)]
+        self.assertLessEqual(max(slopes), max_bound * 1.005, f"Mid-curve cliff on {fp} v={v}: {max(slopes):.2f} > {max_bound:.2f}")
+        self.assertGreaterEqual(min(slopes), min_bound * 0.995, f"Slope undershoot on {fp} v={v}: {min(slopes):.2f} < {min_bound:.2f}")
+        # C2 smoothness: 2nd-derivative step across adjacent grid cells stays strictly bounded (zero sharp slope kink)
+        max_slope_jump = max(abs(slopes[i + 1] - slopes[i]) for i in range(len(slopes) - 1))
+        self.assertLess(max_slope_jump, max(1.5, abs(max_bound - min_bound) * 0.45), f"Non-C2 kink on {fp} v={v}")
+
+    # Verify BluePilot fallback LateralAngleExt [0.0007, 0.0010] also eliminates its +50-100% cliff
+    bp_ks = [i * 0.00002 for i in range(75)]
+    bp_phis = [k * bp_c2_eff(k, 0.0007, 0.0010, 1.00, 1.30) for k in bp_ks]
+    bp_slopes = [(bp_phis[i + 1] - bp_phis[i]) / (bp_ks[i + 1] - bp_ks[i]) for i in range(len(bp_ks) - 1)]
+    self.assertLessEqual(max(bp_slopes), 1.3005)
+    self.assertGreaterEqual(min(bp_slopes), 0.9995)
 
     # 2. Monotone curve entry & exit keep curve_hunt_intensity == 0.0 (zero added curve-entry lag!)
     damper_mono = AviatorPingPongDamper(dt=0.01)

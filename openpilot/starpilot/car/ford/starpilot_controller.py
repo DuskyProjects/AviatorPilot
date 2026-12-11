@@ -109,6 +109,19 @@ _AVIATOR_FEEL_KEYS = frozenset((
 ))
 
 
+def _c2_marginal_integral_eff(abs_kappa: float, k_lo: float, k_hi: float, val_lo: float, val_hi: float) -> float:
+  """Return Phi(|k|) / |k| for C2 smoothstep marginal-gain integral (zero +k*dM/dk product-rule cliff)."""
+  if abs_kappa <= k_lo or abs_kappa <= 1e-9 or k_hi <= k_lo:
+    return val_lo
+  if abs_kappa < k_hi:
+    dk = k_hi - k_lo
+    t = (abs_kappa - k_lo) / dk
+    phi = val_lo * abs_kappa + (val_hi - val_lo) * dk * 0.5 * t * t * t * (2.0 - t)
+    return phi / abs_kappa
+  phi = val_lo * k_lo + 0.5 * (val_lo + val_hi) * (k_hi - k_lo) + val_hi * (abs_kappa - k_hi)
+  return phi / abs_kappa
+
+
 def _eps_steer_reactn_roc_limit(v_ego: float, opposing_tq: float, curvature_factor: float,
                                 steer_ratio: float, wheelbase: float, steer_dt: float = _STEER_DT) -> float:
   """Max path_angle step (rad/call) that stays beneath Ford's SteerReactnLimr overrun wall."""
@@ -719,50 +732,33 @@ class StarPilotFordController:
       m_hi = m_hi_base * hi_scale
       curv_lo = _interp_1d(v_ego, _CD6_LOOKAHEAD_CURV_SPEED_BP, _CD6_LOOKAHEAD_CURV_LO_VALS)
       curv_hi = _interp_1d(v_ego, _CD6_LOOKAHEAD_CURV_SPEED_BP, _CD6_LOOKAHEAD_CURV_HI_VALS)
-      k_frac = _clip((_kappa_for_gain - curv_lo) / (curv_hi - curv_lo), 0.0, 1.0)
-      lookahead_m = m_lo + k_frac * (m_hi - m_lo)
+      lookahead_m = _c2_marginal_integral_eff(_kappa_for_gain, curv_lo, curv_hi, m_lo, m_hi)
       self.mid_gain_calc = (m_lo / v_ego) if v_ego > 0.5 else 1.0
       self.high_gain_calc = (m_hi / v_ego) if v_ego > 0.5 else 1.0
       self.curvature_factor = (lookahead_m / v_ego) if v_ego > 0.5 else 1.0
     elif self.use_nextgen_control:
-      # Smooth speed-scheduled 3-point city/highway progression for all 20 Hz Next-Gen Fords
-      # (CAN-FD BOF, Mach-E, Escape MK4.5, and C2/CD4 Classic CAN):
-      # eliminates the abrupt +30% city gain cliff at 0.0007->0.0010 rad/m, keeps highway straightaways
-      # strictly at calm low_gain_calc, and tightens highway breakpoints (0.0005/0.0014/0.0026 rad/m)
-      # so calibrated highC highway gains (Mach-E 1.10, Escape MK4.5 1.05, C2/CD4 1.15) are physically
-      # reachable within PSCM's 2.0 m/s^2 envelope (BOF 0.95/0.95 stays flat across highway curves).
+      # Exact C2 smoothstep marginal-gain integral across all 20 Hz Next-Gen Fords
+      # (CAN-FD BOF, Mach-E, Escape MK4.5, and C2/CD4 Classic CAN): zero +k*dM/dk mid-curve cliff.
       hwy_high = self.path_angle_gain_highC_highV * self.high_speed_curv_factor
-      hwy_mid = 0.5 * (self.path_angle_gain_lowC_highV * _ng_damp_scale + hwy_high)
-      self.mid_gain_calc = _interp_1d(
-        v_ego, _GAIN_SPEED_BP,
-        ((1.15 * self.low_speed_curv_factor), hwy_mid)
-      )
       self.high_gain_calc = _interp_1d(
         v_ego, _GAIN_SPEED_BP,
         ((1.30 * self.low_speed_curv_factor), hwy_high)
       )
+      self.mid_gain_calc = 0.5 * (self.low_gain_calc + self.high_gain_calc)
       ng_lo_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _NEXTGEN_LOW_CURV_BP)
-      ng_mid_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _NEXTGEN_MID_CURV_BP)
       ng_hi_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _NEXTGEN_HIGH_CURV_BP)
-      if _kappa_for_gain <= ng_lo_bp:
-        self.curvature_factor = self.low_gain_calc
-      elif _kappa_for_gain <= ng_mid_bp:
-        self.curvature_factor = (
-          self.low_gain_calc + (self.mid_gain_calc - self.low_gain_calc) * ((_kappa_for_gain - ng_lo_bp) / (ng_mid_bp - ng_lo_bp))
-        )
-      elif _kappa_for_gain < ng_hi_bp:
-        self.curvature_factor = (
-          self.mid_gain_calc + (self.high_gain_calc - self.mid_gain_calc) * ((_kappa_for_gain - ng_mid_bp) / (ng_hi_bp - ng_mid_bp))
-        )
-      else:
-        self.curvature_factor = self.high_gain_calc
+      self.curvature_factor = _c2_marginal_integral_eff(
+        _kappa_for_gain, ng_lo_bp, ng_hi_bp, self.low_gain_calc, self.high_gain_calc,
+      )
     else:
       self.high_gain_calc = _interp_1d(
         v_ego, _GAIN_SPEED_BP,
         ((1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor))
       )
-      # As the curve gets bigger, we will need a little boost to the signal to to not understeer
-      self.curvature_factor = _interp_1d(_kappa_for_gain, _STD_CURV_BP, (self.low_gain_calc, self.high_gain_calc))
+      # Exact C2 smoothstep marginal-gain integral (mirrors LateralAngleExt bit-for-bit)
+      self.curvature_factor = _c2_marginal_integral_eff(
+        _kappa_for_gain, _STD_CURV_BP[0], _STD_CURV_BP[1], self.low_gain_calc, self.high_gain_calc,
+      )
 
     # Verified Nexteer T3T6/CD6 EPS health guards (MM532A 0x082 & MM533A 0x3CC):
     # - SteMdule_D_Stat == 1 (Normal_Op_Limited_Assist) = SF009A thermal / SF019B power derate

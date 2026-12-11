@@ -115,6 +115,19 @@ _PRESS_BLIP_MIN_S = 0.5      # press must last this long before its release earn
 _BLIP_MAX_PATH_ANGLE = 0.10  # rad
 
 
+def _c2_marginal_integral_eff(abs_kappa: float, k_lo: float, k_hi: float, val_lo: float, val_hi: float) -> float:
+  """Return Phi(|k|) / |k| for C2 smoothstep marginal-gain integral (zero +k*dM/dk product-rule cliff)."""
+  if abs_kappa <= k_lo or abs_kappa <= 1e-9 or k_hi <= k_lo:
+    return val_lo
+  if abs_kappa < k_hi:
+    dk = k_hi - k_lo
+    t = (abs_kappa - k_lo) / dk
+    phi = val_lo * abs_kappa + (val_hi - val_lo) * dk * 0.5 * t * t * t * (2.0 - t)
+    return phi / abs_kappa
+  phi = val_lo * k_lo + 0.5 * (val_lo + val_hi) * (k_hi - k_lo) + val_hi * (abs_kappa - k_hi)
+  return phi / abs_kappa
+
+
 def pscm_d_ref_m(v_ego_ms: float) -> float:
   v = max(float(v_ego_ms), 0.0)
   d = float(np.interp(v, _PSCM_DREF_SPEEDS_MS, _PSCM_DREF_M))
@@ -484,10 +497,13 @@ class LateralAngleExt:
     )
     self.high_gain_calc = interp(v_ego, [13.5, 26.82], [(1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor)])
 
-    # As the curve gets bigger, we will need a little boost to the signal to to not understeer.
-    # BluePilot #171: asymmetric filter on |kappa_cmd| kills straight-road 0.23 Hz gain modulation.
+    # As the curve gets bigger, integrate marginal gain smoothly across [0.0007, 0.0010] (C2 smoothstep
+    # integral) so d(k * curvature_factor)/dk stays strictly within [low_gain_calc, high_gain_calc]
+    # with zero +50-100% multiplicative product-rule gain cliff.
     _kappa_for_gain = self.smoother.kappa_schedule(abs(kappa_cmd))
-    self.curvature_factor = interp(_kappa_for_gain, [0.0007, 0.001], [self.low_gain_calc, self.high_gain_calc])
+    self.curvature_factor = _c2_marginal_integral_eff(
+      _kappa_for_gain, 0.0007, 0.001, float(self.low_gain_calc), float(self.high_gain_calc),
+    )
 
     path_angle_calc = kappa_cmd * v_ego * self.curvature_factor
     path_angle = path_angle_calc

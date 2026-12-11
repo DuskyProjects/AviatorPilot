@@ -1011,42 +1011,55 @@ class AviatorControlUpgradesTest(unittest.TestCase):
       ctrl.update_angle_strategy(cc.as_reader(), cs, cc.as_reader().actuators)
       return ctrl.curvature_factor
 
-    # Decoded Ford CD6 Pure-Pursuit Lookahead Inverse M_eff(v, |kappa|) (Drive 18 + Drive 19 + 0000001e calibrated):
+    # Decoded Ford CD6 Pure-Pursuit Lookahead Inverse M_eff(v, |kappa|) using exact C2 marginal-gain integral:
     # - Highway straight at 66 mph (<= 0.00038 rad/m): ~26.42 m -> 0.896x v_ego (0.97-0.99x small-signal M_plant)
     self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.00025), 26.4200 / 29.5, places=3)
-    # - Highway gentle sweeper (0.00075 rad/m): smoothly blends toward curve lookahead
+    # - Highway gentle sweeper (0.00075 rad/m): C2 integral blends smoothly with zero product-rule cliff
     g_mid = eval_gain(cp_av, 29.5, 0.00075)
-    self.assertGreater(g_mid, 0.95)
-    self.assertLess(g_mid, 1.02)
-    # - Highway curve at 66 mph (>= 0.0011 rad/m): ~32.29 m -> 1.094x v_ego
-    self.assertAlmostEqual(eval_gain(cp_av, 29.5, 0.0015), 32.2867 / 29.5, places=3)
+    self.assertGreater(g_mid, 26.4200 / 29.5)
+    self.assertLess(g_mid, 32.2867 / 29.5)
+    # - Highway curve at 66 mph (0.0015 rad/m): C2 integral approaches curve lookahead smoothly without overshoot
+    g_hi = eval_gain(cp_av, 29.5, 0.0015)
+    self.assertGreater(g_hi, g_mid)
+    self.assertLess(g_hi, 32.2867 / 29.5)
     # - High-speed Autobahn continuity (> 32 m/s): linear constant-time lookahead (no endpoint dropoff!)
     self.assertAlmostEqual(eval_gain(cp_av, 38.0, 0.00020), 0.860, places=3)
-    self.assertAlmostEqual(eval_gain(cp_av, 38.0, 0.00150), 1.085, places=3)
-    # - City speed (12.0 m/s): calm ~18.2 m on-center -> crisp ~21.1 m curve lookahead (smooth Ackermann->slip blend)
+    self.assertGreater(eval_gain(cp_av, 38.0, 0.00150), 0.960)
+    self.assertLess(eval_gain(cp_av, 38.0, 0.00150), 1.085)
+    # - City speed (12.0 m/s): calm ~18.2 m on-center -> crisp curve lookahead (smooth C2 integral)
     g_city_str = eval_gain(cp_av, 12.0, 0.00020)
     g_city_crv = eval_gain(cp_av, 12.0, 0.00250)
     self.assertAlmostEqual(g_city_str * 12.0, 18.20, delta=0.15)
-    self.assertAlmostEqual(g_city_crv * 12.0, 21.10, delta=0.15)
+    self.assertGreater(g_city_crv * 12.0, 19.50)
+    self.assertLess(g_city_crv * 12.0, 21.10)
     self.assertLess(abs(g_city_crv - g_city_str), 0.25)
-    # Non-CD6 Next-Gen highway curve breakpoints:
+    # Non-CD6 Next-Gen highway C2 marginal-gain integral:
     # - BOF (F-150 0.95/0.95) stays flat at 0.95 across straight & highway curves
     # - Mach-E (0.92/1.10) & C2/CD4 (Escape MK4 1.00/1.15) stay calm on straights (<=0.0005),
-    #   reach hwy_mid at 0.0014 sweepers, and reach full hwy_high by 0.0026 highway curves!
+    #   rise monotonically without any +k*dM/dk mid-curve cliff, and approach highC asymptotically!
     f150_g = eval_gain(cp_f150, 29.5, 0.0015)
     self.assertAlmostEqual(f150_g, 0.95, places=3)
     cp_me = CarInterface.get_params(CAR.FORD_MUSTANG_MACH_E_MK1, fp, [], True, False, False)
     self.assertAlmostEqual(eval_gain(cp_me, 29.5, 0.0004), 0.92, places=3)
-    self.assertAlmostEqual(eval_gain(cp_me, 29.5, 0.0014), 1.01, places=3)
-    self.assertAlmostEqual(eval_gain(cp_me, 29.5, 0.0026), 1.10, places=3)
+    me_mid = eval_gain(cp_me, 29.5, 0.0014)
+    me_hi = eval_gain(cp_me, 29.5, 0.0026)
+    self.assertGreater(me_mid, 0.92)
+    self.assertGreater(me_hi, me_mid)
+    self.assertLess(me_hi, 1.10)
     cp_esc = CarInterface.get_params(CAR.FORD_ESCAPE_MK4, fp, [], True, False, False)
     self.assertAlmostEqual(eval_gain(cp_esc, 29.5, 0.0004), 1.00, places=3)
-    self.assertAlmostEqual(eval_gain(cp_esc, 29.5, 0.0014), 1.075, places=3)
-    self.assertAlmostEqual(eval_gain(cp_esc, 29.5, 0.0026), 1.15, places=3)
-    # City speed (<= 13.5 m/s) preserves smooth 3-point city curve (1.00 -> 1.15 @ 0.0025 -> 1.30 @ 0.0060)
+    esc_mid = eval_gain(cp_esc, 29.5, 0.0014)
+    esc_hi = eval_gain(cp_esc, 29.5, 0.0026)
+    self.assertGreater(esc_mid, 1.00)
+    self.assertGreater(esc_hi, esc_mid)
+    self.assertLess(esc_hi, 1.15)
+    # City speed (<= 13.5 m/s) preserves smooth C2 city progression (1.00 -> monotonic -> asymptotic 1.30)
     self.assertAlmostEqual(eval_gain(cp_esc, 12.0, 0.0007), 1.00, places=3)
-    self.assertAlmostEqual(eval_gain(cp_esc, 12.0, 0.0025), 1.15, places=3)
-    self.assertAlmostEqual(eval_gain(cp_esc, 12.0, 0.0060), 1.30, places=3)
+    esc_c_mid = eval_gain(cp_esc, 12.0, 0.0025)
+    esc_c_hi = eval_gain(cp_esc, 12.0, 0.0060)
+    self.assertGreater(esc_c_mid, 1.00)
+    self.assertGreater(esc_c_hi, esc_c_mid)
+    self.assertLess(esc_c_hi, 1.30)
 
   def test_lead_conditioner_exact_advance_opposing_torque_sign_and_autotuner_pinion_delay(self):
     from types import SimpleNamespace
