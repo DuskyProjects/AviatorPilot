@@ -151,7 +151,11 @@ class SingleLineTracker:
         # at 0.5 * width instead of averaging into the gore or dropping out mid-ramp.
         # Check asymmetry across near/mid/far samples so anchoring stays locked as the gore passes under the car!
         gore_anchor_y = None
-        if recent_width and self.width is not None and (over_wide or (speed >= 16.0 and max(widths) > self.width + 0.28)):
+        if recent_width and self.width is not None and (
+          over_wide
+          or (speed >= 16.0 and max(widths) > self.width + 0.28)
+          or (speed >= 10.0 and max(widths) > self.width + 0.75)
+        ):
           position = self._points(model.position)
           if position is not None:
             best_asym = 0.0

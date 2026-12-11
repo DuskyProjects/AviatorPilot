@@ -2369,6 +2369,87 @@ class TestUniversalCurbGuard(unittest.TestCase):
     self.assertFalse(ctrl._tracker.gore_anchor)
     self.assertEqual(ctrl._disturbance_accel, 0.0)
 
+  def test_cycle21_drive3a_edge_hold_safety_and_highway_second_order_damping(self):
+    """Cycle-21 (Drive 3a): prevent intersection/ramp edge-hold yanks, highway 2nd-order overshoot,
+    1.25s opposing-model dropout hold, and 35 mph turn-bay flare pulls."""
+    from openpilot.starpilot.lateral.lane_centering import _closing_velocity_scale
+
+    # 1. Road-edge side-hold rejects:
+    #    (a) 51 mph divided-highway curve (Seg 31: eL=-1.7, eR=+5.0, base=-0.0015, v=23 m/s)
+    #    (b) 43.5 mph 4-lane arterial intersection widening (Seg 36: eL=-8.5, eR=+2.2 -> +3.16, std=0.72)
+    #    (c) 38 mph 2-lane road widening at an intersection/turn bay (totW expands 6.6 -> 7.8 m)
+    def make_e(le, re, probs=(0.0, 0.9, 0.9, 0.0), estds=(0.25, 0.25)):
+      m = model(left=-1.6, right=1.6, prob=0.95, std=0.06)
+      m.laneLineProbs = list(probs)
+      m.init('roadEdges', 2)
+      m.roadEdges[0].x, m.roadEdges[0].y = XS, [le] * len(XS)
+      m.roadEdges[1].x, m.roadEdges[1].y = XS, [re] * len(XS)
+      m.roadEdgeStds = list(estds)
+      return m
+
+    ctrl_s31 = LaneCenteringController()
+    for tick in range(15):
+      ctrl_s31.update(observation(make_e(-1.65, 5.0), base_curvature=-0.0014, measured_curvature=-0.0014,
+                                  speed_mps=23.0, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.25))
+    res_s31 = ctrl_s31.update(observation(make_e(-2.05, 5.4, probs=(0.0, 0.06, 0.07, 0.0)),
+                                          base_curvature=-0.0014, measured_curvature=-0.0014,
+                                          speed_mps=22.5, model_sample_id=20, elapsed_seconds=0.05, lateral_delay_s=0.25))
+    self.assertEqual(res_s31.reason, "unqualified_model")
+    self.assertAlmostEqual(res_s31.correction, 0.0, places=6)
+
+    ctrl_s36 = LaneCenteringController()
+    for tick in range(15):
+      ctrl_s36.update(observation(make_e(-8.4, 2.20, estds=(0.95, 0.30)), base_curvature=0.0, measured_curvature=0.0,
+                                  speed_mps=19.4, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.25))
+    res_s36 = ctrl_s36.update(observation(make_e(-8.9, 3.16, probs=(0.0, 0.20, 0.15, 0.0), estds=(1.30, 0.72)),
+                                          base_curvature=-0.0004, measured_curvature=0.0,
+                                          speed_mps=19.4, model_sample_id=20, elapsed_seconds=0.05, lateral_delay_s=0.25))
+    self.assertEqual(res_s36.reason, "unqualified_model")
+    self.assertAlmostEqual(res_s36.correction, 0.0, places=6)
+
+    ctrl_wid = LaneCenteringController()
+    for tick in range(15):
+      ctrl_wid.update(observation(make_e(-4.8, 1.90), base_curvature=0.0, measured_curvature=0.0,
+                                  speed_mps=16.5, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.25))
+    res_wid = ctrl_wid.update(observation(make_e(-5.0, 2.45, probs=(0.0, 0.05, 0.05, 0.0)),
+                                          base_curvature=0.0, measured_curvature=0.0,
+                                          speed_mps=16.5, model_sample_id=20, elapsed_seconds=0.05, lateral_delay_s=0.25))
+    self.assertEqual(res_wid.reason, "unqualified_model")
+    self.assertIsNone(ctrl_wid._edge_side)
+
+    # 2. 2nd-order rotational closing acceleration damps highway overshoot while keeping crosswind/drift intact:
+    self.assertLess(_closing_velocity_scale(-0.65, 0.0, 30.9, 0.25, closing_accel=0.67), 0.60)
+    self.assertEqual(_closing_velocity_scale(-0.65, 0.0, 30.9, 0.25, closing_accel=0.05), 1.0)
+
+    # 3. Opposing-model highway dropout releases rapidly (~0.08 s tau) instead of holding 1.25 s stale torque (Seg 22):
+    ctrl_drop = LaneCenteringController()
+    settings = LaneCenteringSettings(enabled=True, e2e_authority=0.35, strength=1.5)
+    m_off = model(left=-2.25, right=0.95, prob=0.90, std=0.07)
+    for tick in range(30):
+      ctrl_drop.update(observation(m_off, base_curvature=0.0, measured_curvature=-0.0002, speed_mps=30.9,
+                                   settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.25))
+    pre_corr = ctrl_drop._correction
+    self.assertLess(pre_corr, -0.0003)
+    m_miss = model(left=-2.20, right=1.00, prob=0.08, std=0.80)
+    res_fade = None
+    for tick in range(30, 36):  # 0.30 s while model reverses +0.0006 right to catch swerve
+      res_fade = ctrl_drop.update(observation(m_miss, base_curvature=0.0006, measured_curvature=-0.0006, speed_mps=30.9,
+                                              settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.25))
+    assert res_fade is not None
+    self.assertGreater(res_fade.correction, pre_corr * 0.10)  # > 90% released within 0.30 s!
+
+    # 4. 35 mph (15.5 m/s) massive right-turn-bay flare (3.02 -> 4.28 m, Seg 9) latches gore_anchor cleanly:
+    ctrl_tb = LaneCenteringController()
+    for tick in range(15):
+      ctrl_tb.update(observation(model(left=-1.51, right=1.51, prob=0.95, std=0.06),
+                                 base_curvature=0.0, measured_curvature=0.0, speed_mps=15.5,
+                                 settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.25))
+    res_tb = ctrl_tb.update(observation(model(left=-1.45, right=2.83, prob=0.95, std=0.06),
+                                        base_curvature=-0.0004, measured_curvature=0.0, speed_mps=15.5,
+                                        settings=settings, model_sample_id=20, elapsed_seconds=0.05, lateral_delay_s=0.25))
+    self.assertTrue(ctrl_tb._tracker.gore_anchor)
+    self.assertLessEqual(res_tb.correction, 0.0001)
+
 
 class TestCenteredDamping(unittest.TestCase):
   def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):
