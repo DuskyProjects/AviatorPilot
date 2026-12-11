@@ -1275,6 +1275,142 @@ class TestDeepAuditBatchD(unittest.TestCase):
     ), vehicle_tune(CAR.FORD_F_150_LIGHTNING_MK1))
     self.assertTrue(plan.should_stop)
 
+  def test_cycle19_drive39_chronos_longitudinal_fixes_and_safety_invariants(self):
+    """Drive 39 longitudinal fixes: vision-frame PersonalityAccelBoost, clear-straight Encouragement,
+    radar-confirmed moving-lead E2E headway floor (with red-light/relaxed/curve/emergency invariants),
+    and lead-gated early-stop preview."""
+    from opendbc.car import gen_empty_fingerprint
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.selfdrive.controls.lib.personality_accel_boost import PersonalityAccelBoost
+    from openpilot.selfdrive.modeld.constants import ModelConstants
+    from openpilot.starpilot.longitudinal.encouragement import Encouragement
+    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
+
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+
+    # 1. PersonalityAccelBoost uses modelV2.velocity.x[0] reference frame (Drive 39 Seg 21: dv=-0.6 m/s)
+    boost = PersonalityAccelBoost()
+    for tick in range(40):
+      sm = Frame()
+      sm['selfdriveState'].personality = 'aggressive'
+      sm['carState'].vEgo = 30.6
+      sm['modelV2'].velocity.x = [30.0] * ModelConstants.IDX_N
+      sm['modelV2'].position.x = [30.15 * t for t in ModelConstants.T_IDXS]
+      sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+      out = boost.update(sm, -0.02, 0.0)
+    self.assertGreater(out, 0.08)
+    # Slowdown in vision frame immediately drops boost to 0
+    sm['modelV2'].position.x = [24.0 * t for t in ModelConstants.T_IDXS]
+    for _ in range(30):
+      out_slow = boost.update(sm, -0.40, 0.0)
+    self.assertAlmostEqual(out_slow, -0.40, places=3)
+
+    # 2. Encouragement recovers Chronos's -0.19 m/s^2 clear straight drag (Drive 39 Seg 4)
+    #    while -0.25 real braking and curves still yield immediately.
+    enc = Encouragement()
+    for tick in range(100):
+      now = NOW + (tick + 1) * 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.freq_ok = dict.fromkeys(sm, True)
+      sm['selfdriveState'].experimentalMode = True
+      sm['carState'].vEgo = 18.8
+      sm['carState'].aEgo = 0.0
+      sm['modelV2'].velocity.x = [18.4] * ModelConstants.IDX_N
+      sm['modelV2'].orientationRate.z = [0.001] * ModelConstants.IDX_N
+      sm['radarState'].leadOne.present = sm['radarState'].leadTwo.present = False
+      out_enc = enc.update(sm, cp_av, now_ns=now, drive_id=DRIVE, dt=0.05, target_speed=20.12,
+                           model_accel=-0.19, mpc_accel=0.8, cruise_accel=0.8, lateral_accel=0.05,
+                           blocked=False, converge=True, uncapped=True)
+    self.assertGreater(out_enc, 0.30)
+    # Real braking (-0.25) resets boost immediately
+    now_b = NOW + 101 * 50_000_000
+    sm.logMonoTime = dict.fromkeys(sm, now_b - 5_000_000)
+    out_brk = enc.update(sm, cp_av, now_ns=now_b, drive_id=DRIVE, dt=0.05, target_speed=20.12,
+                         model_accel=-0.25, mpc_accel=0.8, cruise_accel=0.8, lateral_accel=0.05,
+                         blocked=False, converge=True, uncapped=True)
+    self.assertAlmostEqual(out_brk, -0.25, places=4)
+    self.assertEqual(enc.boost, 0.0)
+
+    # 3. Radar-confirmed moving-lead E2E headway floor + safety invariants (Drive 39 Seg 33/35/37)
+    def _run_follow(*, personality='aggressive', d_rel=38.0, v_lead=17.6, horizon_m=170.0,
+                    a_e2e=-0.35, yaw_z=0.001, radar=True, allow_thr_prob=0.90):
+      pl = LongitudinalPlanner(cp_av, init_v=17.0)
+      for tick in range(5):
+        now = NOW + (tick + 1) * 50_000_000
+        sm = Frame()
+        sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+        sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+        sm.freq_ok = dict.fromkeys(sm, True)
+        sm['carState'].vEgo = 17.0
+        sm['carState'].aEgo = 0.0
+        sm['carState'].vCruise = 72.4
+        sm['carState'].canValid = True
+        sm['carControl'].longActive = True
+        sm['selfdriveState'].experimentalMode = True
+        sm['selfdriveState'].personality = personality
+        lead = sm['radarState'].leadOne
+        lead.present, lead.radar, lead.modelProb = True, radar, 0.99
+        lead.dRel, lead.vLead, lead.vLeadK, lead.vRel, lead.aLeadK, lead.yRel = d_rel, v_lead, v_lead, v_lead - 17.0, 0.0, 0.1
+        sm['radarState'].leadTwo.present = False
+        sm['modelV2'].action.desiredAcceleration = a_e2e
+        sm['modelV2'].action.shouldStop = False
+        sm['modelV2'].position.x = [horizon_m * t / ModelConstants.T_IDXS[-1] for t in ModelConstants.T_IDXS]
+        sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+        sm['modelV2'].velocity.x = [17.0] * ModelConstants.IDX_N
+        sm['modelV2'].orientationRate.z = [yaw_z] * ModelConstants.IDX_N
+        sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, allow_thr_prob]
+        pl.update(sm, now_ns=now, drive_id=DRIVE)
+      return pl.output_a_target
+
+    # Excess headway behind moving radar lead with clear horizon -> closes smoothly (> 0)
+    self.assertGreater(_run_follow(), 0.10)
+    # Red light between ego and lead (horizon=25 m < dRel+20) -> full E2E braking preserved!
+    self.assertLess(_run_follow(horizon_m=25.0), -0.30)
+    # Relaxed personality -> never pushes closer
+    self.assertLess(_run_follow(personality='relaxed'), -0.30)
+    # Emergency E2E braking (-2.2 m/s^2) -> untouched
+    self.assertLess(_run_follow(a_e2e=-2.2), -2.0)
+    # Stopped lead (v_lead=0.0) -> floor inactive
+    self.assertLess(_run_follow(v_lead=0.0, d_rel=45.0, a_e2e=-0.80), -0.70)
+    # Curve ahead (yaw_z*v = 1.36 >= 1.0) -> floor inactive
+    self.assertLess(_run_follow(yaw_z=0.08), -0.30)
+    # Vision-only lead (radar=False) -> floor inactive
+    self.assertLess(_run_follow(radar=False), -0.30)
+
+    # 4. Early-stop preview does NOT pile extra braking behind a radar-tracked lead (Drive 39 Seg 35)
+    t_idxs = ModelConstants.T_IDXS
+    v_stop = [max(0.0, 16.0 - 1.75 * t) for t in t_idxs]
+    pl_lead = LongitudinalPlanner(cp_av, init_v=16.0)
+    pl_lead.a_desired = pl_lead.output_a_target = -0.55
+    for tick in range(4):
+      now = NOW + (tick + 1) * 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+      sm['carState'].vEgo = 16.0
+      sm['carState'].aEgo = -0.55
+      sm['carState'].vCruise = 72.0
+      sm['carState'].canValid = True
+      sm['carControl'].longActive = True
+      sm['selfdriveState'].experimentalMode = True
+      sm['selfdriveState'].personality = 'relaxed'
+      lead = sm['radarState'].leadOne
+      lead.present, lead.radar, lead.modelProb = True, True, 0.99
+      lead.dRel, lead.vLead, lead.vLeadK, lead.vRel, lead.aLeadK, lead.yRel = 42.0, 14.0, 14.0, -2.0, -0.5, 0.0
+      sm['radarState'].leadTwo.present = False
+      sm['modelV2'].action.desiredAcceleration = -0.55
+      sm['modelV2'].action.shouldStop = False
+      sm['modelV2'].position.x = [16.0 * t for t in t_idxs]
+      sm['modelV2'].position.t = list(t_idxs)
+      sm['modelV2'].velocity.x = list(v_stop)
+      sm['modelV2'].orientationRate.z = [0.0] * ModelConstants.IDX_N
+      sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 1.0]
+      pl_lead.update(sm, now_ns=now, drive_id=DRIVE)
+    self.assertGreaterEqual(pl_lead.output_a_target, -0.60)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -755,13 +755,14 @@ class LongitudinalPlanner:
     elif (not self.bolt_regen_preview and e2e_active and self.CP.openpilotLongitudinalControl and
           not reset_state and not self.force_stop_plan.forcing and not self.force_stop_plan.approach_distance_m and
           not (self.fcw or sm['controlsState'].forceDecel or output_should_stop_e2e or output_should_stop_mpc or cruise_should_stop) and
+          not (sm['radarState'].leadOne.present and sm['radarState'].leadOne.radar) and
           cs.canValid and not (cs.canTimeout or cs.standstill or cs.gasPressed or cs.brakePressed) and
           math.isfinite(v_ego) and v_ego >= 8. and -2.2 < output_a_target_e2e <= -0.35 and
           all(fresh_service(sm, service, drive_id, sample_now_ns) for service in ('carState', 'modelV2'))):
       # Universal E2E full-stop braking preview (Route 2f Seg 34 red-light bookmark fix):
-      # When the driving model has already committed to braking (<= -0.35 m/s^2) and its horizon predicts
-      # a genuine full stop (terminal <= 25% v_ego, >= 15% drop by 3.2 s), start progressive braking
-      # ~0.4 s earlier to offset hydraulic/actuator lag instead of forcing late -3..-7 m/s^2 stops.
+      # Only for lead-less stops where the 3.24 s horizon demands firm braking (<= -1.25 m/s^2 and
+      # >= 0.45 m/s^2 deeper than current a_e2e), avoiding piling early braking onto conservative
+      # models (e.g., Chronos) or radar-tracked lead approaches (Drive 39 Seg 35/36).
       speeds = sm['modelV2'].velocity.x
       if len(speeds) == ModelConstants.IDX_N:
         preview_index = 18  # 3.24 seconds
@@ -770,7 +771,7 @@ class LongitudinalPlanner:
             abs(initial_speed - v_ego) < 2.5 and 0. <= terminal_speed <= 0.25 * v_ego and
             terminal_speed < preview_speed < 0.85 * initial_speed):
           preview_accel = (preview_speed - initial_speed) / ModelConstants.T_IDXS[preview_index]
-          if preview_accel < output_a_target_e2e - 0.15:
+          if preview_accel <= -1.25 and preview_accel < output_a_target_e2e - 0.45:
             e2e_stop_target = max(-2.4, output_a_target_e2e - 0.55, a_prev - 1.8 * self.dt, preview_accel)
             output_a_target_e2e = min(output_a_target_e2e, e2e_stop_target)
 
@@ -835,7 +836,65 @@ class LongitudinalPlanner:
         output_a_target_e2e > -1.8
       )
       if not radar_queue_pullup:
-        candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+        # Radar-confirmed moving-lead personality headway floor (Drive 39 Chronos fix):
+        # Behind a healthy radar+vision fused in-lane moving lead on a straight road whose model
+        # horizon extends well PAST the lead car (proving no red light / stop sign / obstacle between
+        # ego and the lead), smoothly blend overly-conservative E2E acceleration up toward
+        # min(output_a_target_mpc, self.a_cruise) once headway exceeds 1.10x selected T_FOLLOW gap.
+        # Radar MPC and cruise still strictly cap output_a_target for full collision & speed safety.
+        e2e_candidate_accel = output_a_target_e2e
+        radar_any_err = (bool(any(radar_errors.to_dict().values()))
+                         if (radar_errors is not None and hasattr(radar_errors, 'to_dict')) else radar_temp_unavail)
+        pos_x = sm['modelV2'].position.x
+        yaw_z = sm['modelV2'].orientationRate.z
+        model_horizon_m = float(pos_x[-1]) if len(pos_x) > 0 and math.isfinite(float(pos_x[-1])) else 0.0
+        future_straight = (
+          len(yaw_z) >= 21 and
+          all(math.isfinite(float(yaw_z[i])) and abs(float(yaw_z[i])) * max(v_ego, 1.0) < 1.0 for i in range(21))
+        )
+        near_lead_two = bool(
+          lead_two.present and math.isfinite(float(lead_two.dRel)) and
+          math.isfinite(float(lead_one.dRel)) and float(lead_two.dRel) < float(lead_one.dRel) + 10.0
+        )
+        a_lat_cur = (abs(v_ego ** 2 * steer_angle_without_offset * CV.DEG_TO_RAD / (self.CP.steerRatio * self.CP.wheelbase))
+                     if self.CP.steerRatio > 0 and self.CP.wheelbase > 0 and math.isfinite(steer_angle_without_offset) else math.inf)
+        if (self.CP.openpilotLongitudinalControl and
+            not getattr(self.CP, 'radarUnavailable', False) and
+            not radar_any_err and
+            not relaxed and traffic_mode is False and
+            not reset_state and self.mpc.solution_status == 0 and
+            not self.fcw and not sm['controlsState'].forceDecel and
+            not self.force_stop_plan.manual_hold and
+            not self.force_stop_plan.forcing and
+            not self.force_stop_plan.should_stop and
+            self.force_stop_plan.approach_distance_m == 0.0 and
+            not output_should_stop_e2e and not output_should_stop_mpc and not cruise_should_stop and
+            curve.effective_mps is None and curve_offset >= 0.0 and
+            not blinker_active and not manual_turn_active and
+            cs.canValid and not cs.canTimeout and not cs.standstill and not cs.gasPressed and not cs.brakePressed and
+            v_ego >= 4.5 and a_lat_cur < 1.0 and future_straight and
+            lead_one.present and lead_one.radar and
+            math.isfinite(float(lead_one.modelProb)) and float(lead_one.modelProb) >= 0.5 and
+            math.isfinite(float(lead_one.dRel)) and math.isfinite(float(lead_one.vLead)) and math.isfinite(float(lead_one.yRel)) and
+            not near_lead_two and
+            float(lead_one.vLead) >= 3.0 and
+            abs(float(lead_one.yRel)) <= 1.75 and
+            output_a_target_e2e > -1.8 and
+            model_horizon_m > float(lead_one.dRel) + max(20.0, 1.2 * v_ego)):
+          follow_s = float(self.mpc.params[0, 4])
+          if math.isfinite(follow_s) and 0.5 <= follow_s <= 2.5:
+            v_lead_f = max(0.0, float(lead_one.vLead))
+            closing_margin = max(0.0, (v_ego ** 2 - v_lead_f ** 2) / 4.0)
+            desired_gap = STOP_DISTANCE + v_ego * follow_s + closing_margin
+            gap_ratio = float(lead_one.dRel) / max(desired_gap, 1.0)
+            if gap_ratio > 1.10:
+              radar_cap = min(output_a_target_mpc, self.a_cruise)
+              if not self.allow_throttle:
+                radar_cap = min(radar_cap, 0.0)
+              if radar_cap > output_a_target_e2e:
+                blend = float(np.interp(gap_ratio, [1.10, 1.40], [0.0, 1.0]))
+                e2e_candidate_accel = output_a_target_e2e + blend * (radar_cap - output_a_target_e2e)
+        candidates.append((e2e_candidate_accel, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     mpc_source = self.mpc.source
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
