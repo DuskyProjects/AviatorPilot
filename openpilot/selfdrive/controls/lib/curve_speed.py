@@ -21,17 +21,18 @@ CRUISE_MAX_BRAKE = 1.45
 CRUISE_HIGH_CURV_LO = 0.0042
 CRUISE_HIGH_CURV_HI = 0.0058
 CRUISE_HIGH_CURV_MIN_SPEED = 7.0
-CRUISE_HIGH_CURV_MIN_LAT_A = 0.98
+CRUISE_HIGH_CURV_MIN_LAT_A = 1.05
 CRUISE_HIGH_CURV_HOLD_ACCEL = 0.14     # true steady speed-hold (matches SUV aero+rolling drag) when lat_demand < 1.52 m/s^2
 CRUISE_HIGH_CURV_COAST_LAT_A = 1.52
-CRUISE_SHARP_CURV_START = 0.0110       # <= 91 m radius sharp corners (leaves 8-10.5 /km 25 mph neighborhood bends untouched; Issue #21b)
-CRUISE_SHARP_CURV_LAT_A = 0.65         # ~16.8 mph @ 11.5 /km (keeps CD6 EPS out of lim=2 saturation without touching <=10.5 /km bends)
-CRUISE_SHARP_MIN_SPEED_MPS = 6.9       # ~15.4 mph floor for 8-25 /km corners (clean 90-deg city turn entry)
+CRUISE_SHARP_CURV_START = 0.0112       # <= 89 m radius sharp corners (leaves gentle <=11 /km 25 mph neighborhood bends untouched; Issue #24b)
+CRUISE_SHARP_CURV_LAT_A = 0.72         # ~17.3 mph @ 12 /km (keeps CD6/BOF EPS inside lim=2 without over-slowing <=11 /km bends)
+CRUISE_SHARP_MIN_SPEED_MPS = 6.9       # ~15.4 mph floor for 11.2-25 /km corners (clean 90-deg city turn entry)
 CRUISE_HAIRPIN_MIN_SPEED_MPS = 6.8     # ~15.2 mph floor for extreme >= 25 /km hairpins (Route 2f Seg 23/33)
 STEER_SHORTFALL_MIN_SPEED = 6.8
 STEER_SHORTFALL_MIN_CURV = 0.0020
 STEER_SHORTFALL_MIN_LAT_A = 1.45
 STEER_SHORTFALL_CONFIRM_S = 0.15
+STEER_SHORTFALL_LOW_SPEED_CONFIRM_S = 0.35
 STEER_SHORTFALL_SHAVE_S = 0.55
 CRUISE_LIFT_JERK = 1.60
 CRUISE_BRAKE_JERK = 0.85
@@ -98,12 +99,20 @@ class CurveSpeed:
   def update(self, model, roll):
     target = 0.0
     eff_limit = self.max_lat_accel * (1.0 - ROUGH_CURVE_REDUCTION_MAX * self.roughness_fraction)
+    consec = 0
     for t, v, yaw_rate in zip(model.position.t, model.velocity.x, model.orientationRate.z, strict=False):
-      # lat_accel = v * yaw_rate - ACCELERATION_DUE_TO_GRAVITY * (roll + predicted_roll)
-      lat_accel = v * yaw_rate - ACCELERATION_DUE_TO_GRAVITY * roll
-      if t < LOOKAHEAD_TIME and abs(lat_accel) >= eff_limit:
-        target = -MAX_ACCEL_OFFSET
+      if t >= LOOKAHEAD_TIME:
         break
+      # Pure kinematic lateral demand + >=2 consecutive points (immune to windshield-mount roll bias
+      # and single-point vision noise on 25 mph residential curves; Issue #24b).
+      lat_accel = abs(v * yaw_rate)
+      if lat_accel >= eff_limit:
+        consec += 1
+        if consec >= 2:
+          target = -MAX_ACCEL_OFFSET
+          break
+      else:
+        consec = 0
     max_step = MAX_OFFSET_JERK * self.dt
     self.accel_offset = float(np.clip(target, self.accel_offset - max_step, self.accel_offset + max_step))
     return self.accel_offset
@@ -215,7 +224,7 @@ class CurveSpeed:
             v_sharp = max(v_floor, math.sqrt(CRUISE_SHARP_CURV_LAT_A / curv))
             if v_ego > v_sharp:
               need = (v_sharp * v_sharp - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
-              sharp_max_brake = float(np.interp(curv, [CRUISE_SHARP_CURV_START, 0.0150], [1.10, 1.25]))
+              sharp_max_brake = float(np.interp(curv, [CRUISE_SHARP_CURV_START, 0.0160], [0.95, 1.25]))
               best_brake_need = min(best_brake_need, max(-sharp_max_brake, need))
       else:
         consec_high_curv = 0
@@ -269,7 +278,14 @@ class CurveSpeed:
       self._shortfall_s += self.dt
     else:
       self._shortfall_s = max(0.0, self._shortfall_s - 2.0 * self.dt)
-    if self._shortfall_s >= STEER_SHORTFALL_CONFIRM_S:
+    # Require longer confirmation below 36 mph (16 m/s) to exceed 20 Hz CAN-FD truck actuator lag on
+    # gentle 25 mph residential bends (Issue #24b) while keeping fast 0.15 s protection above 40 mph or on steer_limited.
+    confirm_s = (
+      STEER_SHORTFALL_CONFIRM_S
+      if (bool(steer_limited) or v_ego >= 18.0)
+      else float(np.interp(v_ego, [14.0, 18.0], [STEER_SHORTFALL_LOW_SPEED_CONFIRM_S, STEER_SHORTFALL_CONFIRM_S]))
+    )
+    if self._shortfall_s >= confirm_s:
       shave_ready = (
         (bool(steer_limited) and self._shortfall_s >= 0.30)
         or (meas_abs < 0.82 * des_abs and self._shortfall_s >= STEER_SHORTFALL_SHAVE_S)

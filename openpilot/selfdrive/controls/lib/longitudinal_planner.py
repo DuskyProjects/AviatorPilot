@@ -847,11 +847,13 @@ class LongitudinalPlanner:
       non_lead_floor = min((c[0] for c in candidates if c[1] not in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.lead1)),
                            default=feathered_lead)
       output_a_target = min(feathered_lead, non_lead_floor)
-    # Finish committed stop-line stops cleanly to 0.0 mph instead of creeping past at 2-3 mph.
+    # Finish committed stop-line stops cleanly to 0.0 mph instead of creeping past at 2-3 mph,
+    # slewed smoothly at 1.5 m/s^3 so final-4 m entry never injects an abrupt hydraulic brake step.
     if (self.force_stop_plan.forcing and self.output_should_stop and not reset_state and not self.fcw and
         0.05 < v_ego < 1.5 and self.force_stop_plan.tracked_distance_m <= 4.0 and
         not any(lead.present for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo))):
-      output_a_target = min(output_a_target, -0.90)
+      crawl_cmd = max(-0.90, min(a_prev, 0.0) - 1.5 * self.dt)
+      output_a_target = min(output_a_target, crawl_cmd)
     if conditional_handoff is None:
       self.experimental_release.reset()
     else:
@@ -961,8 +963,8 @@ class LongitudinalPlanner:
     hold.forceStopBraking = bool(self.force_stop_distance_braking and self.force_stop_plan.forcing and
                                 self.force_stop_plan.should_stop)
     hold.forceStopEpisodeMonoTime = self.force_stop_plan.episode_ns
-    pm.send('longitudinalPlan', plan_send)
     hold.departureAlertKind, hold.departureAlertMonoTime = self.departure_notifications.sample(sm, self.CP, self)
     hold.extraBoostMps2 = float(self.extra_boost_mps2)
+    pm.send('longitudinalPlan', plan_send)
     pm.send('starpilotLongitudinalPlan', companion)
 

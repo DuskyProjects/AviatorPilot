@@ -54,7 +54,7 @@ DISTURBANCE_MAX_ACCEL = 0.55
 DISTURBANCE_OBS_MAX_ACCEL = 1.15
 DISTURBANCE_DEADBAND_ACCEL = 0.04
 DISTURBANCE_TAU_S = 1.1
-DISTURBANCE_MIN_SPEED = 10.0
+DISTURBANCE_MIN_SPEED = 14.0
 MAX_CORRECTION_JERK = 1.0
 ENCROACH_START_CLEARANCE_M = 1.35
 ENCROACH_FULL_CLEARANCE_M = 1.10
@@ -754,6 +754,7 @@ class LaneCenteringController:
     self._dist_last_curv: float | None = None
     self._dist_last_clock = 0.0
     self._dist_prev_meas = 0.0
+    self._dist_meas_hist: deque[float] = deque(maxlen=2)
     self._preserve_trim_on_guard = False
 
   def _clear_disturbance(self) -> None:
@@ -764,6 +765,7 @@ class LaneCenteringController:
     self._dist_last_curv = None
     self._dist_last_clock = 0.0
     self._dist_prev_meas = 0.0
+    self._dist_meas_hist.clear()
     self._preserve_trim_on_guard = False
 
   def _update_disturbance_accel(
@@ -779,10 +781,11 @@ class LaneCenteringController:
     """Estimate steady external lateral acceleration (road crown, crosswind, alignment pull).
 
     Comparing actual ground-track curvature (road_curv - d(heading_slope)/dt / v) against
-    measured steering curvature isolates real steady chassis disturbances (<= 0.45 m/s^2)
-    without ever reacting to curves, transient steering lag, or static frozen-geometry frames.
+    delay-aligned measured steering curvature isolates real steady chassis disturbances on
+    fast suburban/highway roads (>= 17 m/s) without reacting to curves, gore-anchor jumps,
+    or pinion-vs-camera phase lag at 25-35 mph city speeds (Issue #25a).
     """
-    if (self._tracker.side is not None or speed < DISTURBANCE_MIN_SPEED or
+    if (self._tracker.side is not None or self._tracker.gore_anchor or speed < DISTURBANCE_MIN_SPEED or
         heading_slope is None or road_curv is None or abs(road_curv) > 0.0040):
       self._disturbance_accel *= math.exp(-dt / 4.0)
       if abs(self._disturbance_accel) < 1e-4:
@@ -791,28 +794,39 @@ class LaneCenteringController:
       self._dist_last_near = None
       self._dist_last_curv = None
       self._dist_last_sample_id = None
+      self._dist_meas_hist.clear()
       return
     if sample_id != self._dist_last_sample_id:
+      self._dist_meas_hist.append(measured)
+      aligned_meas = self._dist_meas_hist[0] if len(self._dist_meas_hist) >= 2 else measured
       if self._dist_last_slope is not None and self._dist_last_near is not None:
         dt_m = self._position_clock - self._dist_last_clock
         geom_moved = abs(near - self._dist_last_near) > 1e-6 or abs(heading_slope - self._dist_last_slope) > 1e-6
         if geom_moved and 0.02 <= dt_m <= 0.25:
           d_slope_dt = (heading_slope - self._dist_last_slope) / dt_m
           k_ground = road_curv - d_slope_dt / speed
-          meas_mid = 0.5 * (self._dist_prev_meas + measured)
+          meas_mid = 0.5 * (self._dist_prev_meas + aligned_meas)
           a_dist_obs = (k_ground - meas_mid) * speed * speed
           if math.isfinite(a_dist_obs) and abs(a_dist_obs) <= DISTURBANCE_OBS_MAX_ACCEL:
+            # Smoothly scale disturbance cap with speed (0 at 14 m/s -> 0.55 m/s^2 at 22 m/s) so
+            # 25-35 mph suburban roads cannot build multi-mrad/m bias while highways keep full crosswind rejection.
+            eff_dist_max = DISTURBANCE_MAX_ACCEL * clip_scalar((speed - DISTURBANCE_MIN_SPEED) / 8.0, 0.0, 1.0)
             alpha = dt_m / (DISTURBANCE_TAU_S + dt_m)
             self._disturbance_accel = clip_scalar(
               self._disturbance_accel + alpha * (a_dist_obs - self._disturbance_accel),
-              -DISTURBANCE_MAX_ACCEL, DISTURBANCE_MAX_ACCEL,
+              -eff_dist_max, eff_dist_max,
             )
+          else:
+            # Decay gently on transient spikes rather than freezing a biased disturbance estimate.
+            self._disturbance_accel *= math.exp(-dt_m / 3.0)
+            if abs(self._disturbance_accel) < 1e-4:
+              self._disturbance_accel = 0.0
       self._dist_last_sample_id = sample_id
       self._dist_last_slope = heading_slope
       self._dist_last_near = near
       self._dist_last_curv = road_curv
       self._dist_last_clock = self._position_clock
-      self._dist_prev_meas = measured
+      self._dist_prev_meas = aligned_meas
 
   def _clear_edge_memory(self) -> None:
     self._edge_side = None
@@ -1669,16 +1683,18 @@ class LaneCenteringController:
             # and full painted-line anti-encroachment authority intact near lane boundaries (Route 38).
             cw_mask = clip_scalar((0.34 - abs(position_error)) / 0.10, 0.0, 1.0)
             target *= 1.0 - CURVE_WEAVE_MAX_ATTEN * curve_hunt * cw_mask
-          # Bounded disturbance-observer feedforward for verified crosswind/crown pushes:
+          # Bounded disturbance-observer feedforward for verified highway crosswind/crown pushes
+          # (smooth C0 ramp 18 -> 22 m/s = 40 -> 49 mph; strictly 0 on 25-35 mph city streets):
           # bridges the initial trim ramp cleanly and seamlessly fades to 0 as _position_trim takes over.
           dist_ff_acc = 0.0
-          if dist_aligned and remaining_frac >= 0.35 and abs(position_error) > CENTER_ERROR_DEADBAND:
+          dist_ff_speed = clip_scalar((speed - 18.0) / 4.0, 0.0, 1.0)
+          if dist_aligned and dist_ff_speed > 0.0 and remaining_frac >= 0.35 and abs(position_error) > CENTER_ERROR_DEADBAND:
             err_gate = clip_scalar((abs(position_error) - CENTER_ERROR_DEADBAND) / 0.08, 0.0, 1.0)
             trim_cov = clip_scalar(
               (-self._position_trim / self._disturbance_accel) if (self._position_trim * self._disturbance_accel < 0.0) else 0.0,
               0.0, 1.0,
             )
-            ff_mag = clip_scalar(0.95 * (abs(self._disturbance_accel) - 0.06), 0.0, 0.32) * err_gate * (1.0 - trim_cov)
+            ff_mag = clip_scalar(0.95 * (abs(self._disturbance_accel) - 0.06), 0.0, 0.32) * dist_ff_speed * err_gate * (1.0 - trim_cov)
             dist_ff_acc = math.copysign(ff_mag, -self._disturbance_accel)
           target = clip_scalar(target + (self._position_trim + dist_ff_acc) / speed / speed, -corr_ceiling, corr_ceiling)
           closing_release = (
@@ -1756,7 +1772,10 @@ class LaneCenteringController:
       base_tau = RELEASE_TAU
     elif position_error_now is not None:
       cl_blend = clip_scalar((abs(position_error_now) - 0.005) / 0.025, 0.0, 1.0)
-      base_tau = ACQUIRE_TAU - 0.18 * cl_blend - 0.11 * restore_frac
+      # Preserve calm phase margin at 25-35 mph city speeds (0.32 s) while opening crisp 0.22 s
+      # suburban/highway response (>= 21 m/s) and 0.11 s active boundary-encroachment recovery (Issue #25a).
+      speed_tight = clip_scalar((speed - 15.5) / 5.5, 0.0, 1.0)
+      base_tau = ACQUIRE_TAU - (0.08 + 0.10 * speed_tight) * cl_blend - 0.11 * restore_frac
     else:
       base_tau = ACQUIRE_TAU
     tau = base_tau + 0.08 * hwy_calm

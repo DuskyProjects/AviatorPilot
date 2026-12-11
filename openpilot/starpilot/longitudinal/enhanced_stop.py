@@ -488,7 +488,11 @@ class EnhancedStop:
           # A sign can confirm the hold without replacing a moving model approach with an abrupt braking target.
           if (not vision_handoff or distance_target(speed, frame.acceleration_mps2, sign_distance * .93,
                                                     frame.actuator_delay_s + DT_MDL) >= -SIGN_LONG_PATH_MAX_DECEL):
-            self.distance = sign_distance
+            if tune.smooth_handoff and self.sign_distance_committed and not self.stop_requested and self.distance > 0.:
+              # Smooth subsequent pinhole vision range updates into odometry countdown (prevents stop-sign brake sawtooth).
+              self.distance += 0.25 * (sign_distance - self.distance)
+            else:
+              self.distance = sign_distance
             self.sign_distance_committed = True
           elif (vision_handoff and permitted and not frame.lead_present and frame.sign and self.sign_confirmed and self.vision_samples >= 2 and
                 0. < speed <= 5. and frame.acceleration_mps2 < 0. and self.braking_samples and

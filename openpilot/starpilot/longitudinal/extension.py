@@ -57,6 +57,10 @@ class LongitudinalExtension:
     self.ignore_cruise_standstill = bool(getattr(self.vehicle_policy, "ignore_cruise_standstill", False) or
       CP.autoResumeSng and toyota_resume_supported(CP) or
       getattr(startup_preferences, "toyota_sng", False) and toyota_sng_eligible(CP))
+    self.ford_pcm_resume = bool(
+      CP.brand == "ford" and CP.openpilotLongitudinalControl and CP.autoResumeSng and
+      not (CP.passive or CP.dashcamOnly or CP.notCar)
+    )
 
   def qualify_resume(self, default, *, preferences, inputs):
     if self.resume_policy is None or not preferences.volt_sng:
@@ -119,6 +123,21 @@ class LongitudinalExtension:
                     not CS.stockAeb and CS.cruiseState.enabled and not CS.brakePressed and not CS.gasPressed and
                     not should_stop and not context.force_stop_braking and math.isfinite(a_target) and a_target >= 0.1 and
                     self.toyota_output.moving_lead_for_resume(context.leads))
+      return LongCtrlState.pid if can_resume else LongCtrlState.stopping
+    if (self.ford_pcm_resume and active and CS.standstill and CS.cruiseState.standstill):
+      # On Ford OP-long platforms (Mach-E, Lightning, Aviator, etc.) openpilot owns ACCDATA (0x186).
+      # PCM holds EngBrakeData.AccStopMde_D_Rq == 3 (cruiseState.standstill) until openpilot clears
+      # AccStopStat_B_Rq and commands positive propulsion; staying in stopping deadlocks launch (Issue #26).
+      can_resume = (not should_stop and not context.force_stop_braking and
+                    math.isfinite(a_target) and a_target >= 0.1 and
+                    CS.canValid and not CS.canTimeout and
+                    CS.cruiseState.available and CS.cruiseState.enabled and
+                    not CS.stockAeb and not CS.accFaulted and
+                    not CS.brakePressed and not CS.gasPressed and
+                    not CS.doorOpen and not CS.seatbeltUnlatched and
+                    not CS.steerFaultPermanent and
+                    CS.gearShifter in (car.CarState.GearShifter.drive, car.CarState.GearShifter.low,
+                                       car.CarState.GearShifter.sport))
       return LongCtrlState.pid if can_resume else LongCtrlState.stopping
     if (self.toyota_stopped_lead and self.toyota_output is not None and active and previous_state == LongCtrlState.stopping and
         state != LongCtrlState.off and not should_stop and not CS.brakePressed and
@@ -199,7 +218,8 @@ def create_extension(cp, startup_preferences=None):
   extension = LongitudinalExtension(cp, startup_preferences)
   if (extension.vehicle_policy is None and extension.toyota_output is None and extension.ioniq6_start is None and
       extension.bolt_mode is None and extension.stopping_policy is None and extension.stopping_decel_rate == 1.0 and
-      not extension.ignore_cruise_standstill and not extension.force_stop_distance_braking and not extension.toyota_pedal_resume):
+      not extension.ignore_cruise_standstill and not extension.force_stop_distance_braking and
+      not extension.toyota_pedal_resume and not extension.ford_pcm_resume):
     return None
   return extension
 

@@ -101,6 +101,39 @@ class ForceStopBrakingTests(TestCase):
     # 4. FCW still retains immediate un-slewed emergency authority.
     self.assertEqual(smooth_handoff_target(5.5, -2.6, 3.7, 0.20, -2.6, 0.05, should_stop=True, fcw=True), -3.5)
 
+  def test_cycle17_stop_sign_anti_pumping_ieee754_and_bidirectional_slew(self):
+    """Issue #24a: no IEEE-754 zero-collapse and bidirectional jerk limiting prevents 1 Hz brake pumping."""
+    # 1. IEEE-754 guard: speed + (-speed/delay)*delay == +1.4e-17 must never return 0.0 m/s^2.
+    for v_cm in range(6, 120):
+      v = v_cm * 0.01
+      cmd = distance_target(v, -v / 0.20 - 0.5, 3.0, 0.20, existing_brake=True)
+      self.assertLessEqual(cmd, -0.4)
+    # 2. Post-handoff upward brake release must be smoothly slew-limited (no -1.80 -> -0.17 dump).
+    up = smooth_handoff_target(1.8, -1.8, 4.4, 0.20, -1.8, 0.05, should_stop=True)
+    self.assertIsNotNone(up)
+    assert up is not None
+    self.assertLessEqual(up, -1.8 + 1.5 * 0.05 + 1e-6)
+    # 3. Approach envelope uses monotone kinematic demand (no a_ego feedback ON/OFF chatter).
+    v, d, a_real, a_kf, a_prev = 12.0, 32.0, 0.0, 0.0, 0.0
+    dt, q, on_off, was_on = 0.05, [0.0, 0.0, 0.0], 0, False
+    for _ in range(220):
+      if v <= 0.05:
+        break
+      should_stop = d <= 4.5
+      sh = smooth_handoff_target(v, a_kf, max(0.0, d * 0.93 - 0.15), 0.20, a_prev, dt, should_stop=should_stop)
+      if not should_stop and (sh is not None) != was_on:
+        on_off += 1
+      was_on = sh is not None
+      a_cmd = sh if (should_stop and sh is not None) else (min(-2.0, sh) if sh is not None else -2.0)
+      q.append(a_cmd)
+      a_real += (dt / (0.22 + dt)) * (q.pop(0) - a_real)
+      a_kf += (dt / (0.10 + dt)) * (a_real - a_kf)
+      v = max(0.0, v + a_real * dt)
+      d -= v * dt
+      a_prev = a_cmd
+    self.assertLessEqual(on_off, 2)
+    self.assertGreater(d, 0.0)
+
 
 class NativeForceStopBrakingTests(TestCase):
   def test_actual_inputs_control_hold_and_can_request(self):

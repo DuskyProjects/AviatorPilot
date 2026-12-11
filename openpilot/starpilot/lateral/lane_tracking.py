@@ -115,7 +115,9 @@ class SingleLineTracker:
         if width < min_w:
           raise ValueError
         flare_spread = widths[2] - widths[0]
-        widening_flare = self.width is not None and flare_spread > 0.06 and width > self.width + 0.04
+        # Only treat gradual widening as an exit-ramp gore flare above neighborhood speeds (>= 16 m/s / 36 mph)
+        # so legitimate 25-35 mph suburban lane-width changes (3.0 -> 3.8 m) never freeze width (Issue #25a).
+        widening_flare = speed >= 16.0 and self.width is not None and flare_spread > 0.15 and width > self.width + 0.12
         max_age = self.GORE_MAX_AGE if (self.gore_anchor or widening_flare) else self.WIDTH_MAX_AGE
         max_dist = self.GORE_MAX_DISTANCE if (self.gore_anchor or widening_flare) else self.WIDTH_MAX_DISTANCE
         recent_width = (
@@ -149,7 +151,7 @@ class SingleLineTracker:
         # at 0.5 * width instead of averaging into the gore or dropping out mid-ramp.
         # Check asymmetry across near/mid/far samples so anchoring stays locked as the gore passes under the car!
         gore_anchor_y = None
-        if recent_width and self.width is not None and (over_wide or max(widths) > self.width + 0.28):
+        if recent_width and self.width is not None and (over_wide or (speed >= 16.0 and max(widths) > self.width + 0.28)):
           position = self._points(model.position)
           if position is not None:
             best_asym = 0.0

@@ -2349,6 +2349,26 @@ class TestUniversalCurbGuard(unittest.TestCase):
     first_ol = c_ol.update(observation(m_off, base_curvature=0.0, measured_curvature=None, speed_mps=25.0, lateral_delay_s=None))
     self.assertGreater(first_cl.correction, first_ol.correction * 1.35)
 
+  def test_cycle17_suburban_straight_never_latches_gore_or_disturbance_bias(self):
+    """Issue #25a: 25-35 mph suburban lane widening and pinion-vs-camera lag must not latch gore_anchor or disturbance bias."""
+    ctrl = LaneCenteringController()
+    settings = LaneCenteringSettings(enabled=True, e2e_authority=0.35, strength=1.0)
+    # 1. Establish 3.10 m suburban street at 30 mph (13.4 m/s), then widen to 3.75 m while slightly right of center.
+    for tick in range(15):
+      ctrl.update(observation(
+        model(left=-1.55, right=1.55, prob=0.95, std=0.06),
+        base_curvature=0.0, measured_curvature=0.0, speed_mps=13.4,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.24,
+      ))
+    for tick in range(15, 45):
+      ctrl.update(observation(
+        model(left=-2.45, right=1.30, prob=0.95, std=0.06),
+        base_curvature=0.0, measured_curvature=-0.0005, speed_mps=13.4,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.24,
+      ))
+    self.assertFalse(ctrl._tracker.gore_anchor)
+    self.assertEqual(ctrl._disturbance_accel, 0.0)
+
 
 class TestCenteredDamping(unittest.TestCase):
   def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):

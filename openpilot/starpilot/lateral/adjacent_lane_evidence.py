@@ -46,17 +46,24 @@ def adjacent_lane_available(model, direction: int, minimum_width_m: float) -> bo
       return False
     xs, ys = inner_points
     # Signed outward distance from ego's side lane line: direction=-1 (left) uses -y, direction=+1 (right) uses +y.
-    # Clamp usable adjacent width to min(lane_width, edge_width) when a painted outer line is visible instead
-    # of zeroing the lane when a curb sits slightly inside the outer line; when no outer lane line is visible
-    # (prob < 0.25, e.g. curbed city streets where modelV2's unconfident prior sits ~2.4-2.7 m), use edge_width
-    # directly so the real paved road width governs while close curbs/shoulders remain strictly blocked (Issue #21a).
+    # Evaluate over the near/mid maneuver horizon (x <= 40 m) instead of all 0..192 m (whose median sits at 48 m)
+    # so far-field bends, intersections, or outer-line taper do not block open city/suburban lane changes (Issue #25b).
+    # Clamp usable adjacent width to min(lane_width, edge_width) only when an outer lane line is confidently painted
+    # (prob >= 0.50); otherwise govern by real paved edge_width so weak priors never falsely veto open lanes.
     raw_lane_distances = [direction * (_at(outer_points, x) - y) for x, y in zip(xs, ys, strict=True)]
     raw_edge_distances = [direction * (_at(edge_points, x) - y) for x, y in zip(xs, ys, strict=True)]
     if not all(math.isfinite(value) for value in raw_lane_distances + raw_edge_distances):
       return False
-    lane_width = max(0.0, median(raw_lane_distances))
-    edge_width = max(0.0, median(raw_edge_distances))
-    width = min(lane_width, edge_width) if model.laneLineProbs[outer] >= 0.25 else edge_width
+    near_idx = [i for i, x in enumerate(xs) if x <= 40.0]
+    if len(near_idx) >= 3:
+      lane_samples = [raw_lane_distances[i] for i in near_idx]
+      edge_samples = [raw_edge_distances[i] for i in near_idx]
+    else:
+      lane_samples = raw_lane_distances
+      edge_samples = raw_edge_distances
+    lane_width = max(0.0, median(lane_samples))
+    edge_width = max(0.0, median(edge_samples))
+    width = min(lane_width, edge_width) if model.laneLineProbs[outer] >= 0.50 else edge_width
     return width >= minimum_width_m
   except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
     return False

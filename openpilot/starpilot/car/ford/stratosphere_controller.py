@@ -74,10 +74,12 @@ _STALL_HOLD_S = 0.5
 _STALL_COOLDOWN_S = 2.0
 _STALL_MAX_BLIPS = 3
 _STALL_PROGRESS_EPS = 0.00002
-_PRESS_BLIP_MIN_S = 0.5
+_PRESS_BLIP_MIN_S = 0.25
 _CANFD_ATTEN_HOLD_S = 0.70
 _CANFD_ATTEN_MIN_DES = 0.0008
 _CANFD_ATTEN_MIN_GAP = 0.0006
+_CANFD_ATTEN_MIN_DES_CANFD = 0.00055
+_CANFD_ATTEN_MIN_GAP_CANFD = 0.00045
 _BLIP_MAX_PATH_ANGLE = 0.10
 
 # Shared speed schedules (uniform across all platforms: highway dampening strictly isolated > 41 mph)
@@ -1373,10 +1375,12 @@ class StratosphereController:
     # Straightaway silent-attenuation backstop (ALL Ford/Lincoln angle platforms — CD6, CAN-FD, and C2/CD4):
     # if hands-free recovery curvature >= 0.8 /km is ignored (< 35% delivered or wrong sign) with zero progress
     # toward target for >= 0.70 s while straight, pulse Mode 0 to wake the PSCM before lane departure.
+    atten_min_des = _CANFD_ATTEN_MIN_DES_CANFD if self._is_canfd else _CANFD_ATTEN_MIN_DES
+    atten_min_gap = _CANFD_ATTEN_MIN_GAP_CANFD if self._is_canfd else _CANFD_ATTEN_MIN_GAP
     canfd_atten = (
       not CS.out.steeringPressed and not self.lane_change and v_ego > 9.0
-      and abs(desired_curvature) >= _CANFD_ATTEN_MIN_DES
-      and abs(stall_gap) >= _CANFD_ATTEN_MIN_GAP
+      and abs(desired_curvature) >= atten_min_des
+      and abs(stall_gap) >= atten_min_gap
       and (current_curvature * desired_curvature <= 0.0 or abs(current_curvature) < 0.35 * abs(desired_curvature))
       and not steering_responding
     )

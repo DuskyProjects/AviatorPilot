@@ -1115,6 +1115,76 @@ class TestDeepAuditBatchD(unittest.TestCase):
       ch = lc._update_curve_weave_intensity(err, 19.0, 0.0015, 0.05)
     self.assertGreater(ch, 0.50)
 
+  def test_cycle17_ford_mache_standstill_resume_downhill_release_and_curve_speed(self):
+    """Issues #24b, #26: Ford OP-long PCM standstill resume, downhill brake release, KF noise, and gentle 25 mph curves."""
+    from types import SimpleNamespace
+    from opendbc.can import CANParser
+    from opendbc.car import Bus, gen_empty_fingerprint, structs
+    from opendbc.car.ford.carcontroller import CarController
+    from opendbc.car.ford.carstate import CarState
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import CAR, DBC
+    from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
+    from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+    from openpilot.selfdrive.modeld.constants import ModelConstants
+    from openpilot.starpilot.conditional_mode.projection import _ego_speed
+
+    # 1. Ford Mach-E OP-long releases LongCtrlState.stopping -> pid when cruiseState.standstill is True
+    #    and planner commands positive launch (clears AccStopMde_D_Rq==3 deadlock), staying stopped on blockers.
+    fp = gen_empty_fingerprint()
+    fp[0][0x5A] = 8
+    fp[2].update({0x3D6: 8, 0x186: 8})
+    cp = CarInterface.get_params(CAR.FORD_MUSTANG_MACH_E_MK1, fp, [], True, False, False)
+    lc = LongControl(cp)
+    cs = structs.CarState(canValid=True, standstill=True, vEgo=0.0, vEgoRaw=0.0, gearShifter='drive')
+    cs.cruiseState.available = cs.cruiseState.enabled = cs.cruiseState.standstill = True
+    for _ in range(10):
+      lc.update(True, cs, -0.5, True, (-3.5, 2.0))
+    self.assertEqual(lc.long_control_state, structs.CarControl.Actuators.LongControlState.stopping)
+    out = lc.update(True, cs, 0.9, False, (-3.5, 2.0))
+    self.assertEqual(lc.long_control_state, structs.CarControl.Actuators.LongControlState.pid)
+    self.assertGreater(out, 0.2)
+    # Must stay in stopping if brake is pressed or should_stop is True
+    cs_brk = structs.CarState(canValid=True, standstill=True, vEgo=0.0, brakePressed=True, gearShifter='drive')
+    cs_brk.cruiseState.available = cs_brk.cruiseState.enabled = cs_brk.cruiseState.standstill = True
+    lc.update(True, cs_brk, 0.9, False, (-3.5, 2.0))
+    self.assertEqual(lc.long_control_state, structs.CarControl.Actuators.LongControlState.stopping)
+
+    # 2. Downhill standstill launch clears AccBrkPrchg_B_Rq / AccBrkDecel_B_Rq even when pitch pulls accel_pitch < -0.10
+    state = CarState(cp)
+    state.update(state.get_can_parsers(cp))
+    controller = CarController(DBC[CAR.FORD_MUSTANG_MACH_E_MK1], cp)
+    controller.precharge_request = True
+    controller.brake_request = True
+    parser = CANParser(DBC[CAR.FORD_MUSTANG_MACH_E_MK1][Bus.pt], [('ACCDATA', 50)], controller.CAN.main)
+    cc = structs.CarControl(longActive=True, orientationNED=[0.0, -0.06, 0.0])  # ~-3.4 deg downhill
+    cc.actuators.accel = 0.45
+    cc.actuators.longControlState = 'pid'
+    state.out = cs.as_reader()
+    controller.frame = 0
+    _, msgs = controller.update(cc.as_reader(), state, 20_000_000)
+    parser.update([(20_000_000, [m for m in msgs if m[0] == 0x186])])
+    self.assertEqual(parser.vl['ACCDATA']['AccStopStat_B_Rq'], 0)
+    self.assertEqual(parser.vl['ACCDATA']['AccBrkPrchg_B_Rq'], 0)
+    self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 0)
+
+    # 3. Mach-E standstill wheel-speed KF noise (-0.015 m/s) clamps cleanly to 0.0 instead of None
+    self.assertEqual(_ego_speed(SimpleNamespace(vEgo=-0.015, vEgoRaw=0.0, standstill=True)), 0.0)
+    self.assertIsNone(_ego_speed(SimpleNamespace(vEgo=-0.015, vEgoRaw=0.2, standstill=False)))
+
+    # 4. Gentle 25 mph (11.18 m/s) residential curve (curv=0.010 /m -> 1.25 m/s^2) on 2948 kg Lightning
+    #    must not trigger sharp-curve braking or roll-biased E2E CurveSpeed offset.
+    cs_mod = CurveSpeed(0.05, max_lat_accel=lat_accel_limit_for_mass(2948.0))
+    v25 = 11.18
+    m_res = SimpleNamespace(
+      position=SimpleNamespace(x=[v25 * t for t in ModelConstants.T_IDXS], t=list(ModelConstants.T_IDXS)),
+      velocity=SimpleNamespace(x=[v25] * ModelConstants.IDX_N),
+      orientationRate=SimpleNamespace(z=[0.010 * v25] * ModelConstants.IDX_N),
+    )
+    cap = cs_mod.cruise_accel_cap(m_res, roll=0.05, v_ego=v25, a_cruise=0.5)
+    self.assertTrue(cap is None or cap >= 0.0)
+    self.assertEqual(cs_mod.update(m_res, roll=-0.08), 0.0)
+
 
 if __name__ == "__main__":
   unittest.main()

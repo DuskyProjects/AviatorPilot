@@ -48,8 +48,9 @@ def distance_target(speed, acceleration, distance, delay, *, existing_brake=Fals
     realized_accel = max(acceleration, -speed / delay)
   remaining = distance - speed * delay - .5 * realized_accel * delay**2 - STOP_RESERVE_M
   future_speed = speed + realized_accel * delay
-  if existing_brake and speed > 0.05 and future_speed <= 0.:
-    # Existing brake deceleration will already bring speed to zero within the actuator delay;
+  if existing_brake and speed > 0.05 and future_speed <= 1e-6:
+    # Existing brake deceleration will already bring speed to zero within the actuator delay
+    # (1e-6 tolerance guards IEEE-754 `speed + (-speed / delay) * delay == +1.4e-17 > 0` collapse);
     # hold gentle kinematic braking instead of returning 0.0 m/s^2 (release -> re-slam oscillation).
     kinematic = -speed**2 / (2 * max(distance - STOP_RESERVE_M, .01))
     target = max(MIN_ACCEL, min(-0.4, kinematic))
@@ -95,14 +96,25 @@ def smooth_handoff_target(
   obs_m = max(0.0, float(obstacle_m))
   raw_target = distance_target(v, float(a_ego), obs_m, float(delay), existing_brake=True, approach_decel=approach_decel)
   if not should_stop:
-    # Early kinematic safety envelope: only intervene before handoff when the model is genuinely
-    # coming in too hot (< -2.55 m/s^2 required) to stop cleanly before the stop bar.
-    if raw_target >= -2.55 or v < 2.5 or obs_m > 32.0:
+    # Early kinematic safety envelope: evaluate monotone pure-kinematic demand (immune to a_ego
+    # feedback oscillation!) with hysteresis + upward release slew so the approach guard never
+    # chatters ON/OFF at ~1 Hz (Issue #24a).
+    kinematic_req = distance_target(v, 0.0, obs_m, float(delay), existing_brake=False, approach_decel=approach_decel)
+    if v < 2.5 or obs_m > 34.0:
+      return None
+    if kinematic_req >= -2.55:
+      # Smoothly unwind with bounded upward release slew while transitioning out of approach braking
+      # instead of returning None in a single 50 ms tick (+1.5 m/s^2 hydraulic dump).
+      if not fcw and float(a_prev) < -2.10 and kinematic_req < -2.05:
+        return min(kinematic_req, float(a_prev) + 1.8 * dt)
       return None
     if fcw:
-      return raw_target
-    slew = 2.3 if raw_target > -2.95 else 3.4
-    return max(raw_target, min(float(a_prev), 0.0) - slew * dt)
+      return kinematic_req
+    slew = 2.3 if kinematic_req > -2.95 else 3.4
+    down_clamped = max(kinematic_req, min(float(a_prev), 0.0) - slew * dt)
+    if float(a_prev) < -0.25:
+      return min(down_clamped, min(0.0, float(a_prev) + 1.8 * dt))
+    return down_clamped
 
   stop_target = raw_target
   if not fcw:
@@ -117,9 +129,8 @@ def smooth_handoff_target(
     elif v < 2.5:
       stop_target = max(stop_target, min(-1.4, max(-3.2, kinematic_need - 0.5)))
 
-    # Progressive jerk limit across ALL speeds (eliminates the v >= 2.5 m/s slew bypass slam):
-    # calm 1.5..2.0 m/s^3 for comfortable stops, opening to 3.5..4.5 m/s^3 only when kinematic
-    # demand is genuinely urgent (< -2.6 m/s^2).
+    # Bidirectional progressive jerk limit across ALL speeds: prevents both downward brake slams
+    # and upward hydraulic brake dumps (Issue #24a stop-sign brake pumping on EV eBoosters).
     if v < 1.2:
       slew = 1.5
     elif kinematic_need >= -2.2 and stop_target > -2.4:
@@ -128,7 +139,10 @@ def smooth_handoff_target(
       slew = 2.8
     else:
       slew = 4.5
-    stop_target = max(stop_target, min(float(a_prev), 0.0) - slew * dt)
+    up_slew = 1.5 if v < 2.5 else 2.2
+    lower = min(float(a_prev), 0.0) - slew * dt
+    upper = min(0.0, float(a_prev) + up_slew * dt) if float(a_prev) < -0.05 else 0.0
+    stop_target = max(lower, min(stop_target, upper))
   return stop_target
 
 

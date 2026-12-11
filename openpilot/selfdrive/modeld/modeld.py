@@ -759,6 +759,9 @@ def main(demo=False):
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
+      # Refresh SubMaster after GPU inference (~33 ms on Chronos QCOM) so auto_evidence() evaluates
+      # live post-inference carState/carControl timestamps rather than a stale pre-inference snapshot (Issue #25b).
+      sm.update(0)
       car_state = sm['carState']
       direction = -1 if car_state.leftBlinker and not car_state.rightBlinker else (1 if car_state.rightBlinker and not car_state.leftBlinker else 0)
       mono_now_ns, boot_now_ns, clock_skew_ns = paired_clocks_ns()

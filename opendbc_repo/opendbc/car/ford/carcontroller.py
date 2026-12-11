@@ -89,7 +89,8 @@ def apply_ford_standstill_breakaway_gas(
   actuators.accel the tick VehStop_D_Stat clears. Fails closed if radarState is stale/unavailable
   or a close/stopped lead is detected.
   """
-  if (car_fingerprint not in FORD_10SPEED_ICE_CARS or not long_active or stopping or not standstill or
+  is_ford_ev = car_fingerprint in FORD_EV_CARS
+  if ((car_fingerprint not in FORD_10SPEED_ICE_CARS and not is_ford_ev) or not long_active or stopping or not standstill or
       brake_pressed or gas_pressed or fcw_active or not radar_valid or
       not math.isfinite(raw_accel) or raw_accel < 0.30):
     return float(gas), float(accel)
@@ -102,9 +103,12 @@ def apply_ford_standstill_breakaway_gas(
     d_rel2 = float(lead_two[0])
     if not math.isfinite(d_rel2) or d_rel2 < 3.5:
       return float(gas), float(accel)
-  # Gentle standstill-only nudge releases ABS Auto-Hold without pre-loading 10-speed ICE torque converter
-  # into a violent +2.2 m/s^2 launch lunge when VehStop_D_Stat clears.
-  breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 1.20], [0.75, 1.10])))
+  # Gentle standstill-only nudge releases ABS/BECM Auto-Hold without pre-loading 10-speed ICE torque
+  # converter or lunging Ford EVs when VehStop_D_Stat / AccStopMde_D_Rq clears.
+  if is_ford_ev:
+    breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 1.20], [0.55, 0.90])))
+  else:
+    breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 1.20], [0.75, 1.10])))
   # Lift gas to breakaway while keeping accel just above zero (+0.05) to release ABS hold cleanly
   # without poisoning self.accel if immediate braking follows on the next frame.
   return float(max(gas, breakaway)), float(max(accel, 0.05))
@@ -406,6 +410,10 @@ def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: f
     # and highway cut-in stops do not lose 3.5-4.0 m of stopping clearance waiting 1.0 s to ramp.
     jerk_limit = float(np.interp(-accel, [1.2, 1.8, 2.5], [3.5, 6.0, 14.0]))
     accel = max(accel, min(accel_last, 0.0) - jerk_limit * dt)
+    if car_fingerprint in FORD_EV_CARS and stopping and not standstill and accel_last < 0.0 and accel > accel_last:
+      # Bidirectional stopping-state release jerk limit (1.5 m/s^3) prevents Ford EV eBooster
+      # brake-pressure pumping on upward target wobble during stop-sign / red-light final roll (Issue #24a).
+      accel = min(accel, accel_last + 1.5 * dt)
   else:
     accel = max(accel, accel_last - 3.5 * dt)
   return float(accel), float(gas)
@@ -688,10 +696,14 @@ class CarController(CarControllerBase):
           precharge_thresh = -0.14
           brake_thresh = -0.18
         standstill_hold = stopping and (CS.out.standstill or CS.out.vEgo < 0.3)
+        downhill_launch_release = (
+          not standstill_hold and not stopping and CS.out.standstill and accel > 0.15 and gas > 0.15
+        )
+        ev_mid_stop_hold = is_ev and stopping and self.brake_request
         if not CC.longActive:
           self.precharge_request = False
           self.brake_request = False
-        elif not standstill_hold and accel_pitch_compensated > release_thresh:
+        elif downhill_launch_release or (not standstill_hold and not ev_mid_stop_hold and accel_pitch_compensated > release_thresh):
           self.precharge_request = False
           self.brake_request = False
         else:

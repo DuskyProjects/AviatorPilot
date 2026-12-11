@@ -63,7 +63,8 @@ def _radar_lead_departure_clear(sm, car, model, extent: float | None, *,
     if not all(math.isfinite(v) for v in vals):
       return False
     d_rel, v_lead, a_lead, y_rel, prob = vals
-    if not (3.75 <= d_rel <= 18.0 and v_lead >= 0.45 and a_lead >= -0.15 and abs(y_rel) <= 1.0 and prob >= 0.95):
+    y_limit = 1.0 if d_rel <= 18.0 else 1.4
+    if not (3.75 <= d_rel <= 35.0 and v_lead >= 0.45 and a_lead >= -0.15 and abs(y_rel) <= y_limit and prob >= 0.95):
       return False
     lead_two = radar.leadTwo
     if lead_two.present:
@@ -269,11 +270,21 @@ class EnhancedStopRuntime:
         self.vision_ranged_ns = vision_sign
         vision_distance = self.vision_stop.distance_m - float(car.vEgo) * (stamp - vision_sign) / 1e9
       dashboard_sign = dashboard_stop_sign(sm, now_ns=now_ns, drive_id=drive_id)
+      stop_curv = curvature[0] if curvature is not None else None
+      if stop_curv is not None and len(model.orientationRate.z) == len(model.velocity.x):
+        # Preserve geometric curvature when an E2E model slows down into a curve (v_pred < v_ego),
+        # so road_curvature's (v_pred / v_ego)^2 shrinkage cannot hide a real bend from EnhancedStop.
+        geom_k = 0.0
+        for r, v in zip(model.orientationRate.z, model.velocity.x, strict=True):
+          if math.isfinite(r) and math.isfinite(v) and v >= 3.0:
+            geom_k = max(geom_k, abs(float(r)) / float(v))
+        if geom_k > abs(stop_curv):
+          stop_curv = math.copysign(geom_k, stop_curv if stop_curv != 0.0 else 1.0)
       # A stationary forecast tail alone does not identify a fixed stop line.
       frame = StopFrame(stamp, ego_speed, horizon, light_context, horizon is not None and horizon < 50,
                         bool(model.action.shouldStop), bool(car.standstill), True, bool(car.gasPressed),
                         tracked is not None and tracked.tracked is True, bool(lead.present), float(lead.dRel), float(lead.vLead),
-                        raw_curve[1] if raw_curve is not None else False, curvature[0] if curvature is not None else None,
+                        raw_curve[1] if raw_curve is not None else False, stop_curv,
                         bool(car.leftBlinker or car.rightBlinker), float(car.steeringAngleDeg), resume_requested=resume_requested,
                         perception_available=perception_available, sign=dashboard_sign or vision_fresh,
                         dashboard_sign=dashboard_sign, vision_distance_m=vision_distance, always_hold=self.always_hold,

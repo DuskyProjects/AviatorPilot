@@ -53,7 +53,8 @@ class StoppedLeadRelease:
                   now_ns - int(sm.recv_time[name] * 1e9) <= MAX_AGE_NS for name in SOURCES) or
           not car.canValid or car.canTimeout or car.vehicleSensorsInvalid or car.accFaulted or
           car.doorOpen or car.seatbeltUnlatched or car.regenBraking or
-          not car.standstill or car.vEgoRaw != 0. or car.gearShifter != structs.CarState.GearShifter.drive or
+          not car.standstill or car.vEgoRaw != 0. or
+          car.gearShifter not in (structs.CarState.GearShifter.drive, structs.CarState.GearShifter.low) or
           not math.isfinite(car.vEgo) or abs(car.vEgo) > STANDSTILL_RELEASE_SPEED_MPS or
           car.gasPressed or car.brakePressed or not control.enabled or not control.longActive or
           not sm['selfdriveState'].enabled or sm['controlsState'].forceDecel or
@@ -114,7 +115,8 @@ class StoppedLeadRelease:
       if any(lead.radar and lead.radarTrackId < 0 or not all(math.isfinite(v) for v in
           (lead.dRel, lead.vLead, lead.aLeadK, lead.yRel, lead.modelProb)) or
           lead.vLead < .6 or lead.aLeadK < -.15 or
-          (not (farther_moving_l2 and slot == 1) and (not minimum_gap <= lead.dRel <= 18. or abs(lead.yRel) > 1.))
+          (not (farther_moving_l2 and slot == 1) and
+           (not minimum_gap <= lead.dRel <= 35. or abs(lead.yRel) > (1. if lead.dRel <= 18. else 1.4)))
           for slot, lead in leads):
         self.reset()
         return False

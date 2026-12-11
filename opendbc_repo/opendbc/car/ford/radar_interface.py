@@ -103,7 +103,7 @@ class RadarInterface(RadarInterfaceBase):
     self.clusters: list[Cluster] = []
     self.generic_canfd_lead = (CP.carFingerprint in FORD_CANFD_CARS and bool(CP.flags & FordFlags.CANFD) and
                                not CP.flags & ~int(FordFlags.CANFD | FordFlags.HAS_BSM))
-    self.v_rel_history = deque(maxlen=20)
+    self.v_rel_history = deque(maxlen=8)
 
     self.updated_messages = set()
     self.radar = DBC[CP.carFingerprint].get(Bus.radar)
@@ -216,7 +216,9 @@ class RadarInterface(RadarInterfaceBase):
     elif abs(velocity) < 1e-2:
       self.v_rel_history.append(distance - self.pts[0].dRel)
       velocity = sum(self.v_rel_history) / (len(self.v_rel_history) * 0.05)
-      if abs(self.pts[0].vRel - velocity) > 2.0:
+      # CAN-FD Steer_Assist_Data clamps CmbbObjRelLong_V_Actl <= 0, so positive opening speed is
+      # differentiated from 0.1 m quantized dRel; avoid spurious track cuts on normal launch bursts.
+      if abs(self.pts[0].vRel - velocity) > 3.5:
         self.pts[0].trackId = self.track_id
         self.track_id += 1
         self.v_rel_history.clear()
