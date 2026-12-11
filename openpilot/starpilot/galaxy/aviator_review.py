@@ -738,6 +738,7 @@ def analyze_route_segments(
   bookmarks: list[dict[str, Any]] = []
   longitudinal_events: list[dict[str, Any]] = []
   lateral_events: list[dict[str, Any]] = []
+  aol_drops: list[dict[str, Any]] = []
   from openpilot.starpilot.galaxy.plant_sysid import PlantSysIdAccumulator
   sysid = PlantSysIdAccumulator()
   segments_scanned = 0
@@ -788,8 +789,22 @@ def analyze_route_segments(
     steering_torque = 0.0
     brake_pressed = False
     gas_pressed = False
+    cruise_avail = False
+    cruise_en = False
+    recent_buttons: list[str] = []
+    recent_buttons_t = -1e9
+    last_events: list[str] = []
+    axis_mode = ""
+    axis_fault = ""
+    axis_lat = False
+    axis_long = False
+    axis_ack = False
+    panda_controls: bool | None = None
     lat_active = False
+    prev_lat_active = False
     long_active = False
+    prev_long_active = False
+    last_aol_drop_t = -1e9
     desired_curv = 0.0
     model_des_curv: float | None = None
     roll_rad: float | None = None
@@ -913,6 +928,7 @@ def analyze_route_segments(
           "pandaStates", "selfdriveState", "lateralDelay", "liveDelay", "logMessage",
           "longitudinalPlan", "starpilotLongitudinalPlan", "radarState", "userBookmark",
           "slcVisionObservation", "sendcan", "can", "vehicleParameters", "liveParameters",
+          "aolAxisState", "onroadEvents",
         ):
           continue
 
@@ -948,6 +964,14 @@ def analyze_route_segments(
           steering_torque = tq_val if math.isfinite(tq_val) else 0.0
           brake_pressed = bool(getattr(cs, "brakePressed", False))
           gas_pressed = bool(getattr(cs, "gasPressed", False))
+          cstate = getattr(cs, "cruiseState", None)
+          if cstate is not None:
+            cruise_avail = bool(getattr(cstate, "available", False))
+            cruise_en = bool(getattr(cstate, "enabled", False))
+          bevs = getattr(cs, "buttonEvents", ()) or ()
+          if bevs:
+            recent_buttons = [f"{getattr(b, 'type', '')}:{'1' if getattr(b, 'pressed', False) else '0'}" for b in bevs][:4]
+            recent_buttons_t = t_s
           sf = bool(cs.steerFaultTemporary or cs.steerFaultPermanent)
           if sf and not prev_steer_fault:
             steer_fault_episodes += 1
@@ -965,12 +989,51 @@ def analyze_route_segments(
             brake_pressed=brake_pressed,
           )
 
+        elif which == "aolAxisState":
+          ax = event.aolAxisState
+          axis_mode = str(getattr(ax, "mode", "") or "")
+          axis_fault = str(getattr(ax, "faultReason", "") or "")
+          axis_lat = bool(getattr(ax, "lateralActive", False))
+          axis_long = bool(getattr(ax, "longitudinalActive", False))
+          axis_ack = bool(getattr(ax, "nativeAcknowledged", False))
+
+        elif which == "onroadEvents":
+          evs = event.onroadEvents or ()
+          last_events = [str(getattr(e, "name", "")) for e in evs if getattr(e, "name", None)][:6]
+
         elif which == "carControl":
           cc = event.carControl
-          lat_active = bool(cc.latActive)
+          new_lat = bool(cc.latActive)
+          new_long = bool(getattr(cc, "longActive", False))
+          if prev_lat_active and not new_lat and cruise_avail and len(aol_drops) < 16 and (t_s - last_aol_drop_t) >= 0.5:
+            last_aol_drop_t = t_s
+            rel_s = round(max(0.0, t_s - seg_first_t), 1) if seg_first_t is not None else 0.0
+            aol_drops.append({
+              "seg": seg_num,
+              "atS": rel_s,
+              "speedMph": round(v_ego * 2.23693629, 1),
+              "longActiveBefore": prev_long_active,
+              "longActiveAfter": new_long,
+              "cruiseAvail": cruise_avail,
+              "cruiseEn": cruise_en,
+              "brake": brake_pressed,
+              "gas": gas_pressed,
+              "steerFault": prev_steer_fault,
+              "buttons": recent_buttons if (t_s - recent_buttons_t) <= 0.5 else [],
+              "events": last_events,
+              "axisMode": axis_mode or None,
+              "axisFault": axis_fault or None,
+              "axisLat": axis_lat,
+              "axisLong": axis_long,
+              "axisAck": axis_ack,
+              "pandaControls": panda_controls,
+            })
+          prev_lat_active = new_lat
+          prev_long_active = new_long
+          lat_active = new_lat
           if lat_active and t_s > 0.0:
             last_lat_active_t = t_s
-          long_active = bool(getattr(cc, "longActive", False))
+          long_active = new_long
 
         elif which == "longitudinalPlan":
           lp = event.longitudinalPlan
@@ -1082,12 +1145,15 @@ def analyze_route_segments(
 
         elif which == "pandaStates":
           any_fault = False
+          any_controls = False
           for ps in event.pandaStates:
+            if bool(getattr(ps, "controlsAllowed", False)):
+              any_controls = True
             fs = str(getattr(ps, "faultStatus", "none"))
             faults = getattr(ps, "faults", ())
             if (fs and fs != "none") or len(faults) > 0:
               any_fault = True
-              break
+          panda_controls = any_controls if len(event.pandaStates) > 0 else panda_controls
           if any_fault and not prev_panda_fault:
             panda_fault_episodes += 1
           prev_panda_fault = any_fault
@@ -1730,6 +1796,7 @@ def analyze_route_segments(
     "bookmarks": bookmarks,
     "longitudinalEvents": longitudinal_events,
     "lateralEvents": lateral_events,
+    **({"aolDrops": aol_drops} if aol_drops else {}),
     "plantSystemId": sysid.finalize(),
   }
 

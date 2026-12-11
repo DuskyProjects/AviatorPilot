@@ -276,3 +276,82 @@ def test_physical_ford_cancel_survives_raw_before_event_and_native_echo(fault):
     joined = sample(cp, later + 5_000_000, 4, ack, combined=False, event=False, raw_controls=False)
     assert not invoke(cp, cs, feedback, joined, later+5_000_000)
     assert feedback.ford_cancel is None
+
+
+@pytest.mark.parametrize('fault', [None, 'expired', 'gas', 'lat_denied', 'no_prior_brake'])
+def test_ford_quick_brake_tap_release_before_native_echo_retains_lateral(fault):
+  """Issue #23: brief Mach-E brake tap released <100 ms before 10 Hz aolSafetyWire echo keeps AOL."""
+  cp, cs, feedback, _, native, _ = fixture()
+  cs.cruiseState.enabled = False
+  cs.brakePressed = fault != 'no_prior_brake'
+  t_press = NOW + 20_000_000
+  braked = sample(cp, t_press, 2, native, combined=False, event=True, raw_controls=False)
+  change(braked, 'onroadEvents', lambda e: setattr(e[0], 'name', 'pedalPressed'))
+  if fault != 'no_prior_brake':
+    assert not invoke(cp, cs, feedback, braked, t_press)
+    assert feedback.ford_brake_event is not None
+
+  # Driver releases brake before pandad publishes the 10 Hz longitudinalAllowed=False echo.
+  cs.brakePressed = False
+  cs.gasPressed = fault == 'gas'
+  t_rel = NOW + (225_000_000 if fault == 'expired' else 40_000_000)
+  released = sample(cp, t_rel, 3, native, combined=False, event=True, raw_controls=False)
+  change(released, 'onroadEvents', lambda e: setattr(e[0], 'name', 'pedalPressed'))
+  if fault == 'lat_denied':
+    wire(released, replace(native, lateralAllowed=False))
+  retained = feedback._native_long_withdrawal_lateral_current(
+    released, cp, cs, released['aolAxisState'], t_rel, latched=True, producer='producer')
+  assert (retained is not None) == (fault is None)
+  if fault is None:
+    assert not invoke(cp, cs, feedback, released, t_rel)
+    ack = replace(native, observedMonoTime=t_rel, validUntilMonoTime=t_rel + 200_000_000,
+                  sourcePandaStatesMonoTime=t_rel, requestedLongitudinal=False, longitudinalAllowed=False,
+                  pandaInventory=(replace(native.pandaInventory[0], controlsAllowed=False),))
+    joined = sample(cp, t_rel + 5_000_000, 4, ack, combined=False, event=False, raw_controls=False)
+    assert not invoke(cp, cs, feedback, joined, t_rel + 5_000_000)
+    assert feedback.ford_brake_event is None
+
+
+@pytest.mark.parametrize('fault', [None, 'expired', 'gas', 'lat_denied', 'raw_fault'])
+def test_ford_early_pcm_drop_before_selfdrived_event_retains_without_renewing_lease(fault):
+  """Issue #23: 0x165 cruise drop & pandaStates arriving 10 ms before selfdrived pcmDisable keeps AOL."""
+  cp, cs, feedback, _, native, _ = fixture()
+  # Tick 1: healthy combined baseline was already observed at NOW.
+  # Tick 2 (10 ms later): 0x165 dropped cruiseState.enabled and pandaStates dropped controlsAllowed,
+  # while selfdrived has not yet published a new aolAxisState or pcmDisable event.
+  cs.cruiseState.enabled = False
+  cs.gasPressed = fault == 'gas'
+  t_early = NOW + (31_000_000 if fault == 'expired' else 10_000_000)
+  early = sample(cp, NOW, 1, native, combined=True, event=False, raw_controls=False)
+  early.logMonoTime['pandaStates'] = t_early
+  if fault == 'lat_denied':
+    wire(early, replace(native, lateralAllowed=False))
+  if fault == 'raw_fault':
+    change(early, 'pandaStates', lambda slots: setattr(slots[0], 'safetyRxChecksInvalid', True))
+  before_sig = feedback.signature
+  failed = invoke(cp, cs, feedback, early, t_early)
+  assert failed == (fault is not None)
+  assert feedback.signature == before_sig
+  if fault is None:
+    # Next tick (20 ms): selfdrived publishes pcmDisable + lateralOnly -> normal path takes over.
+    joined_axis = sample(cp, NOW + 20_000_000, 2, native, combined=False, event=True, raw_controls=False)
+    assert not invoke(cp, cs, feedback, joined_axis, NOW + 20_000_000)
+
+
+def test_ford_cancel_before_axis_drops_longitudinal_retains_lateral():
+  """Issue #23: cancel button captured even if pandaStates drops before aolAxisState clears desiredLongitudinal."""
+  cp, cs, feedback, _, native, _ = fixture()
+  cs.cruiseState.enabled = True
+  cs.buttonEvents = [{'type': 'cancel', 'pressed': True}]
+  t1 = NOW + 10_000_000
+  pressed = sample(cp, t1, 2, native, combined=True, event=False, raw_controls=True)
+  assert not invoke(cp, cs, feedback, pressed, t1)
+  assert feedback.ford_cancel is not None
+
+  # Next tick: 0x165 & pandaStates drop controlsAllowed while aolAxisState is still combined=True.
+  cs.cruiseState.enabled = False
+  cs.buttonEvents = []
+  t2 = NOW + 20_000_000
+  pre_axis = sample(cp, t2, 3, native, combined=True, event=False, raw_controls=False)
+  assert not invoke(cp, cs, feedback, pre_axis, t2)
+

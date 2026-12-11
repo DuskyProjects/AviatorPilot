@@ -525,6 +525,9 @@ def _summarize_review_dict(raw: dict[str, Any], *, source: str = "cached_latest"
   lat_events = [e for e in (raw.get("lateralEvents") or []) if isinstance(e, dict)][:20]
   if lat_events:
     summary["lateralEvents"] = lat_events
+  aol_drops = [e for e in (raw.get("aolDrops") or []) if isinstance(e, dict)][:16]
+  if aol_drops:
+    summary["aolDrops"] = aol_drops
   if isinstance(raw.get("plantSystemId"), dict):
     summary["plantSystemId"] = raw["plantSystemId"]
   if isinstance(raw.get("longitudinal"), dict):
@@ -1017,8 +1020,9 @@ def _render_issue_markdown(
     bookmarks = latest_drive.get("bookmarks") or []
     long_events = latest_drive.get("longitudinalEvents") or []
     lat_events = latest_drive.get("lateralEvents") or []
+    aol_drops = latest_drive.get("aolDrops") or []
     plant_sysid = latest_drive.get("plantSystemId") if isinstance(latest_drive.get("plantSystemId"), dict) else None
-    drive_meta = {k: v for k, v in latest_drive.items() if k not in ("bookmarks", "longitudinalEvents", "lateralEvents", "plantSystemId")}
+    drive_meta = {k: v for k, v in latest_drive.items() if k not in ("bookmarks", "longitudinalEvents", "lateralEvents", "aolDrops", "plantSystemId")}
     lines.extend([
       "<details>",
       "<summary><strong>Latest Drive Telemetry Summary (no GPS)</strong></summary>",
@@ -1040,13 +1044,16 @@ def _render_issue_markdown(
         "</details>",
         "",
       ])
-    if bookmarks or long_events or lat_events:
+    if bookmarks or long_events or lat_events or aol_drops:
       timeline: dict[str, Any] = {"bookmarks": bookmarks, "longitudinalEvents": long_events}
       if lat_events:
         timeline["lateralEvents"] = lat_events
+      if aol_drops:
+        timeline["aolDrops"] = aol_drops
+      aol_suffix = f", {len(aol_drops)} aol" if aol_drops else ""
       lines.extend([
         "<details>",
-        f"<summary><strong>Drive Bookmarks &amp; Braking / ForceStop Timeline ({len(bookmarks)} bookmarks, {len(long_events)} long, {len(lat_events)} lat)</strong></summary>",
+        f"<summary><strong>Drive Bookmarks &amp; Braking / ForceStop Timeline ({len(bookmarks)} bookmarks, {len(long_events)} long, {len(lat_events)} lat{aol_suffix})</strong></summary>",
         "",
         "```json",
         json.dumps(timeline, indent=2),

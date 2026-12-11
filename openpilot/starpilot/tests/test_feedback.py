@@ -693,6 +693,70 @@ class TestStratosphereFeedback(unittest.TestCase):
       finally:
         mgr.close()
 
+  def test_issue23_feedback_includes_aol_drops_in_timeline(self):
+    """Issue #23: Give Feedback includes PII-free aolDrops snapshots in the Drive Timeline markdown."""
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      storage = root / "starpilot"
+      logs = root / "realdata"
+      swag = root / "log"
+      storage.mkdir()
+      logs.mkdir()
+      swag.mkdir()
+      (storage / "aviator-review-cache.json").write_text(json.dumps({
+        "schemaVersion": 6,
+        "routeId": "00000040--mache00001",
+        "durationS": 120.0,
+        "latActiveS": 100.0,
+        "maxSpeedMph": 55.0,
+        "health": {"steerFaults": 0, "pandaFaults": 0, "lagAlerts": 0, "liveDelayS": 0.28},
+        "curves": {"trackingPct": 98.5, "rmseMrad": 0.18, "verdict": "On target", "buckets": []},
+        "laneCentering": {"biasCm": 0.4, "stdCm": 5.2, "pingPongEpisodes": 0},
+        "aolDrops": [{
+          "seg": 3,
+          "atS": 14.2,
+          "speedMph": 44.3,
+          "longActiveBefore": True,
+          "longActiveAfter": False,
+          "cruiseAvail": True,
+          "cruiseEn": False,
+          "brake": False,
+          "gas": False,
+          "steerFault": False,
+          "buttons": ["cancel:1"],
+          "events": ["pcmDisable"],
+          "axisMode": "lateralOnly",
+          "axisFault": "host_transport_unhealthy",
+          "axisLat": False,
+          "axisLong": False,
+          "axisAck": False,
+          "pandaControls": False,
+        }],
+      }), encoding="utf-8")
+      params = _FakeParams({"SelectedVehicle": "FORD_MUSTANG_MACH_E_MK1", "AlwaysOnLateral": True})
+      mgr = FeedbackManager(
+        params=params,
+        storage_root=storage,
+        log_root=logs,
+        swaglog_root=swag,
+        relay_url="https://relay.example/v1/feedback",
+        events_loader=lambda _p: [],
+      )
+      try:
+        prev = mgr.submit({
+          "category": "steering",
+          "severity": "annoying",
+          "title": "AOL dropped on cruise cancel",
+          "description": "Tapped cancel on Mach-E and AOL dropped unexpectedly.",
+          "mode": "preview",
+        })
+        self.assertTrue(prev["ok"])
+        self.assertIn("1 aol", prev["markdown"])
+        self.assertIn('"aolDrops"', prev["markdown"])
+        self.assertIn('"host_transport_unhealthy"', prev["markdown"])
+      finally:
+        mgr.close()
+
 
 if __name__ == "__main__":
   unittest.main()

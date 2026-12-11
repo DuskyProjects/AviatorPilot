@@ -854,6 +854,73 @@ class TestAviatorReview(unittest.TestCase):
       self.assertAlmostEqual(ls["underSetMeanATarget"], 0.30, places=2)
       self.assertAlmostEqual(ls["underSetMeanAEgo"], 0.15, places=2)
 
+  def test_aol_drops_captured_on_cruise_cancel_and_brake_tap(self):
+    """Issue #23: analyze_route_segments captures PII-free aolDrops snapshots when latActive drops with cruise available."""
+    with tempfile.TemporaryDirectory() as tmp:
+      seg_rlog = Path(tmp) / "rlog.zst"
+      seg_rlog.write_bytes(b"fake")
+      t0 = 3_000_000_000_000
+      evs = [
+        _FakeEvent("pandaStates", t0, [SimpleNamespace(controlsAllowed=True, faultStatus="none", faults=[])]),
+        _FakeEvent("carState", t0, SimpleNamespace(
+          vEgo=20.0, steeringPressed=False, steerFaultTemporary=False, steerFaultPermanent=False,
+          brakePressed=False, gasPressed=False,
+          cruiseState=SimpleNamespace(available=True, enabled=True),
+          buttonEvents=[],
+        )),
+        _FakeEvent("aolAxisState", t0, SimpleNamespace(
+          mode="combined", faultReason="", lateralActive=True, longitudinalActive=True, nativeAcknowledged=True,
+        )),
+        _FakeEvent("carControl", t0, SimpleNamespace(latActive=True, longActive=True)),
+        # Cancel tap followed by unexpected latActive drop
+        _FakeEvent("pandaStates", t0 + 1_000_000_000, [SimpleNamespace(controlsAllowed=False, faultStatus="none", faults=[])]),
+        _FakeEvent("carState", t0 + 1_000_000_000, SimpleNamespace(
+          vEgo=19.8, steeringPressed=False, steerFaultTemporary=False, steerFaultPermanent=False,
+          brakePressed=False, gasPressed=False,
+          cruiseState=SimpleNamespace(available=True, enabled=False),
+          buttonEvents=[SimpleNamespace(type="cancel", pressed=True)],
+        )),
+        _FakeEvent("aolAxisState", t0 + 1_005_000_000, SimpleNamespace(
+          mode="lateralOnly", faultReason="host_transport_unhealthy", lateralActive=False, longitudinalActive=False, nativeAcknowledged=False,
+        )),
+        _FakeEvent("onroadEvents", t0 + 1_005_000_000, [SimpleNamespace(name="pcmDisable")]),
+        _FakeEvent("carControl", t0 + 1_010_000_000, SimpleNamespace(latActive=False, longActive=False)),
+        # Normal main-off disengagement (cruiseState.available=False) should NOT be logged as an AOL drop
+        _FakeEvent("carState", t0 + 3_000_000_000, SimpleNamespace(
+          vEgo=18.0, steeringPressed=False, steerFaultTemporary=False, steerFaultPermanent=False,
+          brakePressed=False, gasPressed=False,
+          cruiseState=SimpleNamespace(available=True, enabled=False),
+          buttonEvents=[],
+        )),
+        _FakeEvent("carControl", t0 + 3_000_000_000, SimpleNamespace(latActive=True, longActive=False)),
+        _FakeEvent("carState", t0 + 4_000_000_000, SimpleNamespace(
+          vEgo=18.0, steeringPressed=False, steerFaultTemporary=False, steerFaultPermanent=False,
+          brakePressed=False, gasPressed=False,
+          cruiseState=SimpleNamespace(available=False, enabled=False),
+          buttonEvents=[],
+        )),
+        _FakeEvent("carControl", t0 + 4_010_000_000, SimpleNamespace(latActive=False, longActive=False)),
+      ]
+      rev = analyze_route_segments(
+        "00000040--mache00001",
+        [(2, seg_rlog)],
+        events_loader=lambda _p: evs,
+        vehicle_fp="FORD_MUSTANG_MACH_E_MK1",
+      )
+      self.assertIn("aolDrops", rev)
+      self.assertEqual(len(rev["aolDrops"]), 1)
+      drop = rev["aolDrops"][0]
+      self.assertEqual(drop["seg"], 2)
+      self.assertTrue(drop["longActiveBefore"])
+      self.assertFalse(drop["longActiveAfter"])
+      self.assertTrue(drop["cruiseAvail"])
+      self.assertFalse(drop["cruiseEn"])
+      self.assertEqual(drop["buttons"], ["cancel:1"])
+      self.assertEqual(drop["events"], ["pcmDisable"])
+      self.assertEqual(drop["axisMode"], "lateralOnly")
+      self.assertEqual(drop["axisFault"], "host_transport_unhealthy")
+      self.assertFalse(drop["pandaControls"])
+
 
 if __name__ == "__main__":
   unittest.main()
