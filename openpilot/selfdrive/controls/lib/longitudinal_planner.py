@@ -861,9 +861,18 @@ class LongitudinalPlanner:
           len(yaw_z) >= 21 and
           all(math.isfinite(float(yaw_z[i])) and abs(float(yaw_z[i])) * max(v_ego, 1.0) < 1.0 for i in range(21))
         )
-        near_lead_two = bool(
+        # Note: openpilot's radard populates leadTwo with the SAME radar track as leadOne
+        # (d2 == d1) whenever only a single car is ahead. Only veto for a distinct closer cut-in
+        # lead (d2 < d1 - 0.5), matching radar_queue_pullup's closer_lead_two semantics.
+        closer_lead_two_cutin = bool(
           lead_two.present and math.isfinite(float(lead_two.dRel)) and
-          math.isfinite(float(lead_one.dRel)) and float(lead_two.dRel) < float(lead_one.dRel) + 10.0
+          math.isfinite(float(lead_one.dRel)) and float(lead_two.dRel) < float(lead_one.dRel) - 0.5
+        )
+        lead_y_limit = (
+          min(3.0, max(1.75, 0.04 * float(lead_one.dRel)))
+          if (lead_one.present and math.isfinite(float(lead_one.dRel)) and
+              math.isfinite(float(lead_one.modelProb)) and float(lead_one.modelProb) >= 0.85)
+          else 1.75
         )
         a_lat_cur = (abs(v_ego ** 2 * steer_angle_without_offset * CV.DEG_TO_RAD / (self.CP.steerRatio * self.CP.wheelbase))
                      if self.CP.steerRatio > 0 and self.CP.wheelbase > 0 and math.isfinite(steer_angle_without_offset) else math.inf)
@@ -885,9 +894,9 @@ class LongitudinalPlanner:
             lead_one.present and lead_one.radar and
             math.isfinite(float(lead_one.modelProb)) and float(lead_one.modelProb) >= 0.5 and
             math.isfinite(float(lead_one.dRel)) and math.isfinite(float(lead_one.vLead)) and math.isfinite(float(lead_one.yRel)) and
-            not near_lead_two and
+            not closer_lead_two_cutin and
             float(lead_one.vLead) >= 3.0 and
-            abs(float(lead_one.yRel)) <= 1.75 and
+            abs(float(lead_one.yRel)) <= lead_y_limit and
             output_a_target_e2e > -1.8 and
             model_horizon_m > float(lead_one.dRel) + max(20.0, 1.2 * v_ego)):
           follow_s = float(self.mpc.params[0, 4])
@@ -896,12 +905,12 @@ class LongitudinalPlanner:
             closing_margin = max(0.0, (v_ego ** 2 - v_lead_f ** 2) / 4.0)
             desired_gap = STOP_DISTANCE + v_ego * follow_s + closing_margin
             gap_ratio = float(lead_one.dRel) / max(desired_gap, 1.0)
-            if gap_ratio > 1.10:
+            if gap_ratio > 1.05:
               radar_cap = min(output_a_target_mpc, self.a_cruise)
               if not self.allow_throttle:
                 radar_cap = min(radar_cap, 0.0)
               if radar_cap > output_a_target_e2e:
-                blend = float(np.interp(gap_ratio, [1.10, 1.40], [0.0, 1.0]))
+                blend = float(np.interp(gap_ratio, [1.05, 1.25], [0.0, 1.0]))
                 e2e_candidate_accel = output_a_target_e2e + blend * (radar_cap - output_a_target_e2e)
         candidates.append((e2e_candidate_accel, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 

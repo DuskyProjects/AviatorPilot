@@ -1334,9 +1334,10 @@ class TestDeepAuditBatchD(unittest.TestCase):
     self.assertAlmostEqual(out_brk, -0.25, places=4)
     self.assertEqual(enc.boost, 0.0)
 
-    # 3. Radar-confirmed moving-lead E2E headway floor + safety invariants (Drive 39 Seg 33/35/37)
+    # 3. Radar-confirmed moving-lead E2E headway floor + safety invariants (Drive 39/3a Seg 33/34/35/36/37)
     def _run_follow(*, personality='aggressive', d_rel=38.0, v_lead=17.6, horizon_m=170.0,
-                    a_e2e=-0.35, yaw_z=0.001, radar=True, allow_thr_prob=0.90):
+                    a_e2e=-0.35, yaw_z=0.001, radar=True, allow_thr_prob=0.90,
+                    lead_two_d_rel=None):
       pl = LongitudinalPlanner(cp_av, init_v=17.0)
       for tick in range(5):
         now = NOW + (tick + 1) * 50_000_000
@@ -1354,7 +1355,14 @@ class TestDeepAuditBatchD(unittest.TestCase):
         lead = sm['radarState'].leadOne
         lead.present, lead.radar, lead.modelProb = True, radar, 0.99
         lead.dRel, lead.vLead, lead.vLeadK, lead.vRel, lead.aLeadK, lead.yRel = d_rel, v_lead, v_lead, v_lead - 17.0, 0.0, 0.1
-        sm['radarState'].leadTwo.present = False
+        # Real radard sets leadTwo = leadOne (d2 == d1) on single-car following!
+        l2 = sm['radarState'].leadTwo
+        if lead_two_d_rel is None:
+          l2.present, l2.dRel, l2.vLead, l2.vLeadK = True, d_rel, v_lead, v_lead
+        elif lead_two_d_rel < 0.0:
+          l2.present = False
+        else:
+          l2.present, l2.dRel, l2.vLead, l2.vLeadK = True, lead_two_d_rel, v_lead, v_lead
         sm['modelV2'].action.desiredAcceleration = a_e2e
         sm['modelV2'].action.shouldStop = False
         sm['modelV2'].position.x = [horizon_m * t / ModelConstants.T_IDXS[-1] for t in ModelConstants.T_IDXS]
@@ -1365,8 +1373,10 @@ class TestDeepAuditBatchD(unittest.TestCase):
         pl.update(sm, now_ns=now, drive_id=DRIVE)
       return pl.output_a_target
 
-    # Excess headway behind moving radar lead with clear horizon -> closes smoothly (> 0)
-    self.assertGreater(_run_follow(), 0.10)
+    # Excess headway behind moving radar lead (with real radard duplicate leadTwo d2==d1, Drive 3a Seg 36!) -> closes smoothly (> 0)
+    self.assertGreater(_run_follow(d_rel=64.0, v_lead=18.3, a_e2e=-0.16), 0.25)
+    # Distinct closer cut-in leadTwo (d2 = d1 - 10 m) -> floor vetoes and keeps E2E braking!
+    self.assertLess(_run_follow(d_rel=64.0, lead_two_d_rel=54.0, a_e2e=-0.35), -0.30)
     # Red light between ego and lead (horizon=25 m < dRel+20) -> full E2E braking preserved!
     self.assertLess(_run_follow(horizon_m=25.0), -0.30)
     # Relaxed personality -> never pushes closer
