@@ -8,9 +8,11 @@ car-specific tunes, calibrations, or personal credentials.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
+import time
 import uuid
 
 from openpilot.starpilot.lateral import lane_change_preferences as lc_prefs
@@ -56,6 +58,20 @@ CURVE_SPEED_ADDITIVE_DEFAULTS: tuple[tuple[str, bytes, tuple[bytes, ...]], ...] 
 CONVERGE_SPEED_ADDITIVE_DEFAULTS: tuple[tuple[str, bytes, tuple[bytes, ...]], ...] = (
   ("ConvergeToSetSpeed", b"1", (b"0",)),
 )
+
+# One-time Cycle-13 auto-learned reset for existing AviatorPilot installs (Ford & non-Ford):
+# clears values auto-learned under the pre-Cycle-13 multiplicative lookahead curve & straight-only
+# dampers so every driver starts fresh on the C2 marginal-gain integral & curve-weave dampers,
+# while preserving explicit manual Galaxy slider edits (source == "manual") and custom out-of-range values.
+CYCLE13_AUTOTUNE_RESET_SPECS: tuple[tuple[str, bytes, float, float], ...] = (
+  ("FordLowSpeedFactor_ang", b"1.0", 0.75, 1.35),
+  ("FordHighSpeedFactor_ang", b"1.0", 0.75, 1.35),
+  ("FordHighSpeedDampening_ang", b"1.0", 0.50, 1.25),
+  ("lane_change_factor_high_ang", b"1.0", 0.85, 1.50),
+  ("LaneCenteringStrength", b"1.5", 1.20, 1.95),
+)
+AUTOTUNE_HISTORY_FILENAME = "aviator-autotune-history.jsonl"
+AVIATOR_REVIEW_CACHE_FILENAME = "aviator-review-cache.json"
 
 # Applied ONLY after confirming a Ford CD6 platform (2020-24 Lincoln Aviator / Ford Explorer).
 # Personal feel tweaks (FordLowSpeedFactor_ang, FordHighSpeedDampening_ang, lane_change_factor_high_ang),
@@ -152,6 +168,55 @@ def _enroll_auto_install(storage: Path) -> bool:
     return True
 
 
+def _read_latest_autotune_history(storage: Path) -> dict[str, tuple[str, float]]:
+  """Return {key: (source, new_val)} from the latest aviator-autotune-history.jsonl entry per key."""
+  latest: dict[str, tuple[str, float]] = {}
+  path = storage / AUTOTUNE_HISTORY_FILENAME
+  try:
+    if not path.is_file():
+      return latest
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+      line = line.strip()
+      if not line:
+        continue
+      try:
+        rec = json.loads(line)
+      except ValueError:
+        continue
+      if not isinstance(rec, dict):
+        continue
+      key = rec.get("key")
+      val = rec.get("new")
+      src = str(rec.get("source") or "auto")
+      if isinstance(key, str) and isinstance(val, (int, float)) and math.isfinite(val):
+        latest[key] = (src, float(val))
+  except OSError:
+    return {}
+  return latest
+
+
+def _append_autotune_reset_history(storage: Path, entries: list[tuple[str, float, float]]) -> None:
+  """Record Cycle-13 auto-tune reset entries so Galaxy history clearly shows the fresh baseline."""
+  if not entries:
+    return
+  try:
+    storage.mkdir(parents=True, exist_ok=True)
+    path = storage / AUTOTUNE_HISTORY_FILENAME
+    ts = round(time.time(), 1)
+    with path.open("a", encoding="utf-8") as handle:
+      for key, old_val, new_val in entries:
+        handle.write(json.dumps({
+          "ts": ts,
+          "key": key,
+          "old": round(float(old_val), 4),
+          "new": round(float(new_val), 4),
+          "reason": "cycle13_autotune_reset",
+          "source": "auto",
+        }, separators=(",", ":")) + "\n")
+  except OSError:
+    pass
+
+
 def enroll_aviator_defaults(params, storage) -> bool:
   """Enroll AviatorPilot universal defaults once per params namespace."""
   namespace = Path(params.get_param_path()).absolute()
@@ -163,6 +228,8 @@ def enroll_aviator_defaults(params, storage) -> bool:
     csc_marker = storage / "aviator-csc-defaults-once" / f"{digest(str(namespace).encode())}.json"
     converge_marker = storage / "aviator-converge-v2-once" / f"{digest(str(namespace).encode())}.json"
     lc_aol_marker = storage / "aviator-lc-aol-defaults-once" / f"{digest(str(namespace).encode())}.json"
+    c13_reset_marker = storage / "aviator-c13-autotune-reset-once" / f"{digest(str(namespace).encode())}.json"
+    already_enrolled = _marker_complete(marker, identity)
     changed = False
 
     if not _marker_complete(marker, identity):
@@ -247,6 +314,50 @@ def enroll_aviator_defaults(params, storage) -> bool:
           _write_param(namespace, lc_prefs.KEY, canonical_json(lc_prefs.to_value(SHIPPED_LANE_CHANGE_POLICY)))
           changed = True
       _write_complete_marker(storage, "aviator-lc-aol-defaults-once", namespace, identity)
+
+    if not _marker_complete(c13_reset_marker, identity):
+      latest_hist = _read_latest_autotune_history(storage)
+      reset_records: list[tuple[str, float, float]] = []
+      for key, default_bytes, auto_min, auto_max in CYCLE13_AUTOTUNE_RESET_SPECS:
+        raw, readable = _read_optional(namespace / key)
+        if not readable or raw is None:
+          continue
+        try:
+          val = float(raw.decode("utf-8").strip())
+        except (UnicodeDecodeError, ValueError):
+          continue
+        default_val = float(default_bytes.decode("utf-8"))
+        if not math.isfinite(val) or abs(val - default_val) <= 1e-6:
+          continue
+        hist_entry = latest_hist.get(key)
+        if hist_entry is not None and hist_entry[0] == "manual":
+          continue
+        proven_auto = hist_entry is not None and hist_entry[0] == "auto" and abs(hist_entry[1] - val) <= 0.02
+        in_auto_range = (auto_min - 1e-6) <= val <= (auto_max + 1e-6)
+        if key == "LaneCenteringStrength":
+          should_reset = proven_auto or (already_enrolled and in_auto_range)
+        else:
+          should_reset = proven_auto or ((already_enrolled or bool(latest_hist)) and in_auto_range)
+        if should_reset:
+          _write_param(namespace, key, default_bytes)
+          reset_records.append((key, val, default_val))
+          changed = True
+      if already_enrolled or reset_records:
+        live_delay_path = namespace / "LiveDelay"
+        if live_delay_path.exists():
+          try:
+            live_delay_path.unlink()
+            _fsync_dir(namespace)
+            changed = True
+          except OSError:
+            pass
+        try:
+          (storage / AVIATOR_REVIEW_CACHE_FILENAME).unlink(missing_ok=True)
+        except OSError:
+          pass
+      if reset_records:
+        _append_autotune_reset_history(storage, reset_records)
+      _write_complete_marker(storage, "aviator-c13-autotune-reset-once", namespace, identity)
 
     return changed
 

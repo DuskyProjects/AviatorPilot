@@ -193,6 +193,84 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       self.assertEqual(params.get("FordPrefLateralControl"), 3)
       self.assertTrue(params.get_bool("FordPrefSteerAngleCurvature"))
 
+  def test_cycle13_autotune_reset_once_clears_auto_learned_and_preserves_manual(self):
+    import json
+    from openpilot.starpilot.aviator_defaults import AUTOTUNE_HISTORY_FILENAME, AVIATOR_REVIEW_CACHE_FILENAME
+
+    # 1. Existing AviatorPilot Ford install upgrading to Cycle-13:
+    #    auto-learned Ford feel sliders, LaneCenteringStrength, LiveDelay, and review cache all reset once,
+    #    while an explicit source=="manual" Galaxy slider edit is strictly preserved!
+    with tempfile.TemporaryDirectory() as root_str:
+      root = Path(root_str)
+      params_dir = root / "params"
+      storage_dir = root / "storage"
+      params_dir.mkdir()
+      params = Params(str(params_dir))
+
+      # Simulate prior pre-Cycle-13 enrollment (all prior markers done, no c13 marker yet)
+      self.assertTrue(enroll_aviator_defaults(params, storage_dir))
+      c13_dir = storage_dir / "aviator-c13-autotune-reset-once"
+      for mf in c13_dir.glob("*.json"):
+        mf.unlink()
+
+      # Write auto-learned params + 1 explicit manual edit + stale LiveDelay + review cache
+      params.put("FordLowSpeedFactor_ang", 1.07, block=True)
+      params.put("FordHighSpeedFactor_ang", 1.01, block=True)
+      params.put("FordHighSpeedDampening_ang", 0.99, block=True)
+      params.put("lane_change_factor_high_ang", 1.15, block=True)  # manual edit below!
+      params.put("LaneCenteringStrength", 1.515, block=True)
+      live_delay = Path(params.get_param_path("LiveDelay"))
+      live_delay.write_bytes(b"stale-live-delay")
+      review_cache = storage_dir / AVIATOR_REVIEW_CACHE_FILENAME
+      review_cache.write_text("{}", encoding="utf-8")
+      hist = storage_dir / AUTOTUNE_HISTORY_FILENAME
+      hist.write_text("\n".join([
+        json.dumps({"ts": 100.0, "key": "FordLowSpeedFactor_ang", "old": 1.0, "new": 1.07, "source": "auto"}),
+        json.dumps({"ts": 101.0, "key": "FordHighSpeedFactor_ang", "old": 1.0, "new": 1.01, "source": "auto"}),
+        json.dumps({"ts": 102.0, "key": "FordHighSpeedDampening_ang", "old": 1.0, "new": 0.99, "source": "auto"}),
+        json.dumps({"ts": 103.0, "key": "lane_change_factor_high_ang", "old": 1.0, "new": 1.15, "source": "manual"}),
+        json.dumps({"ts": 104.0, "key": "LaneCenteringStrength", "old": 1.5, "new": 1.515, "source": "auto"}),
+      ]) + "\n", encoding="utf-8")
+
+      self.assertTrue(enroll_aviator_defaults(params, storage_dir))
+      self.assertAlmostEqual(params.get("FordLowSpeedFactor_ang"), 1.0, places=4)
+      self.assertAlmostEqual(params.get("FordHighSpeedFactor_ang"), 1.0, places=4)
+      self.assertAlmostEqual(params.get("FordHighSpeedDampening_ang"), 1.0, places=4)
+      self.assertAlmostEqual(params.get("LaneCenteringStrength"), 1.5, places=4)
+      # Manual Galaxy edit stays strictly preserved!
+      self.assertAlmostEqual(params.get("lane_change_factor_high_ang"), 1.15, places=4)
+      self.assertFalse(live_delay.exists())
+      self.assertFalse(review_cache.exists())
+      # Reset activity logged in history
+      lines = [json.loads(l) for l in hist.read_text(encoding="utf-8").splitlines() if l.strip()]
+      reset_keys = {r["key"] for r in lines if r.get("reason") == "cycle13_autotune_reset"}
+      self.assertEqual(reset_keys, {
+        "FordLowSpeedFactor_ang", "FordHighSpeedFactor_ang",
+        "FordHighSpeedDampening_ang", "LaneCenteringStrength",
+      })
+
+      # Subsequent learning after Cycle-13 boot MUST NEVER be wiped on next reboot!
+      params.put("FordLowSpeedFactor_ang", 1.03, block=True)
+      live_delay.write_bytes(b"fresh-c13-delay")
+      self.assertFalse(enroll_aviator_defaults(params, storage_dir))
+      self.assertAlmostEqual(params.get("FordLowSpeedFactor_ang"), 1.03, places=4)
+      self.assertTrue(live_delay.exists())
+
+    # 2. Existing non-Ford AviatorPilot install (no JSONL history, UniversalLaneStrengthAutoTuner drifted to 1.65):
+    #    resets cleanly to 1.5 while leaving out-of-envelope custom values (e.g. 0.9) alone.
+    with tempfile.TemporaryDirectory() as root_str:
+      root = Path(root_str)
+      params_dir = root / "params"
+      storage_dir = root / "storage"
+      params_dir.mkdir()
+      params = Params(str(params_dir))
+      self.assertTrue(enroll_aviator_defaults(params, storage_dir))
+      for mf in (storage_dir / "aviator-c13-autotune-reset-once").glob("*.json"):
+        mf.unlink()
+      params.put("LaneCenteringStrength", 1.65, block=True)
+      self.assertTrue(enroll_aviator_defaults(params, storage_dir))
+      self.assertAlmostEqual(params.get("LaneCenteringStrength"), 1.5, places=4)
+
   def test_gm_t1xx_eps_slew_limit_tmp_limit_recovery_and_strict_vehicle_gating(self):
     from opendbc.car import structs
     from opendbc.car.gm.carcontroller import CarController, gm_eps_slew_limit

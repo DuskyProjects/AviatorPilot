@@ -100,7 +100,7 @@ All three forks were benchmarked side-by-side in **AviatorTrack** using each rep
 | **BluePilot 7.1** *(upstream)* | `81.5 / 100` (D) | `151` / `21` / `23` (`77.4%`) | `104.4 cm` | `73.6` | `69.7` |
 | **StarPilot 7.1** *(upstream)* | `77.0 / 100` (D) | `150` / `10` / `35` (`76.9%`) | `243.5 cm` | `63.9` | `50.6` |
 
-- **Head-to-Head:** AviatorPilot scores **Grade A / A+ across all 6/6 pillars** (`92.2` Lane Keeping, `92.3` Wobble & Calm, `92.9` Turning & EPS, `99.6` Traffic & Stops, `96.7` Powertrain & 10R60, `91.5` Weather & Grand Course) and **Grade A across all 5/5 vehicle platforms** (`94.2–94.7`) with **`0` remaining polish items** and **`241 / 241`** native comma four unit tests passing, winning **`28W–9T–2L`** (`+13.0 pts` overall / `+20.6` CD6) vs BluePilot 7.1 and **`28W–9T–2L`** (`+17.5 pts` overall / `+30.3` CD6) vs StarPilot 7.1, plus **`95.32%` pass rate** across a **100,000-episode** RTX 4070 Monte Carlo randomized stress sweep (`10.6 cm` mean RMS).
+- **Head-to-Head:** AviatorPilot scores **Grade A / A+ across all 6/6 pillars** (`92.2` Lane Keeping, `92.3` Wobble & Calm, `92.9` Turning & EPS, `99.6` Traffic & Stops, `96.7` Powertrain & 10R60, `91.5` Weather & Grand Course) and **Grade A across all 5/5 vehicle platforms** (`94.2–94.7`) with **`0` remaining polish items** and **`242 / 242`** native comma four unit tests passing, winning **`28W–9T–2L`** (`+13.0 pts` overall / `+20.6` CD6) vs BluePilot 7.1 and **`28W–9T–2L`** (`+17.5 pts` overall / `+30.3` CD6) vs StarPilot 7.1, plus **`95.32%` pass rate** across a **100,000-episode** RTX 4070 Monte Carlo randomized stress sweep (`10.6 cm` mean RMS).
 
 ---
 
