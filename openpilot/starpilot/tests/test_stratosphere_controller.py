@@ -391,10 +391,12 @@ class TestStratosphereController(unittest.TestCase):
     from openpilot.starpilot.car.ford.aviator_nextgen_control import CANFD_SUV_PLANT_CONFIG
     from openpilot.starpilot.car.ford.stratosphere_controller import MODEL_CANFD_MACHE_20HZ
 
-    # 1. Mach-E LJ9C-14D003-GA PlantSysId calibrated rack, inverse bounds, and decoded lookahead table
-    #    (Issues #10 & #17: 9.35 m @ 10.7 m/s, 18.1-18.7 m @ 13.9 m/s, 29.4/35.2 m @ 32 m/s)
-    self.assertLessEqual(CANFD_SUV_PLANT_CONFIG.dead_time_s[0], 0.14)
-    self.assertLessEqual(CANFD_SUV_PLANT_CONFIG.tau_s[0], 0.11)
+    # 1. Mach-E LJ9C-14D003-GA PlantSysId + 13-vehicle commaCarSegments yaw-frame calibrated rack
+    #    (Issues #10 & #17 + Cycle-15: 140-160 ms yaw dead-time, 80 ms tire lag -> 60-80 ms pinion lag,
+    #    110-120 ms rack pole, and decoded lookahead table 9.8-10.2 m @ 10 m/s, 17.6-17.8 m @ 14.5 m/s)
+    self.assertLessEqual(CANFD_SUV_PLANT_CONFIG.dead_time_s[0], 0.17)
+    self.assertLessEqual(CANFD_SUV_PLANT_CONFIG.tau_s[0], 0.12)
+    self.assertAlmostEqual(CANFD_SUV_PLANT_CONFIG.pinion_sensor_offset_s, 0.08, places=4)
     self.assertLessEqual(MODEL_CANFD_MACHE_20HZ.inv_entry_scale, 0.50)
     self.assertLessEqual(MODEL_CANFD_MACHE_20HZ.inv_exit_scale, 0.25)
     self.assertTrue(MODEL_CANFD_MACHE_20HZ.use_decoded_lookahead_table)
@@ -831,11 +833,13 @@ class TestStratosphereController(unittest.TestCase):
     self.assertLess(ctrl.last_fopdt_ff, -0.00003)
     self.assertEqual(ctrl.fopdt_inverse.last_straight_lead, 0.0)
 
-    # 3. _damp_highway_curve_resistance: damps outward freeway curve resistance while centered (<= 6 cm),
-    #    preserves 100% anti-corner-cutting when drifted >= 9.5 cm, and leaves suburban/straights untouched.
+    # 3. _damp_highway_curve_resistance: damps outward freeway curve resistance while centered (<= 6 cm)
+    #    and calms centered inward AC reinforcement (<= 12 cm -> 0.55x), releasing completely by >= 20 cm,
+    #    while leaving suburban speeds and dead straights untouched.
     self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 30.0, 0.03), -0.00006, places=6)
     self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 30.0, 0.11), -0.00020, places=6)
-    self.assertAlmostEqual(_damp_highway_curve_resistance(+0.00020, +0.0010, 30.0, 0.03), +0.00020, places=6)
+    self.assertAlmostEqual(_damp_highway_curve_resistance(+0.00020, +0.0010, 30.0, 0.03), +0.00011, places=6)
+    self.assertAlmostEqual(_damp_highway_curve_resistance(+0.00020, +0.0010, 30.0, 0.21), +0.00020, places=6)
     self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 18.0, 0.03), -0.00020, places=6)
     self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0002, 30.0, 0.03), -0.00020, places=6)
 
@@ -1132,6 +1136,84 @@ class TestStratosphereController(unittest.TestCase):
     )
     res_ov = ctrl_ov.update_angle_strategy(cc_jump.as_reader(), cs_ov, cc_jump.as_reader().actuators)
     self.assertGreater(res_ov.path_angle, res_jump.path_angle)
+
+  def test_cycle15_multivehicle_ford_eps_calibrations_and_canfd_ste_gating(self):
+    """Cycle-15 regression: 167-vehicle Ford EPS System-ID schedules & CAN-FD LatCtlSte_D_Stat==2 gating."""
+    from openpilot.starpilot.car.ford.aviator_nextgen_control import (
+      CANFD_BOF_PLANT_CONFIG,
+      CANFD_SUV_PLANT_CONFIG,
+      CAN_C2_PLANT_CONFIG,
+    )
+    from openpilot.starpilot.car.ford.stratosphere_controller import MODEL_CAN_C2_CD4_20HZ
+    from openpilot.starpilot.galaxy.plant_sysid import PlantSysIdAccumulator, FORD_LMC2_ADDR, FORD_LKA3_ADDR
+
+    # 1. 55-vehicle C2 (Maverick/Escape/Bronco Sport) faster yaw-frame schedule & calm straight lead
+    self.assertEqual(CAN_C2_PLANT_CONFIG.dead_time_s, (0.16, 0.15, 0.15, 0.14, 0.14))
+    self.assertEqual(CAN_C2_PLANT_CONFIG.tau_s, (0.14, 0.13, 0.12, 0.12, 0.13))
+    self.assertAlmostEqual(CAN_C2_PLANT_CONFIG.pinion_sensor_offset_s, 0.10, places=4)
+    self.assertAlmostEqual(MODEL_CAN_C2_CD4_20HZ.straight_lead_tau_s, 0.085, places=4)
+
+    # 2. 44-vehicle CAN-FD BOF keeps proven 15-30 m/s locked while widening 6-10 m/s low-speed city rack lag
+    self.assertEqual(CANFD_BOF_PLANT_CONFIG.dead_time_s[2:], (0.16, 0.15, 0.15))
+    self.assertEqual(CANFD_BOF_PLANT_CONFIG.tau_s[2:], (0.06, 0.07, 0.08))
+    self.assertGreater(CANFD_BOF_PLANT_CONFIG.dead_time_s[0], CANFD_BOF_PLANT_CONFIG.dead_time_s[2])
+    self.assertGreater(CANFD_BOF_PLANT_CONFIG.tau_s[0], CANFD_BOF_PLANT_CONFIG.tau_s[2])
+
+    # 3. 13-vehicle Mach-E yaw-frame alignment + 80 ms tire relaxation lag
+    self.assertEqual(CANFD_SUV_PLANT_CONFIG.dead_time_s, (0.16, 0.15, 0.14, 0.14, 0.14))
+    self.assertAlmostEqual(CANFD_SUV_PLANT_CONFIG.pinion_sensor_offset_s, 0.08, places=4)
+
+    # 4. CAN-FD LatCtlSte_D_Stat != 2 blocks SmithPredictor windup & marks AutoTune dirty (no learning!)
+    ctrl_standby = _make_ctrl(CAR.FORD_F_150_LIGHTNING_MK1)
+    ctrl_active = _make_ctrl(CAR.FORD_F_150_LIGHTNING_MK1)
+    v = 20.0
+    md_curve = SimpleNamespace(
+      orientationRate=SimpleNamespace(z=[0.0015 * v] * 33),
+      meta=SimpleNamespace(laneChangeState=0, laneChangeDirection=0),
+      laneLines=[], laneLineProbs=[],
+    )
+    ctrl_standby.inputs.model = md_curve
+    ctrl_active.inputs.model = md_curve
+    cc = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc.actuators.curvature = 0.0015
+    cs_standby = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v, yawRate=-0.016).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.6, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=0, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    cs_active = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v, yawRate=-0.016).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.6, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    for _ in range(40):
+      ctrl_standby.update_angle_strategy(cc.as_reader(), cs_standby, cc.as_reader().actuators)
+      ctrl_active.update_angle_strategy(cc.as_reader(), cs_active, cc.as_reader().actuators)
+    self.assertAlmostEqual(ctrl_standby.last_smith_trim, 0.0, delta=1e-6)
+    self.assertGreater(abs(ctrl_active.last_smith_trim), 0.00005)
+
+    # 5. PlantSysIdAccumulator ignores CAN-FD frames while 0x3CC LatCtlSte_D_Stat != 2, and accepts ste == 2
+    acc = PlantSysIdAccumulator()
+    acc.start_segment()
+    # Pack 0x3D6 active (mode=1) with c1 = 0.05 rad (raw_angle = 900)
+    raw_ang = 900
+    lmc2_dat = bytes([(1 << 4), 0, (1000 >> 3) & 0xFF, ((1000 & 7) << 5) | ((raw_ang >> 6) & 0x1F), (raw_ang & 0x3F) << 2, 0, 0, 0])
+    lka3_standby = bytes([0, 0, 0, 0, 0, 0, 0, 0])   # ste = 0 (Unavailable)
+    lka3_active = bytes([0, 0, 2, 0, 0, 0, 0, 0])    # ste = 2 (ContLatCtrl)
+    for i in range(25):
+      t = i * 0.05
+      acc.observe_car_state(t, v_ego=20.0, yaw_rate=-0.04, steering_angle_deg=-15.0, standstill=False, a_ego=0.0, gas_pressed=False, brake_pressed=False)
+      acc.observe_sendcan(t, [SimpleNamespace(address=FORD_LMC2_ADDR, src=0, dat=lmc2_dat)])
+      acc.observe_can([SimpleNamespace(address=FORD_LKA3_ADDR, src=0, dat=lka3_standby)], lat_active=True, t_s=t)
+      acc.observe_controls(t, desired_curv=0.002, actual_curv=0.002, v_ego=20.0, clean_settled=True, live_delay_s=0.20)
+    self.assertEqual(len(acc._m_cells), 0)
+    for i in range(25, 55):
+      t = i * 0.05
+      acc.observe_car_state(t, v_ego=20.0, yaw_rate=-0.04, steering_angle_deg=-15.0, standstill=False, a_ego=0.0, gas_pressed=False, brake_pressed=False)
+      acc.observe_sendcan(t, [SimpleNamespace(address=FORD_LMC2_ADDR, src=0, dat=lmc2_dat)])
+      acc.observe_can([SimpleNamespace(address=FORD_LKA3_ADDR, src=0, dat=lka3_active)], lat_active=True, t_s=t)
+      acc.observe_controls(t, desired_curv=0.002, actual_curv=0.002, v_ego=20.0, clean_settled=True, live_delay_s=0.20)
+    self.assertGreater(len(acc._m_cells), 0)
 
 
 if __name__ == "__main__":

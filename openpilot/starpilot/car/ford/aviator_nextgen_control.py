@@ -192,15 +192,18 @@ class AviatorPlantConfig:
 DEFAULT_AVIATOR_PLANT_CONFIG = AviatorPlantConfig()
 
 # 20 Hz CAN-FD Body-on-Frame Ford/Lincoln trucks & SUVs (F-150, F-150 Lightning, Expedition, Navigator, Ranger):
-# Issues #8 & #12 F-150 Lightning RL38-14D003-AA PlantSysId (n=2,691, R^2=0.9968) proved CAN-FD BOF REPS has a
-# fast 60 ms rack pole on BOTH curves and straightaways (curve bestL=160 ms, bestTau=60 ms -> 0.22 s total lag;
-# effectiveDelay=0.18 s). Calibrate FOPDT dynamics to the measured 160/60 ms plant so Smith, FF, and AutoTune align.
+# Issues #8 & #12 F-150 Lightning RL38-14D003-AA PlantSysId (n=2,691, R^2=0.9968) + 44-vehicle HuggingFace
+# commaCarSegments F-150 MK14/Lightning System-ID (n=15,432, R^2=0.96-0.996):
+# - >=15 m/s suburban & highway confirmed dead-on at 150-160 ms dead-time / 60-80 ms rack pole (R^2=0.996).
+# - 6-10 m/s low-speed city turns slow down on the heavy BOF rack (L=190-220 ms, tau=100-140 ms).
+# - Physical pinion -> yaw tire relaxation lag: 80-100 ms (90 ms midpoint).
 CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
   speed_bp_mps=(6.0, 10.0, 15.0, 22.0, 30.0),
-  dead_time_s=(0.16, 0.16, 0.16, 0.15, 0.15),
-  tau_s=(0.07, 0.06, 0.06, 0.07, 0.08),
+  dead_time_s=(0.22, 0.19, 0.16, 0.15, 0.15),
+  tau_s=(0.14, 0.10, 0.06, 0.07, 0.08),
   lagd_blend=0.35,
   lagd_max_dev_s=0.07,
+  pinion_sensor_offset_s=0.09,
   smith_kp=0.14,
   smith_ki=0.45,
   smith_tau_r=0.65,
@@ -219,22 +222,24 @@ CANFD_BOF_PLANT_CONFIG = AviatorPlantConfig(
 )
 
 # 20 Hz CAN-FD unibody SUVs (Mustang Mach-E, Escape MK4.5):
-# Issue #10 Mach-E LJ9C-14D003-GA PlantSysId (n=1105, R^2=0.9691) proved CAN-FD SUV REPS has a
-# fast rack (bestL=80 ms, bestTau=60 ms, effectiveDelay ~0.05 s vs lagd 0.29 s); calibrate crisp
-# FOPDT dynamics and calm Smith/preview gains to eliminate sharp-turn oversteer (120% -> ~100%)
-# and straightaway weave while keeping c3 strictly disabled for CAN-FD 0x3D6 Panda compliance.
+# Issue #10 Mach-E LJ9C-14D003-GA PlantSysId (n=1,105, R^2=0.9691) + 13-vehicle HuggingFace
+# commaCarSegments Mach-E System-ID (n=11,321, R^2=0.946-0.968):
+# - Pinion-frame dead-time 80-100 ms + measured 80 ms tire relaxation lag => 140-160 ms yaw-frame dead-time,
+#   110-120 ms rack pole, pinion_sensor_offset_s=0.08 s (recovers exact 60-80 ms pinion lag when pinion FB active).
+# - Keeps mpc_compensated_delay_s=0.16 s and calm Smith/preview gains for zero curve-exit kick.
 CANFD_SUV_PLANT_CONFIG = AviatorPlantConfig(
   speed_bp_mps=(6.0, 10.0, 15.0, 22.0, 30.0),
-  dead_time_s=(0.14, 0.13, 0.12, 0.12, 0.12),
-  tau_s=(0.11, 0.10, 0.10, 0.11, 0.12),
+  dead_time_s=(0.16, 0.15, 0.14, 0.14, 0.14),
+  tau_s=(0.12, 0.11, 0.11, 0.11, 0.12),
   lagd_blend=0.35,
   lagd_max_dev_s=0.07,
+  pinion_sensor_offset_s=0.08,
   smith_kp=0.14,
   smith_ki=0.45,
   smith_tau_r=0.65,
   smith_max_rel_corr=0.16,
   smith_max_rel_corr_hwy=0.09,
-  mpc_compensated_delay_s=0.14,
+  mpc_compensated_delay_s=0.16,
   preview_max_look_s=0.26,
   preview_entry_gain=0.48,
   preview_exit_gain=0.28,
@@ -247,29 +252,32 @@ CANFD_SUV_PLANT_CONFIG = AviatorPlantConfig(
 )
 
 # 20 Hz Classic CAN & CD4 unibody Ford platforms (Escape MK4, Bronco Sport, Maverick, Focus MK4, Edge MK2, Mondeo MK5):
-# Conservative unibody FOPDT plant model with strong live lagd adaptation across lighter Focus/Maverick to midsize Edge/Mondeo,
-# exact backward-Euler phase-lead, differential curve preview, dead-straight 0.20 Hz anti-hunt damping, sensor-aware Filtered
-# Smith Predictor, and c3 strictly disabled for 20 Hz Classic CAN / CAN-FD Panda compliance.
+# Calibrated from 55-vehicle HuggingFace commaCarSegments C2 System-ID (30 Maverick NZ6C + 17 Escape LX6C +
+# 8 Bronco Sport LX6C, n=47,844 engaged frames, R^2=0.945-0.991):
+# - Real NZ6C/LX6C racks are ~100-150 ms faster than the legacy conservative 200/180 ms estimate
+#   (measured c2->yaw L=100-160 ms, tau=100-180 ms; pinion->yaw tire lag=100 ms exact).
+# - Calibrating yaw-frame L=140-160 ms and tau=120-140 ms removes over-leading/chatter on C2 Fords.
 CAN_C2_PLANT_CONFIG = AviatorPlantConfig(
   speed_bp_mps=(6.0, 10.0, 15.0, 22.0, 30.0),
-  dead_time_s=(0.22, 0.21, 0.20, 0.20, 0.19),
-  tau_s=(0.18, 0.17, 0.17, 0.18, 0.19),
+  dead_time_s=(0.16, 0.15, 0.15, 0.14, 0.14),
+  tau_s=(0.14, 0.13, 0.12, 0.12, 0.13),
   lagd_blend=0.45,
   lagd_max_dev_s=0.10,
-  smith_kp=0.18,
-  smith_ki=0.60,
-  smith_tau_r=0.58,
-  smith_max_rel_corr=0.18,
+  pinion_sensor_offset_s=0.10,
+  smith_kp=0.16,
+  smith_ki=0.52,
+  smith_tau_r=0.60,
+  smith_max_rel_corr=0.17,
   smith_max_rel_corr_hwy=0.10,
-  mpc_compensated_delay_s=0.22,
-  preview_max_look_s=0.32,
-  preview_entry_gain=0.56,
-  preview_exit_gain=0.36,
-  preview_max_abs=0.00055,
+  mpc_compensated_delay_s=0.16,
+  preview_max_look_s=0.26,
+  preview_entry_gain=0.48,
+  preview_exit_gain=0.30,
+  preview_max_abs=0.00050,
   preview_lpf_tau_s=0.06,
   preview_lpf_hwy_tau_s=0.065,
   damper_max_atten=0.12,
-  damper_extra_lead_s=0.08,
+  damper_extra_lead_s=0.07,
   enable_c3_clothoid_ff=False,
 )
 

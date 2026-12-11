@@ -474,22 +474,23 @@ MODEL_CAN_C2_CD4_20HZ = FordPlatformModel(
   gain_low_c_high_v=ANGLE_GAIN_CAN[0],
   gain_high_c_high_v=ANGLE_GAIN_CAN[1],
   use_decoded_lookahead_table=False,
-  inv_entry_scale=0.82,
-  inv_exit_scale=0.48,
-  inv_deadtime_scale=0.82,
-  inv_max_abs_kappa=0.00058,
+  inv_entry_scale=0.65,
+  inv_exit_scale=0.38,
+  inv_deadtime_scale=0.65,
+  inv_max_abs_kappa=0.00052,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000075,
+  inv_deadzone_hwy=0.000070,
   inv_lpf_city_s=0.095,
   inv_lpf_hwy_s=0.095,
-  # Physics-scaled continuous straightaway pole cancellation for 20 Hz Classic CAN C2/CD4 racks (tau~170-190 ms)
-  straight_lead_tau_s=0.12,
-  straight_lead_tau_hwy_s=0.13,
-  straight_pole_city_s=0.11,
-  straight_pole_hwy_s=0.11,
-  straight_lead_max_abs=0.00028,
-  straight_lead_e2e_cap_s=0.075,
-  straight_lead_accel_cap=0.13,
+  # Physics-scaled continuous straightaway pole cancellation for 20 Hz Classic CAN C2/CD4 racks
+  # (55-vehicle Maverick/Escape/Bronco Sport System-ID: tau~120-140 ms yaw-frame, R^2=0.95-0.991).
+  straight_lead_tau_s=0.085,
+  straight_lead_tau_hwy_s=0.095,
+  straight_pole_city_s=0.10,
+  straight_pole_hwy_s=0.10,
+  straight_lead_max_abs=0.00024,
+  straight_lead_e2e_cap_s=0.060,
+  straight_lead_accel_cap=0.12,
 )
 
 
@@ -1212,12 +1213,19 @@ class StratosphereController:
     eps_amps = abs(float(getattr(CS, "eps_current_amps", 0.0))) if self._is_nexteer_eps else 0.0
 
     # 8. Stage 3: Post-ROC Sensor-Aligned Filtered Smith Predictor (closes plant-model mismatch only)
+    # Multi-vehicle CAN-FD System-ID (61 cars, R^2=0.95-0.996): 0x3D6 LatCtl_D2_Rq can read active while
+    # 0x3CC LatCtlSte_D_Stat is still 0/1/3/4 (standby/ramp-out/denied). Gate Smith Predictor & Auto-Tune
+    # strictly on PSCM-confirmed ContLatCtrl (ste == 2) whenever CAN-FD 0x3CC telemetry is live.
+    lat_tel_seen = bool(getattr(CS, "lat_ctl_telemetry_seen", False))
+    lat_ste_stat = int(getattr(CS, "lat_ctl_ste_stat", 0)) if lat_tel_seen else 0
+    canfd_pscm_inactive = bool(self._is_canfd and lat_tel_seen and lat_ste_stat != 2)
     trim_clean = (
       not CS.out.steeringPressed
       and not self.lane_change
       and pscm_lim == 0
       and not in_hard_sat
       and not eps_derated
+      and not canfd_pscm_inactive
       and not pinion_cs_fault
       and not self.shared.bp_curvature_deviation_limited
       and not self.bp_angle_rate_limited
@@ -1341,7 +1349,6 @@ class StratosphereController:
 
     # 15. Closed-loop 0x417 / 0x3CC RampOut & deadlock stall detector
     self.stall_blip_cooldown_s = max(0.0, self.stall_blip_cooldown_s - self._steer_dt)
-    lat_ste_stat = int(getattr(CS, "lat_ctl_ste_stat", 0)) if getattr(CS, "lat_ctl_telemetry_seen", False) else 0
     eps_ramp_out = (self._is_nexteer_eps or self._is_canfd) and lat_ste_stat == 3
     stall_gap = desired_curvature - current_curvature
     stalled = (
@@ -1400,6 +1407,7 @@ class StratosphereController:
         or pscm_lim != 0
         or in_hard_sat
         or eps_derated
+        or canfd_pscm_inactive
         or pinion_cs_fault
         or self.bp_angle_rate_limited
         or bool(self.shared.bp_curvature_deviation_limited)

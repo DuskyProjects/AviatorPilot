@@ -114,6 +114,7 @@ class PlantSysIdAccumulator:
     self._eps_rampout_count: int = 0
     self._eps_denied_count: int = 0
     self._eps_derated_frames: int = 0
+    self._last_canfd_ste: int | None = None
     self._peak_eps_amps: float = 0.0
     self._min_eps_voltage_v: float | None = None
     self._can_presence: dict[int, int] = {addr: 0 for addr in _DISCOVERY_ADDRS}
@@ -199,6 +200,7 @@ class PlantSysIdAccumulator:
     self._cmd_k_buf.clear()
     self._last_c1_cmd = 0.0
     self._last_c1_active = False
+    self._last_canfd_ste = None
     self._last_fopdt_t = -1e9
     self._fopdt_c1_states = [0.0] * len(self._fopdt_c1_states)
     self._fopdt_des_states = [0.0] * len(self._fopdt_des_states)
@@ -431,6 +433,7 @@ class PlantSysIdAccumulator:
         if self._is_canfd:
           ste = dat[2] & 0x7
           lim = dat[4] & 0x3
+          self._last_canfd_ste = ste
           self._eps_lim_counts[lim] += 1
           if 0 <= ste < len(self._eps_ste_counts):
             self._eps_ste_counts[ste] += 1
@@ -463,14 +466,22 @@ class PlantSysIdAccumulator:
       if lat_a < 10.0 and lat_a > self._max_abs_lat_accel:
         self._max_abs_lat_accel = lat_a
 
+    # Multi-vehicle CAN-FD System-ID proved 0x3D6 LatCtl_D2_Rq can read active while 0x3CC
+    # LatCtlSte_D_Stat is still 0/1/3/4 (standby/ramp-out). Gate plant-ID accumulators strictly on
+    # PSCM-confirmed ContLatCtrl (ste == 2) when CAN-FD 0x3CC telemetry is present.
+    canfd_pscm_unconfirmed = (
+      self._is_canfd and self._last_canfd_ste is not None and self._last_canfd_ste != 2
+    )
+    clean_sysid = bool(clean_settled and not canfd_pscm_unconfirmed)
+
     # Record command history for delay-aligned plant ID
-    self._cmd_k_buf.append((t_s, desired_curv, v_ego, clean_settled))
+    self._cmd_k_buf.append((t_s, desired_curv, v_ego, clean_sysid))
     if self._steer_addr is not None:
       c1_now = self._last_c1_cmd if self._last_c1_active else 0.0
-      self._c1_buf.append((t_s, c1_now, v_ego, clean_settled and self._last_c1_active))
+      self._c1_buf.append((t_s, c1_now, v_ego, clean_sysid and self._last_c1_active))
 
     # 1. Universal effective steerAngleRad / curvature ratio (identifies steerRatio & understeer gradient)
-    if clean_settled and abs_k >= 0.0008 and abs(self._steer_angle_deg) > 1.0:
+    if clean_sysid and abs_k >= 0.0008 and abs(self._steer_angle_deg) > 1.0:
       ang_rad = -math.radians(self._steer_angle_deg)  # +right matching openpilot curvature
       target_acc = None
       if 6.0 <= v_ego < 15.0:
@@ -496,12 +507,12 @@ class PlantSysIdAccumulator:
     align_delay = max(0.10, min(0.50, float(live_delay_s) if math.isfinite(live_delay_s) else 0.28))
 
     # Track speed-split live lagd samples, pinion-vs-yaw agreement, & silent PSCM attenuation episodes
-    if clean_settled and math.isfinite(live_delay_s) and 0.05 <= live_delay_s <= 0.80:
+    if clean_sysid and math.isfinite(live_delay_s) and 0.05 <= live_delay_s <= 0.80:
       if 8.0 <= v_ego < 21.0 and len(self._delay_subhwy_samples) < 400:
         self._delay_subhwy_samples.append(live_delay_s)
       elif v_ego >= 22.0 and len(self._delay_hwy_samples) < 400:
         self._delay_hwy_samples.append(live_delay_s)
-    if clean_settled and v_ego >= 8.0 and abs_k >= 0.0008 and abs(yaw_k) >= 0.0005:
+    if clean_sysid and v_ego >= 8.0 and abs_k >= 0.0008 and abs(yaw_k) >= 0.0005:
       self._pinion_vs_yaw[0] += 1.0
       self._pinion_vs_yaw[1] += actual_curv * yaw_k
       self._pinion_vs_yaw[2] += yaw_k * yaw_k
@@ -518,7 +529,7 @@ class PlantSysIdAccumulator:
       self._silent_atten_s = 0.0
 
     # 2a. Ford open-loop c1 -> measured curvature M_plant(v, |kappa|) cells
-    if self._steer_addr is not None and len(self._c1_buf) >= 3 and clean_settled and v_ego >= 6.0:
+    if self._steer_addr is not None and len(self._c1_buf) >= 3 and clean_sysid and v_ego >= 6.0:
       want_t = t_s - align_delay
       # Find closest entry in _c1_buf
       best = None
@@ -551,13 +562,13 @@ class PlantSysIdAccumulator:
     # 2b. Causal FOPDT (L, tau) grid update (curves + straightaway sub-highway & highway splits)
     self._update_fopdt_bank(
       t_s, dt_f, self._c1_buf, self._fopdt_c1_states, self._fopdt_c1_acc,
-      actual_curv, clean_settled, v_ego, normalize_by_v=True,
+      actual_curv, clean_sysid, v_ego, normalize_by_v=True,
       subhwy_str_accs=self._fopdt_subhwy_str_c1_acc,
       hwy_str_accs=self._fopdt_hwy_str_c1_acc,
     )
     self._update_fopdt_bank(
       t_s, dt_f, self._cmd_k_buf, self._fopdt_des_states, self._fopdt_des_acc,
-      actual_curv, clean_settled, v_ego, normalize_by_v=False,
+      actual_curv, clean_sysid, v_ego, normalize_by_v=False,
       subhwy_str_accs=self._fopdt_subhwy_str_des_acc,
     )
 
