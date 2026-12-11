@@ -258,6 +258,7 @@ export const AviatorReviewPanel = {
       this.actionNotice = ""
       try {
         const result = await requestJson("./api/aviator/slider", {
+          timeout: 15000,
           request: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -290,6 +291,7 @@ export const AviatorReviewPanel = {
       this.actionNotice = ""
       try {
         const result = await requestJson("./api/aviator/reset", {
+          timeout: 15000,
           request: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -315,6 +317,7 @@ export const AviatorReviewPanel = {
       this.actionNotice = ""
       try {
         const result = await requestJson("./api/aviator/cluster-ui", {
+          timeout: 15000,
           request: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -337,6 +340,7 @@ export const AviatorReviewPanel = {
       this.actionNotice = ""
       try {
         const result = await requestJson("./api/aviator/refresh", {
+          timeout: 15000,
           request: {
             method: "POST",
             headers: { "Content-Type": "application/json" },

@@ -892,8 +892,20 @@ def analyze_route_segments(
     seg_active_lane_points: list[dict[str, Any]] = []
     last_active_lane_t = -1e9
 
+    ev_count = 0
+    deadline_hit = False
+    yield_gil = events_loader is _iter_rlog_events
     try:
       for event in events:
+        ev_count += 1
+        if (ev_count & 2047) == 0:
+          if yield_gil:
+            # Release the Python GIL briefly (~2 ms every ~2048 capnp events) so Galaxy's
+            # ThreadingHTTPServer never stalls or times out other tabs while scanning rlogs.
+            time.sleep(0.002)
+          if (idx > 1 or (deadline_s <= 15.0 and ev_count >= 16384)) and (time.monotonic() - t_start) > deadline_s:
+            deadline_hit = True
+            break
         seg_had_events = True
         which = event.which()
         if which not in (
@@ -1433,6 +1445,9 @@ def analyze_route_segments(
         best_active_lane_score = len(run)
         best_active_lane_seg = seg_num
         best_active_lane_points = run
+
+    if deadline_hit:
+      break
 
   if progress_cb is not None:
     progress_cb(total_segs, total_segs)

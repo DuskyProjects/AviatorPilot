@@ -119,7 +119,7 @@ export const FeedbackPage = {
       this.loading = true
       this.loadError = ""
       try {
-        this.ctx = await requestJson("./api/feedback/context")
+        this.ctx = await requestJson("./api/feedback/context", { timeout: 20000 })
       } catch (err) {
         if (err.status === 401 || ["access_unavailable", "setup_required"].includes(err.code)) this.unauthorized()
         else this.loadError = err.message || "Could not load vehicle diagnostics for feedback."
@@ -162,6 +162,7 @@ export const FeedbackPage = {
       this.actionError = ""
       try {
         this.previewData = await requestJson("./api/feedback/submit", {
+          timeout: 45000,
           request: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -185,6 +186,7 @@ export const FeedbackPage = {
       this.queuedResult = null
       try {
         const result = await requestJson("./api/feedback/submit", {
+          timeout: 60000,
           request: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -216,6 +218,7 @@ export const FeedbackPage = {
       this.actionNotice = ""
       try {
         const res = await requestJson("./api/feedback/outbox/flush", {
+          timeout: 45000,
           request: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -244,6 +247,7 @@ export const FeedbackPage = {
       this.actionError = ""
       try {
         const res = await requestJson("./api/feedback/outbox/delete", {
+          timeout: 15000,
           request: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -265,6 +269,7 @@ export const FeedbackPage = {
       this.actionError = ""
       try {
         const data = await requestJson("./api/feedback/submit", {
+          timeout: 45000,
           request: {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -295,6 +300,7 @@ export const FeedbackPage = {
       this.actionError = ""
       try {
         const data = await requestJson("./api/feedback/submit", {
+          timeout: 45000,
           request: {
             method: "POST",
             headers: { "Content-Type": "application/json" },

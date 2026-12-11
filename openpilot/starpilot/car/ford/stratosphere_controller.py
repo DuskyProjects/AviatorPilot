@@ -135,16 +135,25 @@ _MACHE_LOOKAHEAD_HI_M = (0.0, 2.4, 4.6, 6.5, 9.8, 17.8, 19.2, 22.0, 26.5, 31.9, 
 _MACHE_LOOKAHEAD_LO_T_S = 0.92
 _MACHE_LOOKAHEAD_HI_T_S = 1.10
 
+# Stateless CAN-FD BOF 20 Hz soft-knee step-edge rounder (rad/tick at 20 Hz):
+# Leaves smooth curves & normal corrections (<= knee) at 1.000x zero lag while rounding sudden
+# 20 Hz modelV2 step jumps into the fast 60 ms RL38 truck rack (Issue #22 <45 mph jerky pull fix).
+_CANFD_BOF_STEP_KNEE_V_BP = (10.0, 20.0, 30.0)
+_CANFD_BOF_STEP_KNEE_VALS = (0.014, 0.0085, 0.0040)
+_CANFD_BOF_STEP_KNEE_SLOPE = 0.45
+
 # 3. CAN-FD Body-on-Frame Trucks & SUVs 20 Hz (F-150 / Lightning RL38-14D003-AA, Expedition, Navigator, Ranger):
-# Calibrated directly from Issues #8 & #12 PlantSysId (n=4,347 combined, R^2=0.991):
+# Calibrated directly from Issues #8, #12 & #22 PlantSysId (n=5,026 combined, R^2=0.991-0.995):
 #   23 mph (10.4 m/s): 9.8 m gentle / 10.6 m sharp (measured 9.42/10.54 m; fixes +38-54% neighborhood oversteer!)
 #   34 mph (15.0 m/s): 15.8 m gentle / 17.6 m sharp (measured 15.82 m low [n=1,160] / 17.88-18.17 m mid-high)
-#   40 mph (18.0 m/s): 17.6 m gentle / 18.4 m sharp (matches Issue #8 17.42 m high)
-#   65-72 mph (29-32 m/s): 0.95*v straight & curve
+#   40 mph (18.0 m/s): 17.2 m gentle / 19.2 m sharp
+#   54 mph (24.2 m/s): 20.6 m gentle / 23.3 m sharp (Issue #22 measured yawMPlantM 20.38 m low / 23.69 m mid,
+#                      fixing 111.7% gentle-sweeper oversteer & 115.7% straightaway overgain!)
+#   65-72 mph (29-32 m/s): 0.86*v straight / 0.95*v curve
 _CANFD_BOF_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 10.0, 15.0, 18.0, 21.5, 24.5, 29.0, 32.0)
-_CANFD_BOF_LOOKAHEAD_LO_M = (0.0, 2.4, 4.6, 6.5, 9.8, 15.8, 17.6, 20.4, 23.3, 27.55, 30.40)
+_CANFD_BOF_LOOKAHEAD_LO_M = (0.0, 2.4, 4.6, 6.5, 9.8, 15.8, 17.2, 18.9, 20.6, 24.95, 27.52)
 _CANFD_BOF_LOOKAHEAD_HI_M = (0.0, 2.4, 4.8, 6.8, 10.6, 17.6, 19.2, 21.0, 23.3, 27.55, 30.40)
-_CANFD_BOF_LOOKAHEAD_LO_T_S = 0.95
+_CANFD_BOF_LOOKAHEAD_LO_T_S = 0.86
 _CANFD_BOF_LOOKAHEAD_HI_T_S = 0.95
 
 # Non-CD6 20 Hz smooth 3-point city/highway curvature breakpoints
@@ -378,23 +387,27 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   lookahead_hi_m=_CANFD_BOF_LOOKAHEAD_HI_M,
   lookahead_lo_t_s=_CANFD_BOF_LOOKAHEAD_LO_T_S,
   lookahead_hi_t_s=_CANFD_BOF_LOOKAHEAD_HI_T_S,
-  inv_entry_scale=0.35,
-  inv_exit_scale=0.22,
-  inv_deadtime_scale=0.35,
-  inv_max_abs_kappa=0.00042,
+  inv_entry_scale=0.31,
+  inv_entry_scale_hwy=0.28,
+  inv_exit_scale=0.18,
+  inv_exit_scale_hwy=0.18,
+  inv_deadtime_scale=0.31,
+  inv_deadtime_scale_hwy=0.28,
+  inv_max_abs_kappa=0.00038,
+  inv_max_lat_accel=0.15,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000045,
-  inv_lpf_city_s=0.095,
-  inv_lpf_hwy_s=0.095,
-  # Issue #13 PlantSysId v2 (n=2,827, R^2=0.905) measured RL38 sub-highway straightaway tau=120 ms
-  # (vs 60 ms in curves): gentle 0.045 s straightaway pole lead paired with +0.04 s sub-highway delay boost.
-  straight_lead_tau_s=0.055,
-  straight_lead_tau_hwy_s=0.075,
-  straight_pole_city_s=0.08,
-  straight_pole_hwy_s=0.09,
-  straight_lead_max_abs=0.00018,
-  straight_lead_e2e_cap_s=0.030,
-  straight_lead_accel_cap=0.10,
+  inv_deadzone_hwy=0.000050,
+  inv_lpf_city_s=0.115,
+  inv_lpf_hwy_s=0.115,
+  # Issues #13 & #22 PlantSysId (R^2=0.995, bestL=80ms, bestTau=60ms, residualLag=-96ms):
+  # keep straightaway lead subtle on the fast 60 ms RL38 rack so low-speed micro-adjustments stay calm.
+  straight_lead_tau_s=0.032,
+  straight_lead_tau_hwy_s=0.050,
+  straight_pole_city_s=0.095,
+  straight_pole_hwy_s=0.105,
+  straight_lead_max_abs=0.00015,
+  straight_lead_e2e_cap_s=0.028,
+  straight_lead_accel_cap=0.09,
 )
 
 MODEL_CANFD_MACHE_20HZ = FordPlatformModel(
@@ -1264,18 +1277,26 @@ class StratosphereController:
 
     path_angle = min(FORD_PATH_ANGLE_MAX, max(FORD_PATH_ANGLE_MIN, path_angle))
 
-    # 12. CD6 100 Hz stateless soft-knee step-edge rounder:
+    # 12. Stateless soft-knee step-edge rounder (CD6 100 Hz & CAN-FD BOF 20 Hz fast-rack trucks):
     #     Leaves normal smooth ramps & micro-corrections (<= pa_knee) at 1.000x ZERO lag
     #     (100% phase margin at 0.25 Hz weave & crisp 90-deg turns) while rounding off sudden
     #     20 Hz modelV2 staircase step spikes above pa_knee cleanly without momentum overshoot
     #     + Panda-safe Soft ROC & Nexteer EPS Current/Thermal/SteerReactnLimr Guards.
-    if self._is_cd6 and not CS.out.steeringPressed and not in_hard_sat and not lc_settle_active:
-      pa_delta = path_angle - self.shared.path_angle_last
-      pa_knee = _interp_1d(v_ego, _CD6_STEP_KNEE_V_BP, _CD6_STEP_KNEE_VALS)
-      if abs(pa_delta) > pa_knee:
-        path_angle = self.shared.path_angle_last + math.copysign(
-          pa_knee + _CD6_STEP_KNEE_SLOPE * (abs(pa_delta) - pa_knee), pa_delta
-        )
+    if not CS.out.steeringPressed and not in_hard_sat and not lc_settle_active:
+      if self._is_cd6:
+        pa_delta = path_angle - self.shared.path_angle_last
+        pa_knee = _interp_1d(v_ego, _CD6_STEP_KNEE_V_BP, _CD6_STEP_KNEE_VALS)
+        if abs(pa_delta) > pa_knee:
+          path_angle = self.shared.path_angle_last + math.copysign(
+            pa_knee + _CD6_STEP_KNEE_SLOPE * (abs(pa_delta) - pa_knee), pa_delta
+          )
+      elif self.platform.family == "canfd_bof_20hz":
+        pa_delta = path_angle - self.shared.path_angle_last
+        pa_knee = _interp_1d(v_ego, _CANFD_BOF_STEP_KNEE_V_BP, _CANFD_BOF_STEP_KNEE_VALS)
+        if abs(pa_delta) > pa_knee:
+          path_angle = self.shared.path_angle_last + math.copysign(
+            pa_knee + _CANFD_BOF_STEP_KNEE_SLOPE * (abs(pa_delta) - pa_knee), pa_delta
+          )
 
     soft_roc = _interp_1d(v_ego, _SOFT_ROC_SPEED_BP, _SOFT_ROC_VALS) * self._cadence_scale
     if self._is_cd6 and chassis_drive_mode in (7, 8, 9):

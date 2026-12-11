@@ -108,7 +108,7 @@ MAX_OUTBOX_QUEUED = 5
 MAX_OUTBOX_DELIVERED = 8
 OUTBOX_FLUSH_INTERVAL_S = 60.0
 MAX_RECENT_DRIVES = 12
-DRIVE_ANALYSIS_DEADLINE_S = 22.0
+DRIVE_ANALYSIS_DEADLINE_S = 10.0
 
 _ROUTE_ID_RE = re.compile(r"^[A-Za-z0-9_|:-]{6,80}$")
 # 17-char standard VIN (no I/O/Q, must include both letters and digits so pure words/numbers don't falsely match)
@@ -1249,6 +1249,7 @@ class FeedbackManager:
     self._events_loader = events_loader
     self._flush_interval_s = max(0.5, float(flush_interval_s))
     self._lock = threading.Lock()
+    self._analyze_lock = threading.Lock()
     self._outbox_lock = threading.Lock()
     self._last_relay_submit_t = 0.0
     self._route_cache: dict[str, tuple[dict[str, Any] | None, list[dict[str, Any]]]] = {}
@@ -1590,21 +1591,22 @@ class FeedbackManager:
       target_drive_id = newest_id
     elif target_drive_id == cached_route_id and cached_drive is not None and (not allow_analyze_latest or cache_has_timeline):
       return cached_drive, []
-    with self._lock:
-      if target_drive_id in self._route_cache:
-        cached_summary, cached_events = self._route_cache[target_drive_id]
-        if cached_summary is not None or selected_drive_id not in ("", "latest"):
-          return cached_summary, cached_events
-        return cached_drive, []
-    summary, route_events = _analyze_route_for_feedback(
-      self._get_log_root(),
-      target_drive_id,
-      events_loader=self._events_loader,
-    )
-    with self._lock:
-      if len(self._route_cache) >= 4:
-        self._route_cache.pop(next(iter(self._route_cache)))
-      self._route_cache[target_drive_id] = (summary, route_events)
+    with self._analyze_lock:
+      with self._lock:
+        if target_drive_id in self._route_cache:
+          cached_summary, cached_events = self._route_cache[target_drive_id]
+          if cached_summary is not None or selected_drive_id not in ("", "latest"):
+            return cached_summary, cached_events
+          return cached_drive, []
+      summary, route_events = _analyze_route_for_feedback(
+        self._get_log_root(),
+        target_drive_id,
+        events_loader=self._events_loader,
+      )
+      with self._lock:
+        if len(self._route_cache) >= 4:
+          self._route_cache.pop(next(iter(self._route_cache)))
+        self._route_cache[target_drive_id] = (summary, route_events)
     if summary is None and selected_drive_id in ("", "latest"):
       return cached_drive, []
     return summary, route_events

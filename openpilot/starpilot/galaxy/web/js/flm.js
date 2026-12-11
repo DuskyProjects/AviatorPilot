@@ -420,7 +420,7 @@ export const FlmPage = {
       const controller = new AbortController()
       this.aviatorRequest = controller; this.aviatorLoading = true
       try {
-        const data = await requestJson("./api/aviator/review", { request: { signal: controller.signal } })
+        const data = await requestJson("./api/aviator/review", { timeout: 15000, request: { signal: controller.signal } })
         if (this.aviatorRequest !== controller || !this.activePage) return false
         this.aviator = data; this.aviatorError = ""; this.aviatorFetchedAt = Date.now()
         return true

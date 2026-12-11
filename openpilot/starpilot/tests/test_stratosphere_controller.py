@@ -1075,6 +1075,64 @@ class TestStratosphereController(unittest.TestCase):
     self.assertLess(abs(sp_1.u_p), abs(sp_0.u_p) * 0.40)
     self.assertGreater(abs(sp_1.u_i), 0.0)
 
+  def test_issue22_lightning_calm_straight_lookahead_and_soft_knee_step_rounder(self):
+    """Issue #22 regression: Lightning RL38 54 mph straightaway/gentle lookahead + 20 Hz soft-knee step rounder."""
+    from openpilot.starpilot.car.ford.stratosphere_controller import (
+      _CANFD_BOF_STEP_KNEE_SLOPE,
+      _CANFD_BOF_STEP_KNEE_V_BP,
+      _CANFD_BOF_STEP_KNEE_VALS,
+    )
+
+    # 1. Calibrated RL38 lookahead at 54 mph (24.5 m/s): ~20.6 m calm straight/gentle vs ~23.3 m curve slope
+    pm = platform_model_for(CAR.FORD_F_150_LIGHTNING_MK1)
+    lo54, _, _, _ = pm.lookahead_m(24.5, 0.0002)
+    hi54_1, _, _, _ = pm.lookahead_m(24.5, 0.0020)
+    hi54_2, _, _, _ = pm.lookahead_m(24.5, 0.0030)
+    marg54 = (0.0030 * hi54_2 - 0.0020 * hi54_1) / (0.0030 - 0.0020)
+    self.assertAlmostEqual(lo54, 20.6, delta=0.25)
+    self.assertAlmostEqual(marg54, 23.3, delta=0.25)
+
+    # 2. Stateless CAN-FD BOF soft-knee step-edge rounder at 35 mph (15.6 m/s):
+    #    - Small smooth commands (<= knee) pass at 1.000x zero lag.
+    #    - Sudden large 20 Hz step spikes (> knee) round smoothly without yanking the fast 60 ms RL38 rack.
+    #    - Bypassed cleanly during driver override (steeringPressed=True).
+    v = 15.6
+    knee = _interp_1d(v, _CANFD_BOF_STEP_KNEE_V_BP, _CANFD_BOF_STEP_KNEE_VALS)
+    cs_ok = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v).as_reader(),
+      eps_current_amps=8.0, eps_module_stat=2, eps_voltage_v=14.6, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    ctrl_small = _make_ctrl(CAR.FORD_F_150_LIGHTNING_MK1)
+    ctrl_small.autotuner = None
+    cc_small = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_small.actuators.curvature = 0.0004  # ~0.0065 rad < knee (~0.0109 rad)
+    res_small = ctrl_small.update_angle_strategy(cc_small.as_reader(), cs_ok, cc_small.as_reader().actuators)
+    raw_small = (ctrl_small.bp_kappa_cmd + ctrl_small.last_smith_trim) * ctrl_small.last_lookahead_m
+    self.assertLess(abs(raw_small), knee)
+    self.assertAlmostEqual(res_small.path_angle, raw_small, places=6)
+
+    ctrl_jump = _make_ctrl(CAR.FORD_F_150_LIGHTNING_MK1)
+    ctrl_jump.autotuner = None
+    cc_jump = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_jump.actuators.curvature = 0.0018  # ~0.029 rad > 2.5x knee (well below 0.042 rad soft_roc)
+    res_jump = ctrl_jump.update_angle_strategy(cc_jump.as_reader(), cs_ok, cc_jump.as_reader().actuators)
+    raw_jump = (ctrl_jump.bp_kappa_cmd + ctrl_jump.last_smith_trim) * ctrl_jump.last_lookahead_m
+    expected_jump = knee + _CANFD_BOF_STEP_KNEE_SLOPE * (raw_jump - knee)
+    self.assertGreater(raw_jump, knee * 2.0)
+    self.assertAlmostEqual(res_jump.path_angle, expected_jump, places=6)
+    self.assertLess(res_jump.path_angle, raw_jump)
+
+    ctrl_ov = _make_ctrl(CAR.FORD_F_150_LIGHTNING_MK1)
+    ctrl_ov.autotuner = None
+    cs_ov = SimpleNamespace(
+      out=structs.CarState.new_message(canValid=True, vEgo=v, vEgoRaw=v, steeringPressed=True).as_reader(),
+      eps_current_amps=8.0, eps_module_stat=2, eps_voltage_v=14.6, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    res_ov = ctrl_ov.update_angle_strategy(cc_jump.as_reader(), cs_ov, cc_jump.as_reader().actuators)
+    self.assertGreater(res_ov.path_angle, res_jump.path_angle)
+
 
 if __name__ == "__main__":
   unittest.main()
