@@ -127,12 +127,20 @@ class LongControl:
         a_target = self.extension.target(a_target, CS, should_stop, self.last_output_accel, context)
       error = a_target - CS.aEgo
       feedforward, freeze_integrator = a_target, False
-      if getattr(self.CP, 'brand', '') == 'ford' and CS.standstill and a_target > 0.0:
-        # Ford ABS Auto-Hold keeps VehStop=1 (aEgo=0) for ~0.6-0.8 s during launch release;
-        # freezing pid.i prevents +0.4 m/s^2 integrator windup from catapulting the car at 1 mph.
-        freeze_integrator = True
-        if self.pid.i > 0.0:
-          self.pid.i = 0.0
+      if getattr(self.CP, 'brand', '') == 'ford':
+        if CS.standstill and a_target > 0.0:
+          # Ford ABS Auto-Hold keeps VehStop=1 (aEgo=0) for ~0.6-0.8 s during launch release;
+          # freezing pid.i prevents +0.4 m/s^2 integrator windup from catapulting the car at 1 mph.
+          freeze_integrator = True
+          if self.pid.i > 0.0:
+            self.pid.i = 0.0
+        elif (CS.standstill or CS.vEgo < 0.5) and a_target <= 0.0:
+          # At stop achievement, KF1D aEgo lags negative (-1.5..-0.8 m/s^2) while a_target eases to 0.0;
+          # prevent positive PID integrator hangover from commanding forward push after stopping (Issue #27).
+          if self.pid.i > 0.0:
+            self.pid.i = 0.0
+          if error > 0.0:
+            freeze_integrator = True
       if self.extension is not None:
         feedforward, ext_freeze = self.extension.prepare_pid(
           self.pid, a_target, error, CS, self.last_output_accel, accel_limits, should_stop, context)

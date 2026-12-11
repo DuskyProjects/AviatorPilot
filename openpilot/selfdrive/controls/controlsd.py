@@ -788,6 +788,7 @@ class Controls:
     accel_limit = 4.0 if self.CP.carFingerprint == HYUNDAI_CAR.HYUNDAI_I30_2026 else None
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, previous_curvature, new_desired_curvature, lp.roll,
                                                                absolute_lat_accel_limit=accel_limit)
+    clip_limited = curvature_limited
     if self.last_lane_centering_result is not None and self.last_lane_centering_result.correction != 0.0:
       baseline_curvature, _ = clip_curvature(CS.vEgo, previous_curvature, limit_rate(CS.vEgo, previous_curvature, lane_base_curvature, factor),
                                             lp.roll, absolute_lat_accel_limit=accel_limit)
@@ -841,8 +842,16 @@ class Controls:
     if cycle_timing is not None:
       cycle_timing.mark()
     self.LaC.turn_assist_maneuver = turn_admitted and direction * self.desired_curvature > 0.0
+    # On angle/curvature platforms, LaneCentering.guard_applied() trimming its own centering nudge
+    # must still pause torque learning (curvature_limited) without falsely charging LatControl
+    # saturation -> EventName.steerSaturated ("take control / turn exceeds limit"; Issue #27).
+    lac_curvature_limited = (
+      clip_limited
+      if self.CP.steerControlType in (car.CarParams.SteerControlType.angle, car.CarParams.SteerControlType.curvature)
+      else curvature_limited
+    )
     steer, lateral_output, lac_log = self.LaC.update(
-      CC.latActive, CS, self.VM, lp, self.steer_limited_by_safety, self.desired_curvature, curvature_limited, lat_delay
+      CC.latActive, CS, self.VM, lp, self.steer_limited_by_safety, self.desired_curvature, lac_curvature_limited, lat_delay
     )
     actuators.torque = float(steer)
     if self.CP.steerControlType == car.CarParams.SteerControlType.curvature:

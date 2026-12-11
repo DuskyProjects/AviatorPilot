@@ -450,6 +450,16 @@ class LongitudinalPlanner:
     action_t = action_delay + DT_MDL
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
+    # Prevent get_accel_from_plan sign-inversion artifact at stop achievement (Issue #27):
+    # when v_desired_filter clamps to 0.0 while self.output_a_target is still negative (e.g. -1.2 m/s^2),
+    # 2*(v_target - v_now)/action_t - a_now flips strictly positive (+1.20) even when the MPC trajectory
+    # stays at rest (v <= 0.08 m/s), falsely dropping output_should_stop_mpc right after achieving a stop.
+    if (len(self.v_desired_trajectory) == len(CONTROL_N_T_IDX) and
+        self.v_desired_trajectory[0] < 0.15 and
+        output_a_target_mpc > 0.0 and
+        float(np.interp(action_t, CONTROL_N_T_IDX, self.v_desired_trajectory)) <= 0.08 and
+        float(np.interp(min(action_t + 0.5, float(CONTROL_N_T_IDX[-1])), CONTROL_N_T_IDX, self.v_desired_trajectory)) <= 0.15):
+      output_a_target_mpc = 0.0
     output_should_stop_mpc = forecast_should_stop(
       self.CP, self.v_desired_trajectory, CONTROL_N_T_IDX, action_t,
       fallback=should_stop(v_ego, output_a_target_mpc, self.stop_speed))
@@ -711,7 +721,7 @@ class LongitudinalPlanner:
       slc_limited=ceiling.effective_mps is not None and navigation_target is None)
     extra_boost_model = encouraged_model
     personality_model = output_a_target_e2e
-    if boost_blocked or relaxed or traffic_mode is True or self.personality_boost_scale == 0.0:
+    if boost_blocked or relaxed or traffic_mode is True or self.personality_boost_scale == 0.0 or cs.standstill or v_ego < 0.3:
       self.personality_accel_boost.reset()
     else:
       boosted_model = self.personality_accel_boost.update(sm, output_a_target_e2e, 0.0)

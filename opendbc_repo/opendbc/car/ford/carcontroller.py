@@ -97,7 +97,7 @@ def apply_ford_standstill_breakaway_gas(
   if lead_one is not None:
     d_rel = float(lead_one[0])
     v_lead = float(lead_one[2]) if len(lead_one) >= 3 else 0.0
-    if not math.isfinite(d_rel) or d_rel < 3.5 or (math.isfinite(v_lead) and v_lead < 0.3 and d_rel < 5.5):
+    if not math.isfinite(d_rel) or d_rel < 3.5 or (math.isfinite(v_lead) and v_lead < 0.45 and d_rel < 8.0):
       return float(gas), float(accel)
   if lead_two is not None:
     d_rel2 = float(lead_two[0])
@@ -106,7 +106,7 @@ def apply_ford_standstill_breakaway_gas(
   # Gentle standstill-only nudge releases ABS/BECM Auto-Hold without pre-loading 10-speed ICE torque
   # converter or lunging Ford EVs when VehStop_D_Stat / AccStopMde_D_Rq clears.
   if is_ford_ev:
-    breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 1.20], [0.55, 0.90])))
+    breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 1.20], [0.45, 0.72])))
   else:
     breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 1.20], [0.75, 1.10])))
   # Lift gas to breakaway while keeping accel just above zero (+0.05) to release ABS hold cleanly
@@ -146,6 +146,41 @@ def apply_ford_ice_launch_slew(
   if v_ego >= 6.0:
     return float(gas), float(gas)
   max_jerk = float(np.interp(v_ego, [0.0, 3.5, 6.0], [2.2, 2.8, 3.6]))
+  base = max(0.0, float(gas_last)) if math.isfinite(gas_last) else 0.0
+  slewed = min(float(gas), base + max_jerk * max(dt, 1e-3))
+  return slewed, slewed
+
+
+def apply_ford_ev_standstill_launch_slew(
+  gas: float,
+  gas_last: float,
+  v_ego: float,
+  car_fingerprint: str,
+  *,
+  long_active: bool,
+  stopping: bool,
+  standstill: bool,
+  gas_pressed: bool,
+  brake_pressed: bool,
+  dt: float = CarControllerParams.ACC_CONTROL_STEP * DT_CTRL,
+) -> tuple[float, float]:
+  """Cap & smoothly slew positive propulsion onset from standstill on Ford EVs (Lightning, Mach-E; Issue #27).
+
+  Prevents instant-torque dual-motor EV lunges from sudden +2.0..+3.5 m/s^2 takeoff spikes right at
+  standstill while keeping crisp acceleration above 3.5 m/s (~8 mph) and zero lag on braking/coasting.
+  """
+  if (car_fingerprint not in FORD_EV_CARS or not long_active or stopping or
+      gas_pressed or brake_pressed or not math.isfinite(gas) or not math.isfinite(v_ego)):
+    return float(gas), 0.0
+  if standstill:
+    capped = min(float(gas), 1.00) if gas > 0.0 else float(gas)
+    seed = min(max(capped, 0.0), 0.72)
+    return capped, seed
+  if gas <= 0.0:
+    return float(gas), 0.0
+  if v_ego >= 3.5:
+    return float(gas), float(gas)
+  max_jerk = float(np.interp(v_ego, [0.0, 2.0, 3.5], [3.2, 4.0, 5.0]))
   base = max(0.0, float(gas_last)) if math.isfinite(gas_last) else 0.0
   slewed = min(float(gas), base + max_jerk * max(dt, 1e-3))
   return slewed, slewed
@@ -601,11 +636,18 @@ class CarController(CarControllerBase):
           gas_pressed=bool(CS.out.gasPressed), brake_pressed=bool(CS.out.brakePressed),
           steering_pressed=bool(CS.out.steeringPressed),
         )
-        gas, self.launch_gas_last = apply_ford_ice_launch_slew(
-          gas, self.launch_gas_last, CS.out.vEgo, self.CP.carFingerprint,
-          long_active=bool(CC.longActive), stopping=stopping, standstill=bool(CS.out.standstill),
-          gas_pressed=bool(CS.out.gasPressed), brake_pressed=bool(CS.out.brakePressed),
-        )
+        if self.CP.carFingerprint in FORD_EV_CARS:
+          gas, self.launch_gas_last = apply_ford_ev_standstill_launch_slew(
+            gas, self.launch_gas_last, CS.out.vEgo, self.CP.carFingerprint,
+            long_active=bool(CC.longActive), stopping=stopping, standstill=bool(CS.out.standstill),
+            gas_pressed=bool(CS.out.gasPressed), brake_pressed=bool(CS.out.brakePressed),
+          )
+        else:
+          gas, self.launch_gas_last = apply_ford_ice_launch_slew(
+            gas, self.launch_gas_last, CS.out.vEgo, self.CP.carFingerprint,
+            long_active=bool(CC.longActive), stopping=stopping, standstill=bool(CS.out.standstill),
+            gas_pressed=bool(CS.out.gasPressed), brake_pressed=bool(CS.out.brakePressed),
+          )
         radar_valid = bool(getattr(self.bluepilot_inputs, "radar_valid", False)) if self.bluepilot_inputs is not None else False
         lead_one = getattr(self.bluepilot_inputs, "lead_one", None) if radar_valid else None
         lead_two = getattr(self.bluepilot_inputs, "lead_two", None) if radar_valid else None

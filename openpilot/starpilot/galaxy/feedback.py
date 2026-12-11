@@ -338,20 +338,29 @@ def _collect_software_info(params: Any, repo_root: Path) -> dict[str, Any]:
     pass
 
   active_model = "bundled-default"
-  for key in ("DrivingModel", "ModelPreference", "SelectedModel"):
-    val = _read_text_param(params, key)
-    if val:
-      active_model = val
-      break
   try:
-    from openpilot.starpilot.models.runtime import snapshot as model_snapshot
-    ms = model_snapshot()
-    if isinstance(ms, dict):
-      loaded = ms.get("loadedId") or ms.get("requestedId")
-      if isinstance(loaded, str) and loaded:
-        active_model = loaded
+    from openpilot.starpilot.models.receipt import read_receipt
+    loaded_receipt = read_receipt()
+    if loaded_receipt is not None and isinstance(loaded_receipt.model_id, str) and loaded_receipt.model_id:
+      active_model = loaded_receipt.model_id
   except Exception:
     pass
+  if active_model in ("bundled-default", "bundled-current"):
+    try:
+      from openpilot.selfdrive.modeld.helpers import chestnut_present
+      from openpilot.starpilot.models.manager import requested_runtime_id
+      req_id = requested_runtime_id(chestnut_present())
+      if isinstance(req_id, str) and req_id:
+        active_model = req_id
+    except Exception:
+      pass
+  if active_model in ("bundled-default", "bundled-current"):
+    try:
+      from openpilot.starpilot.models.catalog import DEFAULT_SMALL
+      if isinstance(DEFAULT_SMALL, str) and DEFAULT_SMALL:
+        active_model = DEFAULT_SMALL
+    except Exception:
+      pass
 
   return {
     "version": version or "AviatorPilot",
@@ -688,6 +697,24 @@ def _analyze_route_for_feedback(
   if not seg_rows:
     return None, []
   segments = _prioritize_feedback_segments(seg_rows)
+  # On multi-segment routes (> 2 segments), full rlog.zst decoding on mici can consume the 10 s
+  # deadline on the trailing unengaged parking segment alone (Issue #27). Keep full rlog.zst on
+  # preserved bookmarks and the primary mid-route anchor (for CAN/PlantSysId) while using sibling
+  # qlog.zst where present for the remaining segments so 6-12 engaged segments scan cleanly in < 5 s.
+  if len(segments) > 2:
+    mid_rlog_idx = 1 if len(segments) > 8 else 0
+    fast_segments: list[tuple[int, Path]] = []
+    for idx, (seg_num, seg_path) in enumerate(segments):
+      keep_rlog = (idx == mid_rlog_idx) or _is_preserved_segment(seg_path.parent)
+      if not keep_rlog and seg_path.name.startswith("rlog."):
+        qlog_zst = seg_path.parent / "qlog.zst"
+        qlog_bz2 = seg_path.parent / "qlog.bz2"
+        if qlog_zst.is_file():
+          seg_path = qlog_zst
+        elif qlog_bz2.is_file():
+          seg_path = qlog_bz2
+      fast_segments.append((seg_num, seg_path))
+    segments = fast_segments
   kwargs: dict[str, Any] = {"deadline_s": deadline_s, "preserve_order": True}
   if events_loader is not None:
     kwargs["events_loader"] = events_loader

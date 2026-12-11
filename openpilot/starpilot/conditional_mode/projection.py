@@ -157,8 +157,9 @@ def _field(source, field: str):
 
 def _ego_speed(car) -> float | None:
   # Allow up to -STANDSTILL_RELEASE_SPEED_MPS (-0.05 m/s) wheel-speed KF undershoot ONLY when physically
-  # stopped (standstill=True & vEgoRaw==0.0) so Mach-E standstill KF noise (-0.012 m/s) never wipes StopLightDetector.
-  speed = _number(_field(car, 'vEgo'), low=-STANDSTILL_RELEASE_SPEED_MPS, high=80.0)
+  # Allow small negative KF1D undershoot (-0.12 m/s covers stops up to -3.0 m/s^2) strictly when
+  # physically stopped (standstill=True & vEgoRaw==0.0) so firm stops never wipe StopLightDetector (Issues #26 & #27).
+  speed = _number(_field(car, 'vEgo'), low=-0.12, high=80.0)
   if speed is None or speed >= 0.0:
     return speed
   if _field(car, 'standstill') is True and _number(_field(car, 'vEgoRaw'), high=80.0) == 0.0:

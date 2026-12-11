@@ -1141,7 +1141,14 @@ class TestDeepAuditBatchD(unittest.TestCase):
     for _ in range(10):
       lc.update(True, cs, -0.5, True, (-3.5, 2.0))
     self.assertEqual(lc.long_control_state, structs.CarControl.Actuators.LongControlState.stopping)
-    out = lc.update(True, cs, 0.9, False, (-3.5, 2.0))
+    # Brief 1-3 tick blip must NOT drop Ford Auto-Hold (Issue #27 post-stop push-forward fix)
+    for _ in range(3):
+      lc.update(True, cs, 0.9, False, (-3.5, 2.0))
+    self.assertEqual(lc.long_control_state, structs.CarControl.Actuators.LongControlState.stopping)
+    # Sustained 0.25 s (25 ticks @ 100 Hz) departure cleanly releases stopping -> pid
+    out = 0.0
+    for _ in range(25):
+      out = lc.update(True, cs, 0.9, False, (-3.5, 2.0))
     self.assertEqual(lc.long_control_state, structs.CarControl.Actuators.LongControlState.pid)
     self.assertGreater(out, 0.2)
     # Must stay in stopping if brake is pressed or should_stop is True
@@ -1168,8 +1175,9 @@ class TestDeepAuditBatchD(unittest.TestCase):
     self.assertEqual(parser.vl['ACCDATA']['AccBrkPrchg_B_Rq'], 0)
     self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 0)
 
-    # 3. Mach-E standstill wheel-speed KF noise (-0.015 m/s) clamps cleanly to 0.0 instead of None
+    # 3. Mach-E / Lightning firm-stop wheel-speed KF noise (-0.015..-0.11 m/s) clamps cleanly to 0.0 instead of None
     self.assertEqual(_ego_speed(SimpleNamespace(vEgo=-0.015, vEgoRaw=0.0, standstill=True)), 0.0)
+    self.assertEqual(_ego_speed(SimpleNamespace(vEgo=-0.095, vEgoRaw=0.0, standstill=True)), 0.0)
     self.assertIsNone(_ego_speed(SimpleNamespace(vEgo=-0.015, vEgoRaw=0.2, standstill=False)))
 
     # 4. Gentle 25 mph (11.18 m/s) residential curve (curv=0.010 /m -> 1.25 m/s^2) on 2948 kg Lightning
@@ -1184,6 +1192,88 @@ class TestDeepAuditBatchD(unittest.TestCase):
     cap = cs_mod.cruise_accel_cap(m_res, roll=0.05, v_ego=v25, a_cruise=0.5)
     self.assertTrue(cap is None or cap >= 0.0)
     self.assertEqual(cs_mod.update(m_res, roll=-0.08), 0.0)
+
+  def test_cycle18_issue27_post_stop_push_forward_and_radar_rebound_fixes(self):
+    """Issue #27: prevent post-stop push-forward from PID windup, radar rebound spikes, EV launch steps, and far-lead ForceStop resets."""
+    from types import SimpleNamespace
+    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car.ford.carcontroller import apply_ford_ev_standstill_launch_slew, apply_ford_standstill_breakaway_gas
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.radar_interface import RadarInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+    from openpilot.starpilot.longitudinal.enhanced_stop import EnhancedStop, StopFrame, vehicle_tune
+
+    # 1. Ford LongControl clears positive PID integrator hangover when finishing a stop (a_target <= 0, KF aEgo = -1.4)
+    fp = gen_empty_fingerprint()
+    fp[0][0x5A] = 8
+    fp[2].update({0x3D6: 8, 0x186: 8})
+    cp_lt = CarInterface.get_params(CAR.FORD_F_150_LIGHTNING_MK1, fp, [], True, False, False)
+    lc = LongControl(cp_lt)
+    lc.long_control_state = structs.CarControl.Actuators.LongControlState.pid
+    lc.pid.i = 0.35
+    cs_stop = structs.CarState(canValid=True, standstill=False, vEgo=0.20, vEgoRaw=0.0, aEgo=-1.4, gearShifter='drive')
+    cs_stop.cruiseState.available = cs_stop.cruiseState.enabled = True
+    out = lc.update(True, cs_stop, -0.05, False, (-3.5, 2.0))
+    self.assertLessEqual(lc.pid.i, 0.0)
+    self.assertLessEqual(out, 0.0)
+
+    # 2. CAN-FD Steer_Assist_Data single-tick +0.1/+0.2 m stop rebound emits 0.0 m/s (no +2.0 m/s phantom lead departure)
+    ri = RadarInterface(cp_lt)
+    ri.generic_canfd_lead = True
+    ri.rcp = SimpleNamespace(can_valid=True, vl={"Steer_Assist_Data": {
+      "CmbbObjConfdnc_D_Stat": 3, "CmbbObjDistLong_L_Actl": 5.0, "CmbbObjDistLat_L_Actl": 0.0, "CmbbObjRelLong_V_Actl": 0.0,
+    }})
+    ri._update_generic_steer_assist()
+    # Brake-dive rebound +0.1 m on tick 1 after stop
+    ri.rcp.vl["Steer_Assist_Data"]["CmbbObjDistLong_L_Actl"] = 5.1
+    ri._update_generic_steer_assist()
+    self.assertEqual(ri.pts[0].vRel, 0.0)
+    # Rebound settles back -0.1 m -> still 0.0
+    ri.rcp.vl["Steer_Assist_Data"]["CmbbObjDistLong_L_Actl"] = 5.0
+    ri._update_generic_steer_assist()
+    self.assertEqual(ri.pts[0].vRel, 0.0)
+    # Sustained real departure (+0.15 m per 50 ms = 3.0 m/s over >=4 ticks) registers crisply!
+    ri.v_rel_history.clear()
+    for step in range(1, 5):
+      ri.rcp.vl["Steer_Assist_Data"]["CmbbObjDistLong_L_Actl"] = 5.0 + 0.15 * step
+      ri._update_generic_steer_assist()
+    self.assertGreater(ri.pts[0].vRel, 2.5)
+
+    # 3. Lightning EV standstill launch slew caps +3.5 m/s^2 step to <= 1.00 m/s^2 and slews cleanly;
+    #    breakaway refuses firing behind a stopped car at 6.5 m.
+    gas_st, seed_st = apply_ford_ev_standstill_launch_slew(
+      3.5, 0.0, 0.0, CAR.FORD_F_150_LIGHTNING_MK1,
+      long_active=True, stopping=False, standstill=True, gas_pressed=False, brake_pressed=False,
+    )
+    self.assertLessEqual(gas_st, 1.00)
+    gas_roll, _ = apply_ford_ev_standstill_launch_slew(
+      3.5, seed_st, 0.2, CAR.FORD_F_150_LIGHTNING_MK1,
+      long_active=True, stopping=False, standstill=False, gas_pressed=False, brake_pressed=False,
+    )
+    self.assertLess(gas_roll, 1.00)
+    g_brk, a_brk = apply_ford_standstill_breakaway_gas(
+      0.0, 0.0, 0.8, CAR.FORD_F_150_LIGHTNING_MK1,
+      long_active=True, stopping=False, standstill=True, brake_pressed=False, gas_pressed=False,
+      fcw_active=False, radar_valid=True, lead_one=(6.5, 0.0, 0.1), accel_max=3.5,
+    )
+    self.assertEqual(g_brk, 0.0)
+
+    # 4. EnhancedStop active forcing stop arriving at standstill does NOT wipe for a far-side car 35 m away!
+    es = EnhancedStop()
+    es.forcing = True
+    es.previously_enabled = True
+    es.timer = 1.0
+    t_ns = 10_000_000_000
+    plan = es.step(StopFrame(
+      model_ns=t_ns, speed_mps=0.0, horizon_m=4.0, light=True,
+      raw_model_stopped=True, model_should_stop=True, standstill=True,
+      enabled=True, pedal_override=False, tracking_lead=False,
+      lead_present=True, lead_distance_m=35.0, lead_speed_mps=0.0,
+      driving_in_curve=False, road_curvature=0.0, blinker=False,
+      steering_angle_deg=0.0,
+    ), vehicle_tune(CAR.FORD_F_150_LIGHTNING_MK1))
+    self.assertTrue(plan.should_stop)
 
 
 if __name__ == "__main__":

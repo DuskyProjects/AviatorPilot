@@ -376,13 +376,15 @@ def enroll_aviator_defaults(params, storage, *, model_root: Path | None = None) 
               raw_prefs = read_json(prefs_path, 16384)
             except (OSError, ValueError):
               raw_prefs = preferences(target_model_root)
-            if raw_prefs.get("small") != DEFAULT_SMALL:
+            if raw_prefs.get("small") != DEFAULT_SMALL or raw_prefs.get("randomizer"):
               raw_prefs["small"] = DEFAULT_SMALL
+              if raw_prefs.get("randomizer"):
+                raw_prefs["randomizer"] = False
               atomic_json(prefs_path, raw_prefs)
               changed = True
+        _write_complete_marker(storage, "aviator-default-model-chronos-once", namespace, identity)
       except Exception:
         pass
-      _write_complete_marker(storage, "aviator-default-model-chronos-once", namespace, identity)
 
     return changed
 

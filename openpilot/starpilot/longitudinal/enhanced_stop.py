@@ -278,9 +278,13 @@ class EnhancedStop:
     # on a non-sign light; once actively braking for a committed red light or confirmed stop sign,
     # never let a fast red-light runner, far-side lead, or 1-tick blip wipe the stop (moving light
     # stops yield cleanly via the 0.5 s stopped/crawling in-lane queue guard below).
+    close_standstill_lead = (
+      frame.standstill and not self.sign_confirmed and
+      frame.lead_present and 0.0 < frame.lead_distance_m < QUEUE_LEAD_MAX_M
+    )
     early_lead_reset = (
       lead and not rolling_queue_clear and self.standstill_reason not in ('sign', 'manual') and
-      (not self.forcing or (frame.standstill and not self.sign_confirmed))
+      (not self.forcing or close_standstill_lead)
     )
     if early_lead_reset:
       queue_sign_ns, queue_line = self.queue_sign_ns, self.queue_line

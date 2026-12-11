@@ -103,7 +103,7 @@ class RadarInterface(RadarInterfaceBase):
     self.clusters: list[Cluster] = []
     self.generic_canfd_lead = (CP.carFingerprint in FORD_CANFD_CARS and bool(CP.flags & FordFlags.CANFD) and
                                not CP.flags & ~int(FordFlags.CANFD | FordFlags.HAS_BSM))
-    self.v_rel_history = deque(maxlen=8)
+    self.v_rel_history = deque(maxlen=10)
 
     self.updated_messages = set()
     self.radar = DBC[CP.carFingerprint].get(Bus.radar)
@@ -214,8 +214,15 @@ class RadarInterface(RadarInterfaceBase):
       self.track_id += 1
       self.v_rel_history.clear()
     elif abs(velocity) < 1e-2:
-      self.v_rel_history.append(distance - self.pts[0].dRel)
-      velocity = sum(self.v_rel_history) / (len(self.v_rel_history) * 0.05)
+      d_step = distance - self.pts[0].dRel
+      # Filter close stopped-lead 1-LSB brake-dive rebound jitter (distance < 10 m, |d_step| <= 0.15 m
+      # over the first 3 ticks) so post-stop suspension rebound (+0.1 m on tick 1) never injects a
+      # +2.0 m/s phantom lead departure, while immediate larger/mid-range openings keep full 20 Hz response (Issue #27).
+      self.v_rel_history.append(d_step)
+      if distance < 10.0 and len(self.v_rel_history) < 4 and abs(d_step) <= 0.15:
+        velocity = 0.0
+      else:
+        velocity = sum(self.v_rel_history) / (len(self.v_rel_history) * 0.05)
       # CAN-FD Steer_Assist_Data clamps CmbbObjRelLong_V_Actl <= 0, so positive opening speed is
       # differentiated from 0.1 m quantized dRel; avoid spurious track cuts on normal launch bursts.
       if abs(self.pts[0].vRel - velocity) > 3.5:

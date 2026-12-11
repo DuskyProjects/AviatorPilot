@@ -757,6 +757,25 @@ class TestStratosphereFeedback(unittest.TestCase):
       finally:
         mgr.close()
 
+  def test_issue27_active_model_reads_receipt_or_preferences_never_bundled_default(self):
+    """Issue #27: Give Feedback reports real active driving model (receipt / preferences / DEFAULT_SMALL), never 'bundled-default'."""
+    from unittest import mock
+    from openpilot.starpilot.galaxy.feedback import _collect_software_info
+
+    params = _FakeParams({"GitBranch": "stable", "GitCommit": "b715cbabea"})
+    with mock.patch("openpilot.starpilot.models.receipt.read_receipt",
+                    return_value=SimpleNamespace(model_id="chronos")):
+      info = _collect_software_info(params, Path("/tmp"))
+    self.assertEqual(info["activeModel"], "chronos")
+
+    with (
+      mock.patch("openpilot.starpilot.models.receipt.read_receipt", return_value=None),
+      mock.patch("openpilot.starpilot.models.manager.requested_runtime_id", return_value="chronos"),
+      mock.patch("openpilot.selfdrive.modeld.helpers.chestnut_present", return_value=False),
+    ):
+      info2 = _collect_software_info(params, Path("/tmp"))
+    self.assertEqual(info2["activeModel"], "chronos")
+
 
 if __name__ == "__main__":
   unittest.main()

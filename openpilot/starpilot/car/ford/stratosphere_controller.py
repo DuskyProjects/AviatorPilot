@@ -138,25 +138,25 @@ _MACHE_LOOKAHEAD_LO_T_S = 0.92
 _MACHE_LOOKAHEAD_HI_T_S = 1.10
 
 # Stateless CAN-FD BOF 20 Hz soft-knee step-edge rounder (rad/tick at 20 Hz):
-# Leaves smooth curves & normal corrections (<= knee) at 1.000x zero lag while rounding sudden
-# 20 Hz modelV2 step jumps into the fast 60 ms RL38 truck rack (Issue #22 <45 mph jerky pull fix).
+# Rounds sudden straightaway 20 Hz step spikes (<= 0.0028 /m, Issue #22) while bypassing active
+# curve turn-in (>= 0.0028 /m) so curve entries stay 100% crisp and un-damped (Issue #27).
 _CANFD_BOF_STEP_KNEE_V_BP = (10.0, 20.0, 30.0)
 _CANFD_BOF_STEP_KNEE_VALS = (0.014, 0.0085, 0.0040)
-_CANFD_BOF_STEP_KNEE_SLOPE = 0.45
+_CANFD_BOF_STEP_KNEE_SLOPE = 0.65
 
 # 3. CAN-FD Body-on-Frame Trucks & SUVs 20 Hz (F-150 / Lightning RL38-14D003-AA, Expedition, Navigator, Ranger):
-# Calibrated directly from Issues #8, #12 & #22 PlantSysId (n=5,026 combined, R^2=0.991-0.995):
-#   23 mph (10.4 m/s): 9.8 m gentle / 10.6 m sharp (measured 9.42/10.54 m; fixes +38-54% neighborhood oversteer!)
-#   34 mph (15.0 m/s): 15.8 m gentle / 17.6 m sharp (measured 15.82 m low [n=1,160] / 17.88-18.17 m mid-high)
-#   40 mph (18.0 m/s): 17.2 m gentle / 19.2 m sharp
-#   54 mph (24.2 m/s): 20.6 m gentle / 23.3 m sharp (Issue #22 measured yawMPlantM 20.38 m low / 23.69 m mid,
-#                      fixing 111.7% gentle-sweeper oversteer & 115.7% straightaway overgain!)
-#   65-72 mph (29-32 m/s): 0.86*v straight / 0.95*v curve
+# Calibrated directly from Issues #8, #12, #22 & #27 PlantSysId (n=5,026+, R^2=0.991-0.995):
+#   23 mph (10.0 m/s): 9.9 m gentle / 10.8 m sharp (preserves Issue #8/#12 neighborhood anti-oversteer)
+#   34 mph (15.0 m/s): 16.0 m gentle / 17.8 m sharp (measured 15.82 m low / 17.88 m mid-high)
+#   40 mph (18.0 m/s): 17.8 m gentle / 19.8 m sharp (closes Issue #27 low/mid-speed curve understeer)
+#   48 mph (21.5 m/s): 19.6 m gentle / 21.8 m sharp
+#   54 mph (24.5 m/s): 20.6 m gentle / 23.3 m sharp (Issue #22 measured 20.38 m straight / 23.69 m curve)
+#   65-72 mph (29-32 m/s): 0.88*v straight / 0.96*v curve
 _CANFD_BOF_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 10.0, 15.0, 18.0, 21.5, 24.5, 29.0, 32.0)
-_CANFD_BOF_LOOKAHEAD_LO_M = (0.0, 2.4, 4.6, 6.5, 9.8, 15.8, 17.2, 18.9, 20.6, 24.95, 27.52)
-_CANFD_BOF_LOOKAHEAD_HI_M = (0.0, 2.4, 4.8, 6.8, 10.6, 17.6, 19.2, 21.0, 23.3, 27.55, 30.40)
-_CANFD_BOF_LOOKAHEAD_LO_T_S = 0.86
-_CANFD_BOF_LOOKAHEAD_HI_T_S = 0.95
+_CANFD_BOF_LOOKAHEAD_LO_M = (0.0, 2.4, 4.8, 6.7, 9.9, 16.0, 17.8, 19.6, 20.6, 25.52, 28.16)
+_CANFD_BOF_LOOKAHEAD_HI_M = (0.0, 2.4, 5.0, 7.1, 10.8, 17.8, 19.8, 21.8, 23.3, 27.84, 30.72)
+_CANFD_BOF_LOOKAHEAD_LO_T_S = 0.88
+_CANFD_BOF_LOOKAHEAD_HI_T_S = 0.96
 
 # Non-CD6 20 Hz smooth 3-point city/highway curvature breakpoints
 _STD_LOW_CURV_BP = (0.0007, 0.0005)
@@ -389,14 +389,14 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   lookahead_hi_m=_CANFD_BOF_LOOKAHEAD_HI_M,
   lookahead_lo_t_s=_CANFD_BOF_LOOKAHEAD_LO_T_S,
   lookahead_hi_t_s=_CANFD_BOF_LOOKAHEAD_HI_T_S,
-  inv_entry_scale=0.31,
-  inv_entry_scale_hwy=0.28,
-  inv_exit_scale=0.18,
-  inv_exit_scale_hwy=0.18,
-  inv_deadtime_scale=0.31,
-  inv_deadtime_scale_hwy=0.28,
-  inv_max_abs_kappa=0.00038,
-  inv_max_lat_accel=0.15,
+  inv_entry_scale=0.44,
+  inv_entry_scale_hwy=0.36,
+  inv_exit_scale=0.22,
+  inv_exit_scale_hwy=0.20,
+  inv_deadtime_scale=0.42,
+  inv_deadtime_scale_hwy=0.34,
+  inv_max_abs_kappa=0.00050,
+  inv_max_lat_accel=0.19,
   inv_deadzone_city=0.00012,
   inv_deadzone_hwy=0.000050,
   inv_lpf_city_s=0.115,
@@ -663,13 +663,13 @@ class ExactFopdtInverseFF:
         dead_raw *= (exit_scale / max(entry_scale, 1e-3))
 
       # Over-compensation guard for fast non-CD6 racks (e.g. CAN-FD Lightning / Mach-E):
-      # when modeld's live lateralDelay already exceeds the physical plant lag (l_plant + tau_plant),
-      # taper extra FOPDT curve advance smoothly to 0 so we never stack early turn-in onto an already
-      # over-led model horizon and cut inside lane lines (Issue #12).
+      # liveDelayS includes ~80-100 ms camera/model pipeline overhead above the physical rack (l_plant + tau_plant),
+      # so start tapering only above +0.08 s excess and reach 0.0 by +0.19 s (keeps curve turn-in FF active
+      # at typical 0.30-0.364 s Lightning liveDelayS while still hitting 0.0 at lagd=0.42 s; Issues #12 & #27).
       if not m.is_cd6 and math.isfinite(lateral_delay_s) and lateral_delay_s > 0.0:
-        overcomp_s = max(0.0, lateral_delay_s - (l_plant + tau_plant))
+        overcomp_s = max(0.0, lateral_delay_s - (l_plant + tau_plant) - 0.08)
         if overcomp_s > 0.0:
-          overcomp_scale = _clip(1.0 - overcomp_s / 0.10, 0.0, 1.0)
+          overcomp_scale = _clip(1.0 - overcomp_s / 0.11, 0.0, 1.0)
           dead_raw *= overcomp_scale
           pole_raw *= overcomp_scale
 
@@ -1221,10 +1221,12 @@ class StratosphereController:
     lat_tel_seen = bool(getattr(CS, "lat_ctl_telemetry_seen", False))
     lat_ste_stat = int(getattr(CS, "lat_ctl_ste_stat", 0)) if lat_tel_seen else 0
     canfd_pscm_inactive = bool(self._is_canfd and lat_tel_seen and lat_ste_stat != 2)
+    eps_amps_clean_lim = 50.0 if self.platform.family == "canfd_bof_20hz" else 30.0
+    pscm_lim_clean = (pscm_lim <= 1) if self.platform.family == "canfd_bof_20hz" else (pscm_lim == 0)
     trim_clean = (
       not CS.out.steeringPressed
       and not self.lane_change
-      and pscm_lim == 0
+      and pscm_lim_clean
       and not in_hard_sat
       and not eps_derated
       and not canfd_pscm_inactive
@@ -1232,7 +1234,7 @@ class StratosphereController:
       and not self.shared.bp_curvature_deviation_limited
       and not self.bp_angle_rate_limited
       and abs(float(CS.out.steeringTorque)) < 1.0
-      and (eps_amps < 30.0 or eps_amps >= 135.0)
+      and (eps_amps < eps_amps_clean_lim or eps_amps >= 135.0)
     )
     pinion_fb = bool(getattr(self.inputs, "bp_pinion_curvature_enabled", False) and not pinion_cs_fault)
     smith_trim = self.smith.update(
@@ -1282,7 +1284,7 @@ class StratosphereController:
       elif last_mag > sat_unwind:
         lim_mag = last_mag - sat_unwind
         path_angle = float(lim_mag if last_pa >= 0.0 else -lim_mag)
-    elif pscm_lim == 1 and last_mag >= 0.15 and same_sign:
+    elif pscm_lim == 1 and self._is_cd6 and last_mag >= 0.15 and same_sign:
       path_angle = _clip(path_angle, -last_mag, last_mag)
 
     path_angle = min(FORD_PATH_ANGLE_MAX, max(FORD_PATH_ANGLE_MIN, path_angle))
@@ -1301,12 +1303,15 @@ class StratosphereController:
             pa_knee + _CD6_STEP_KNEE_SLOPE * (abs(pa_delta) - pa_knee), pa_delta
           )
       elif self.platform.family == "canfd_bof_20hz":
+        # Bypass step-edge rounder when actively turning into a genuine curve so curve entries stay crisp (Issue #27).
         pa_delta = path_angle - self.shared.path_angle_last
-        pa_knee = _interp_1d(v_ego, _CANFD_BOF_STEP_KNEE_V_BP, _CANFD_BOF_STEP_KNEE_VALS)
-        if abs(pa_delta) > pa_knee:
-          path_angle = self.shared.path_angle_last + math.copysign(
-            pa_knee + _CANFD_BOF_STEP_KNEE_SLOPE * (abs(pa_delta) - pa_knee), pa_delta
-          )
+        entering_curve = (abs(kappa_cmd) >= 0.0028 and abs(path_angle) > abs(self.shared.path_angle_last))
+        if not entering_curve:
+          pa_knee = _interp_1d(v_ego, _CANFD_BOF_STEP_KNEE_V_BP, _CANFD_BOF_STEP_KNEE_VALS)
+          if abs(pa_delta) > pa_knee:
+            path_angle = self.shared.path_angle_last + math.copysign(
+              pa_knee + _CANFD_BOF_STEP_KNEE_SLOPE * (abs(pa_delta) - pa_knee), pa_delta
+            )
 
     soft_roc = _interp_1d(v_ego, _SOFT_ROC_SPEED_BP, _SOFT_ROC_VALS) * self._cadence_scale
     if self._is_cd6 and chassis_drive_mode in (7, 8, 9):
@@ -1314,8 +1319,9 @@ class StratosphereController:
     if self._is_nexteer_eps:
       if eps_derated:
         soft_roc *= 0.75
-      if 35.0 < eps_amps < 135.0:
-        soft_roc *= _interp_1d(eps_amps, _EPS_AMPS_BP, _EPS_AMPS_SCALE)
+      amps_bp = (55.0, 85.0) if self.platform.family == "canfd_bof_20hz" else _EPS_AMPS_BP
+      if amps_bp[0] < eps_amps < 135.0:
+        soft_roc *= _interp_1d(eps_amps, amps_bp, _EPS_AMPS_SCALE)
       delta_req = path_angle - self.shared.path_angle_last
       opposing_tq = (
         max(0.0, math.copysign(1.0, delta_req) * float(CS.out.steeringTorque))
@@ -1395,7 +1401,7 @@ class StratosphereController:
       self._canfd_atten_hold_s = 0.0
 
     range_max = int(_clip(round(v_ego) * 2, 12, 60)) if self._is_cd6 else 0
-    if self._is_nexteer_eps and self.recovery_ramp_frames_left > 0:
+    if self._is_cd6 and self.recovery_ramp_frames_left > 0:
       self.recovery_ramp_frames_left -= 1
       ramp_type = 3
     elif self._is_cd6 and chassis_drive_mode in (7, 8, 9):

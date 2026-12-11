@@ -584,6 +584,39 @@ class TestUncommandedTurnGuard(unittest.TestCase):
       self.assertEqual(out_r, 0.0040)
       self.assertFalse(guard.last_clamped)
 
+  def test_issue27_approaching_curve_behind_normal_lead_never_clamps_trigger_d(self):
+    """Issue #27 regression: anticipating a real curve starting 20 m ahead (straight 0..18 m, curving -5.5 /km
+    over 20..55 m) behind a normal lead driving at ego speed must NEVER arm Trigger D or clamp steering."""
+    guard = UncommandedTurnGuard()
+    xs = [float(i) for i in range(0, 62, 2)]
+    # Straight for 0..18 m, smooth -0.0055 /m left curve beyond 18 m
+    l_y = [(-0.0055 * 0.5 * max(0.0, x - 18.0) ** 2) - 1.7 for x in xs]
+    r_y = [(-0.0055 * 0.5 * max(0.0, x - 18.0) ** 2) + 1.7 for x in xs]
+    # Model anticipates the curve early: bends left by 0.65 m already at x=14 m
+    p_y = [(-0.0055 * 0.5 * max(0.0, x - 6.0) ** 2) for x in xs]
+    m_approach = SimpleNamespace(
+      meta=SimpleNamespace(desirePrediction=_desire_pred(turn_left=0.40)),
+      laneLines=[
+        SimpleNamespace(x=xs, y=[y - 3.4 for y in l_y]),
+        SimpleNamespace(x=xs, y=l_y),
+        SimpleNamespace(x=xs, y=r_y),
+        SimpleNamespace(x=xs, y=[y + 3.4 for y in r_y]),
+      ],
+      laneLineProbs=[0.0, 0.85, 0.85, 0.0],
+      position=SimpleNamespace(x=xs, y=p_y),
+      leadsV3=[SimpleNamespace(x=[22.0], y=[-0.2], v=[13.8], prob=0.95)],
+    )
+    for _ in range(80):
+      out = guard.update(
+        desired_curvature=-0.0050, v_ego=14.0, lat_active=True,
+        left_blinker=False, right_blinker=False, steering_pressed=False,
+        steering_torque=0.0, steering_angle_deg=2.0,
+        lane_change_active=False, lane_change_direction=0,
+        model_v2=m_approach, model_valid=True,
+      )
+      self.assertEqual(out, -0.0050)
+      self.assertFalse(guard.last_clamped)
+
 
 if __name__ == "__main__":
   unittest.main()

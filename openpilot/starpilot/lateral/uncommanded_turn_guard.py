@@ -248,6 +248,76 @@ def _road_edge_curvature(model_v2: Any, v_ego: float) -> float | None:
     return None
 
 
+def _upcoming_curve_confirmed(model_v2: Any, v_ego: float, direction: int) -> bool:
+  """True when lane lines or confident road edges show a genuine curve ahead (out to 30-60 m).
+
+  modelV2 (especially Chronos) anticipates upcoming curves 25-55 m ahead while the immediate
+  0..10-25 m segment is still straight; checking the extended preview horizon prevents Trigger D
+  from clamping anticipatory curve entries to straight ahead (Issue #27).
+  """
+  if direction == 0:
+    return False
+  try:
+    near_d = max(10.0, min(25.0, v_ego * 1.0))
+    far_target = max(30.0, min(60.0, v_ego * 2.5))
+
+    def _curve_over(xs: Any, ys: Any) -> float | None:
+      if xs is None or ys is None or len(xs) < 4 or len(ys) != len(xs):
+        return None
+      max_x = float(xs[-1])
+      if not math.isfinite(max_x) or max_x < near_d + 6.0:
+        return None
+      far_d = min(max_x, far_target)
+      mid_d = 0.5 * far_d
+      y0 = _interp_xy(xs, ys, 0.0)
+      y1 = _interp_xy(xs, ys, mid_d)
+      y2 = _interp_xy(xs, ys, far_d)
+      if None in (y0, y1, y2):
+        return None
+      return 4.0 * (y2 - 2.0 * y1 + y0) / (far_d * far_d)
+
+    lines = getattr(model_v2, "laneLines", None)
+    probs = getattr(model_v2, "laneLineProbs", None)
+    if lines is not None and probs is not None and len(lines) >= 3 and len(probs) >= 3:
+      p_l = float(probs[1])
+      p_r = float(probs[2])
+      if math.isfinite(p_l) and math.isfinite(p_r):
+        kl = _curve_over(lines[1].x, lines[1].y) if p_l >= LANE_CURVE_CONFIRM_PROB else None
+        kr = _curve_over(lines[2].x, lines[2].y) if p_r >= LANE_CURVE_CONFIRM_PROB else None
+        if kl is not None and kr is not None:
+          if (0.5 * (kl + kr) * direction) >= LANE_CURVE_CONFIRM_K:
+            return True
+        else:
+          if p_l >= SINGLE_LINE_CURVE_CONFIRM_PROB and kl is not None and (kl * direction) >= SINGLE_LINE_CURVE_CONFIRM_K:
+            return True
+          if p_r >= SINGLE_LINE_CURVE_CONFIRM_PROB and kr is not None and (kr * direction) >= SINGLE_LINE_CURVE_CONFIRM_K:
+            return True
+
+    edges = getattr(model_v2, "roadEdges", None)
+    stds = getattr(model_v2, "roadEdgeStds", None)
+    if edges is not None and stds is not None and len(edges) >= 2 and len(stds) >= 2:
+      s_l = float(stds[0])
+      s_r = float(stds[1])
+      if math.isfinite(s_l) and math.isfinite(s_r):
+        use_both = (0.0 <= s_l <= ROAD_EDGE_CURVE_MAX_STD and 0.0 <= s_r <= ROAD_EDGE_CURVE_MAX_STD)
+        ks = []
+        for idx, std in ((0, s_l), (1, s_r)):
+          max_std = ROAD_EDGE_CURVE_MAX_STD if use_both else ROAD_EDGE_SINGLE_MAX_STD
+          if 0.0 <= std <= max_std:
+            ek = _curve_over(edges[idx].x, edges[idx].y)
+            if ek is not None:
+              ks.append(ek)
+        if len(ks) == 2:
+          if not (ks[0] * ks[1] <= 0.0 and max(abs(ks[0]), abs(ks[1])) > 0.0015):
+            if (0.5 * (ks[0] + ks[1]) * direction) >= ROAD_EDGE_CURVE_CONFIRM_K:
+              return True
+        elif len(ks) == 1 and (ks[0] * direction) >= ROAD_EDGE_CURVE_CONFIRM_K:
+          return True
+  except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+    return False
+  return False
+
+
 def _curve_confirmed(
   direction: int,
   p_l: float,
@@ -599,11 +669,18 @@ class UncommandedTurnGuard:
           raw_road_k = lane_k if has_non_curving_lane else edge_k
           assert raw_road_k is not None
           lead_proj_k = max(-0.015, min(0.015, raw_road_k))
+          # At normal road speeds (> 18 mph), only treat an actually slower/stopped lead as a
+          # swerve-around obstacle (not a normal car cruising at your own speed into a curve; Issue #27).
+          lead_is_slow = (
+            lead[2] <= v_ego + 0.5
+            if v_ego <= SWERVE_LEAD_LOW_SPEED_MAX_MPS
+            else lead[2] <= max(3.5, v_ego - 1.5)
+          ) if lead is not None else False
           in_lane_slow_lead = bool(
             lead is not None
             and lead[0] <= SWERVE_LEAD_MAX_DIST_M
             and abs(lead[1] - 0.5 * lead_proj_k * lead[0] * lead[0]) <= SWERVE_LEAD_MAX_Y_M
-            and (lead[2] <= v_ego + 0.5 or v_ego <= SWERVE_LEAD_LOW_SPEED_MAX_MPS)
+            and lead_is_slow
           )
           in_lane_close_slow_lead = bool(
             in_lane_slow_lead
@@ -637,10 +714,11 @@ class UncommandedTurnGuard:
             break
 
       if cand_dir != 0:
-        # Never arm if already inside a sharp road curve or visible lane/road-edge geometry confirms a curve.
+        # Never arm if already inside a sharp road curve or visible lane/road-edge geometry (near or upcoming) confirms a curve.
         already_curving = (self._baseline_k * cand_dir) >= PRE_CURVE_ABORT_K
-        lanes_confirm_curve = _curve_confirmed(
-          cand_dir, p_l, p_r, lane_k, edge_k, low_speed_trigger=armed_low_speed,
+        lanes_confirm_curve = (
+          _curve_confirmed(cand_dir, p_l, p_r, lane_k, edge_k, low_speed_trigger=armed_low_speed)
+          or _upcoming_curve_confirmed(model_v2, v_ego, cand_dir)
         )
         # Never arm if driver is already steering into cand_dir
         if torque_units_nm:
@@ -672,7 +750,7 @@ class UncommandedTurnGuard:
     if self._guarded_dir != 0:
       d = self._guarded_dir
       # Never hold steering straight through a corner once lane lines or road edges confirm a real curve.
-      if _curve_confirmed(d, p_l, p_r, lane_k, edge_k):
+      if _curve_confirmed(d, p_l, p_r, lane_k, edge_k) or _upcoming_curve_confirmed(model_v2, v_ego, d):
         self._rearm_block_dir = d
         self._disarm(desired_curvature=desired_curvature, release_tau_s=YIELD_RELEASE_TAU_S)
         return self._apply_release(desired_curvature, dt)

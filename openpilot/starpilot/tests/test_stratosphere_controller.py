@@ -1226,6 +1226,41 @@ class TestStratosphereController(unittest.TestCase):
       damper.update(cmd, 31.5, road_kappa_max=0.00005, enabled=True)
     self.assertEqual(damper.hunt_intensity, 0.0)
 
+  def test_issue27_lightning_curve_authority_no_lim1_freeze_and_live_delay_ff(self):
+    """Issue #27 regression: Lightning CAN-FD keeps full curve authority at lim=1, active FOPDT FF at 0.364 s, and ramp_type=2."""
+    from openpilot.starpilot.car.ford.stratosphere_controller import MODEL_CANFD_BOF_20HZ
+
+    # 1. At Lightning's typical liveDelayS=0.364 s, FOPDT inverse FF stays active (was 0.0 in Cycle-16/17!)
+    v = 18.0
+    ff = ExactFopdtInverseFF(dt=0.05, model=MODEL_CANFD_BOF_20HZ)
+    peak_364 = 0.0
+    for step in range(24):
+      t = step * 0.05
+      k_now = 0.0045 * min(1.0, (t + 0.10) / 0.5)
+      yr = [0.0045 * min(1.0, (t + 0.10 + tt) / 0.5) * v for tt in MODEL_T_IDXS]
+      ff.update(k_now, v, yr, 0.364, lane_centering_enabled=True)
+      peak_364 = max(peak_364, abs(ff.last_total_ff))
+    self.assertGreater(peak_364, 0.00002)
+
+    # 2. LatCtlLim_D_Stat == 1 (LimitClose) on Lightning must NOT hard-freeze path_angle at >= 0.15 rad!
+    ctrl = _make_ctrl(CAR.FORD_F_150_LIGHTNING_MK1, measured_fn=lambda _cs: 0.0085)
+    ctrl.autotuner = None
+    ctrl.shared.path_angle_last = 0.16
+    ctrl.recovery_ramp_frames_left = 4
+    cs_lim1 = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=18.0, vEgoRaw=18.0, yawRate=-0.0085 * 18.0, steeringAngleDeg=-40.0,
+        steeringTorque=0.1, steeringPressed=False, canValid=True,
+      ).as_reader(),
+      eps_current_amps=42.0, eps_module_stat=2, eps_voltage_v=14.5, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=1, chassis_drive_mode=0,
+    )
+    cc_crv = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc_crv.actuators.curvature = 0.0105  # demands ~0.205 rad (> 0.16)
+    res = ctrl.update_angle_strategy(cc_crv.as_reader(), cs_lim1, cc_crv.as_reader().actuators)
+    self.assertGreater(res.path_angle, 0.175)
+    self.assertEqual(res.ramp_type, 2)  # CAN-FD always uses proven ramp_type=2 (Fast), never CD6 ramp_type=3
+
 
 if __name__ == "__main__":
   unittest.main()

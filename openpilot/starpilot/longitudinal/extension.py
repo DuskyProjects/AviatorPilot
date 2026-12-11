@@ -61,6 +61,7 @@ class LongitudinalExtension:
       CP.brand == "ford" and CP.openpilotLongitudinalControl and CP.autoResumeSng and
       not (CP.passive or CP.dashcamOnly or CP.notCar)
     )
+    self._ford_resume_ticks = 0
 
   def qualify_resume(self, default, *, preferences, inputs):
     if self.resume_policy is None or not preferences.volt_sng:
@@ -80,6 +81,8 @@ class LongitudinalExtension:
       self.gm_start.reset()
     if reset_start and self.vehicle_stop is not None:
       self.vehicle_stop.reset()
+    if reset_start:
+      self._ford_resume_ticks = 0
 
   def transition(self, native_state, previous_state, active, CS, a_target, should_stop, accel_limits, *,
                  context):
@@ -127,18 +130,30 @@ class LongitudinalExtension:
     if (self.ford_pcm_resume and active and CS.standstill and CS.cruiseState.standstill):
       # On Ford OP-long platforms (Mach-E, Lightning, Aviator, etc.) openpilot owns ACCDATA (0x186).
       # PCM holds EngBrakeData.AccStopMde_D_Rq == 3 (cruiseState.standstill) until openpilot clears
-      # AccStopStat_B_Rq and commands positive propulsion; staying in stopping deadlocks launch (Issue #26).
-      can_resume = (not should_stop and not context.force_stop_braking and
-                    math.isfinite(a_target) and a_target >= 0.1 and
-                    CS.canValid and not CS.canTimeout and
-                    CS.cruiseState.available and CS.cruiseState.enabled and
-                    not CS.stockAeb and not CS.accFaulted and
-                    not CS.brakePressed and not CS.gasPressed and
-                    not CS.doorOpen and not CS.seatbeltUnlatched and
-                    not CS.steerFaultPermanent and
-                    CS.gearShifter in (car.CarState.GearShifter.drive, car.CarState.GearShifter.low,
-                                       car.CarState.GearShifter.sport))
-      return LongCtrlState.pid if can_resume else LongCtrlState.stopping
+      # AccStopStat_B_Rq and commands positive propulsion; require 0.25 s confirmation and no close
+      # stopped lead so 1-frame E2E/radar blips never drop Auto-Hold while real departures stay crisp (Issues #26 & #27).
+      stopped_close_lead = any(
+        getattr(ld, 'present', False) and
+        math.isfinite(getattr(ld, 'dRel', float('inf'))) and getattr(ld, 'dRel', float('inf')) < 7.0 and
+        math.isfinite(getattr(ld, 'vLead', 0.0)) and getattr(ld, 'vLead', 0.0) < 0.45
+        for ld in (context.leads or ())
+      )
+      can_resume_now = (not should_stop and not context.force_stop_braking and not stopped_close_lead and
+                        math.isfinite(a_target) and a_target >= 0.15 and
+                        CS.canValid and not CS.canTimeout and
+                        CS.cruiseState.available and CS.cruiseState.enabled and
+                        not CS.stockAeb and not CS.accFaulted and
+                        not CS.brakePressed and not CS.gasPressed and
+                        not CS.doorOpen and not CS.seatbeltUnlatched and
+                        not CS.steerFaultPermanent and
+                        CS.gearShifter in (car.CarState.GearShifter.drive, car.CarState.GearShifter.low,
+                                           car.CarState.GearShifter.sport))
+      if can_resume_now:
+        self._ford_resume_ticks = min(self._ford_resume_ticks + 1, 100)
+      else:
+        self._ford_resume_ticks = 0
+      return LongCtrlState.pid if self._ford_resume_ticks >= 25 else LongCtrlState.stopping
+    self._ford_resume_ticks = 0
     if (self.toyota_stopped_lead and self.toyota_output is not None and active and previous_state == LongCtrlState.stopping and
         state != LongCtrlState.off and not should_stop and not CS.brakePressed and
         self.toyota_output.hold_stopped_lead(CS.vEgo, context.leads)):
