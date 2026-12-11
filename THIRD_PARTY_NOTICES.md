@@ -5,7 +5,7 @@ AviatorPilot builds on **[openpilot](https://github.com/commaai/openpilot)** (MI
 ## Bundled UI, networking, font & model notices
 
 - **Material Design Icons:** Licensed under the Apache License, Version 2.0; full text retained in [LICENSE-MDI](LICENSE-MDI).
-- **Polaris Vega 2 driving model (`spz_polaris_vega2`):** Bundled from StarPilot `7.1.0` as a community fine-tune of comma.ai's driving models; not created or endorsed by comma.ai.
+- **Smoked Cheddar driving model (`ch2`, v16):** Bundled openpilot `v16` driving model (`b52e798253`) compiled in StarPilot's `v26` catalog format (`tinygrad_single_v1_arena`).
 - **Galaxy remote proxy (`frp`):** Apache License, Version 2.0; full text retained in [openpilot/starpilot/galaxy/bin/LICENSE.frp](openpilot/starpilot/galaxy/bin/LICENSE.frp).
 - **Galaxy Wi-Fi hotspot (`hostapd`):** BSD-3-Clause (Copyright (c) 2002–2021 Jouni Malinen and contributors); full Debian copyright and license notice retained in [openpilot/starpilot/galaxy/bin/LICENSE.hostapd](openpilot/starpilot/galaxy/bin/LICENSE.hostapd).
 - **Emoji & Unicode fonts:** Noto Emoji / regional flag assets retain their upstream licenses in [`openpilot/selfdrive/assets/emoji-NOTO-LICENSE.txt`](openpilot/selfdrive/assets/emoji-NOTO-LICENSE.txt) and [`openpilot/selfdrive/assets/emoji-FLAGS-LICENSE.txt`](openpilot/selfdrive/assets/emoji-FLAGS-LICENSE.txt); GNU Unifont notices are retained in [`openpilot/starpilot/ui/assets/fonts/notices/Unifont-COPYING.txt`](openpilot/starpilot/ui/assets/fonts/notices/Unifont-COPYING.txt).

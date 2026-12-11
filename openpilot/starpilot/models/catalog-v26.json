@@ -1252,6 +1252,23 @@
     {
       "artifact_chunk_count": 0,
       "artifact_format": "tinygrad_single_v1_arena",
+      "artifact_sha256": "cc48a462b1004c2905c00ec7198f7832d4ab83f7d5f80346b45305b91b58a72c",
+      "artifact_size": 86370604,
+      "community_favorite": false,
+      "id": "ch2",
+      "model_size": "small",
+      "name": "Smoked Cheddar",
+      "released": "2026-11-23",
+      "series": "OP Series",
+      "source_sha256": {
+        "ch2_driving_supercombo.onnx": "1fde7dcba06458495ceefed58cc62757ffa236972eb38446540208704d4c3716"
+      },
+      "source_url": "https://github.com/commaai/openpilot/commit/b52e798253e0f2b83912993b442cd8f11bb32381",
+      "version": "v16"
+    },
+    {
+      "artifact_chunk_count": 0,
+      "artifact_format": "tinygrad_single_v1_arena",
       "artifact_sha256": "84905ee2bbbbb0429b8a1dec1becdd49e0c766dc0139642e291da1ff17e9b019",
       "artifact_size": 85979859,
       "community_favorite": false,

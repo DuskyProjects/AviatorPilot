@@ -7,9 +7,9 @@ from pathlib import Path
 
 
 BUNDLED_CURRENT = "bundled-current"
-DEFAULT_SMALL = "spz_polaris_vega2"
-DEFAULT_SMALL_SHA256 = "c66970fe6b17eb34c634e084b3f1bf8ac86c02590526124c31a65dadca3c9ff4"
-DEFAULT_SMALL_SIZE = 114080066
+DEFAULT_SMALL = "ch2"
+DEFAULT_SMALL_SHA256 = "cc48a462b1004c2905c00ec7198f7832d4ab83f7d5f80346b45305b91b58a72c"
+DEFAULT_SMALL_SIZE = 86370604
 RETIRED_CRUMBLY_SHA256 = {
   "77a61c43cbd093f93626817a0b8c290116a01d562396bd2d18988308740e7c08",
   "c1d8adad5f364cd0dc347946acf912f1f71ed45633fa9fba67a21a3201fd6805",
@@ -37,13 +37,13 @@ class ModelEntry:
 BUNDLED = (
   ModelEntry(
     model_id=BUNDLED_CURRENT,
-    name="Polaris Vega 2",
+    name="Smoked Cheddar",
     source_sha256=DEFAULT_SMALL_SHA256,
     source_path=f"openpilot/selfdrive/modeld/models/{DEFAULT_SMALL}_driving_tinygrad.pkl",
     compiler_revision="9d0446a4ba8a532c8b674fb6ad795af015cd9dcf",
     artifact_abi=ARTIFACT_ABI,
     selectable=True,
-    version="v15",
+    version="v16",
   ),
 )
 

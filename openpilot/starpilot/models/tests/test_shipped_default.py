@@ -7,14 +7,14 @@ from openpilot.starpilot.models import manager
 from openpilot.starpilot.models.catalog import BUNDLED_CURRENT, DEFAULT_SMALL, DEFAULT_SMALL_SHA256, RETIRED_CRUMBLY_SHA256
 
 
-def test_unset_small_loads_shipped_polaris_vega2_with_v15_parser(tmp_path, monkeypatch):
+def test_unset_small_loads_shipped_smoked_cheddar_with_v16_parser(tmp_path, monkeypatch):
   artifact = tmp_path / "shipped.pkl"
   artifact.write_bytes(b"verified fixture")
   monkeypatch.setattr(manager, "shipped_default", lambda: artifact)
   selected = manager.resolve_runtime(False, root=tmp_path)
   assert manager.preferences(tmp_path)["small"] == DEFAULT_SMALL
-  assert selected.small_id == "spz_polaris_vega2"
-  assert selected.small_version == "v15"
+  assert selected.small_id == "ch2"
+  assert selected.small_version == "v16"
   assert selected.small_path == artifact
   assert selected.small_sha256 == DEFAULT_SMALL_SHA256
   assert not selected.allow_big
@@ -23,7 +23,7 @@ def test_unset_small_loads_shipped_polaris_vega2_with_v15_parser(tmp_path, monke
 @pytest.mark.parametrize("selection", [BUNDLED_CURRENT, "gwm8223", "ch3"])
 def test_legacy_alias_and_missing_selected_artifact_use_shipped_default_only(tmp_path, monkeypatch, selection):
   manager.atomic_json(tmp_path / "preferences.json", {"small": selection})
-  path = tmp_path / "polaris_vega2.pkl"
+  path = tmp_path / "ch2.pkl"
   monkeypatch.setattr(manager, "shipped_default", lambda: path)
   selected = manager.resolve_runtime(False, root=tmp_path)
   assert selected.small_id == DEFAULT_SMALL and selected.small_path == path
@@ -32,7 +32,7 @@ def test_legacy_alias_and_missing_selected_artifact_use_shipped_default_only(tmp
 
 def test_missing_or_corrupt_only_shipped_model_refuses_startup(tmp_path, monkeypatch):
   monkeypatch.setattr(manager, "shipped_default", lambda: None)
-  with pytest.raises(manager.ModelError, match="Shipped Polaris Vega 2 is missing or corrupt"):
+  with pytest.raises(manager.ModelError, match="Shipped Smoked Cheddar is missing or corrupt"):
     manager.resolve_runtime(False, root=tmp_path)
 
 
@@ -46,7 +46,7 @@ def test_big_default_disabled_and_explicit_download_preserved(tmp_path):
 
 def test_verified_download_precedes_shipped_default(tmp_path, monkeypatch):
   path = tmp_path / "download.pkl"
-  monkeypatch.setattr(manager, "catalog", lambda _: {DEFAULT_SMALL: {"artifact_sha256": "download-hash", "version": "v15"}})
+  monkeypatch.setattr(manager, "catalog", lambda _: {DEFAULT_SMALL: {"artifact_sha256": "download-hash", "version": "v16"}})
   monkeypatch.setattr(manager, "verified_artifact", lambda *args: path)
   def unexpected_shipped_default():
     raise AssertionError("download replaced")

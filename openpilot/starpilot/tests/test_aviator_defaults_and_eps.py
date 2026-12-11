@@ -830,6 +830,42 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     cs_ice = FordCarState(cp_ice)
     self.assertTrue(cs_ice.update(make_parsers(1)).espActive)
 
+  def test_default_model_ch2_migration_updates_once_and_preserves_later_choice(self):
+    from openpilot.starpilot.models.catalog import DEFAULT_SMALL
+    from openpilot.starpilot.models.manager import atomic_json, preferences
+
+    self.assertEqual(DEFAULT_SMALL, "ch2")
+    with tempfile.TemporaryDirectory() as root_str:
+      root = Path(root_str)
+      params_dir = root / "params"
+      storage_dir = root / "storage"
+      model_root = root / "models_v26"
+      params_dir.mkdir()
+      params = Params(str(params_dir))
+
+      # Simulate existing install previously on Polaris Vega 2 with userFavorites preserved
+      atomic_json(model_root / "preferences.json", {
+        "small": "spz_polaris_vega2",
+        "big": "",
+        "userFavorites": ["spz_polaris_vega"],
+        "sortMode": "name",
+        "randomizer": False,
+        "blacklistedModels": [],
+      })
+
+      self.assertTrue(enroll_aviator_defaults(params, storage_dir, model_root=model_root))
+      import json as _json
+      raw_saved = _json.loads((model_root / "preferences.json").read_text(encoding="utf-8"))
+      self.assertEqual(raw_saved["small"], "ch2")
+      self.assertEqual(raw_saved["userFavorites"], ["spz_polaris_vega"])
+      self.assertEqual(preferences(model_root)["small"], "ch2")
+
+      # Subsequent manual choice by the driver MUST stay preserved forever once migration marker completes
+      raw_saved["small"] = "spz_polaris_vega2"
+      atomic_json(model_root / "preferences.json", raw_saved)
+      self.assertFalse(enroll_aviator_defaults(params, storage_dir, model_root=model_root))
+      self.assertEqual(preferences(model_root)["small"], "spz_polaris_vega2")
+
 
 if __name__ == "__main__":
   unittest.main()

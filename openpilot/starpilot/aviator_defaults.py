@@ -217,7 +217,7 @@ def _append_autotune_reset_history(storage: Path, entries: list[tuple[str, float
     pass
 
 
-def enroll_aviator_defaults(params, storage) -> bool:
+def enroll_aviator_defaults(params, storage, *, model_root: Path | None = None) -> bool:
   """Enroll AviatorPilot universal defaults once per params namespace."""
   namespace = Path(params.get_param_path()).absolute()
   storage = Path(storage).absolute()
@@ -229,6 +229,7 @@ def enroll_aviator_defaults(params, storage) -> bool:
     converge_marker = storage / "aviator-converge-v2-once" / f"{digest(str(namespace).encode())}.json"
     lc_aol_marker = storage / "aviator-lc-aol-defaults-once" / f"{digest(str(namespace).encode())}.json"
     c13_reset_marker = storage / "aviator-c13-autotune-reset-once" / f"{digest(str(namespace).encode())}.json"
+    ch2_model_marker = storage / "aviator-default-model-ch2-once" / f"{digest(str(namespace).encode())}.json"
     already_enrolled = _marker_complete(marker, identity)
     changed = False
 
@@ -358,6 +359,30 @@ def enroll_aviator_defaults(params, storage) -> bool:
       if reset_records:
         _append_autotune_reset_history(storage, reset_records)
       _write_complete_marker(storage, "aviator-c13-autotune-reset-once", namespace, identity)
+
+    if not _marker_complete(ch2_model_marker, identity):
+      try:
+        from openpilot.common.hardware import PC
+        from openpilot.starpilot.models.catalog import DEFAULT_SMALL, GENERATION
+        from openpilot.starpilot.models.manager import ROOT as MODEL_ROOT, atomic_json, preferences, read_json, state_lock
+
+        target_model_root = Path(model_root).absolute() if model_root is not None else (
+          storage / "models" / GENERATION if PC else MODEL_ROOT
+        )
+        with state_lock(target_model_root):
+          prefs_path = target_model_root / "preferences.json"
+          if prefs_path.is_file():
+            try:
+              raw_prefs = read_json(prefs_path, 16384)
+            except (OSError, ValueError):
+              raw_prefs = preferences(target_model_root)
+            if raw_prefs.get("small") != DEFAULT_SMALL:
+              raw_prefs["small"] = DEFAULT_SMALL
+              atomic_json(prefs_path, raw_prefs)
+              changed = True
+      except Exception:
+        pass
+      _write_complete_marker(storage, "aviator-default-model-ch2-once", namespace, identity)
 
     return changed
 

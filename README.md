@@ -12,7 +12,7 @@
 > ```
 > dusknoir.net/install
 > ```
-> Enter this all-lowercase URL under **Custom Software** during setup on a comma 3, 3X, or four. StarPilot's bundled **Polaris Vega 2** driving model comes ready out of the box (and can be switched anytime in settings).
+> Enter this all-lowercase URL under **Custom Software** during setup on a comma 3, 3X, or four. The bundled **Smoked Cheddar (`ch2`, v16)** driving model comes ready out of the box (and can be switched anytime in settings).
 
 ---
 
@@ -113,7 +113,7 @@ All three forks were benchmarked side-by-side in **AviatorTrack** using each rep
 <details>
 <summary><strong>Pre-Configured First-Boot Defaults</strong></summary>
 
-- **All vehicles:** StarPilot's bundled **Polaris Vega 2** model, Curve Speed Controller (`Normal` comfort, Slippery Road Slowdown & Map-Ahead Curve Preview on), Lane Centering (`100%` strength, `35%` E2E authority), `ConvergeToSetSpeed` materialized on disk (respecting explicit opt-outs), Automatic Lane Changes (AOL-ready, close gap, crisp `~3.83 s` pace), Faster Takeoffs (with automatic manual-turn & corner-exit taper), Coast Downhills, Automatic Turn Initiation, EnhancedStop, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic offroad updates, and Factory 1–2–3 ACC follow bars (Bar 2 Standard default).
+- **All vehicles:** Bundled **Smoked Cheddar (`ch2`, v16)** driving model (auto-migrated once for upgrading installs; switchable anytime in settings), Curve Speed Controller (`Normal` comfort, Slippery Road Slowdown & Map-Ahead Curve Preview on), Lane Centering (`100%` strength, `35%` E2E authority), `ConvergeToSetSpeed` materialized on disk (respecting explicit opt-outs), Automatic Lane Changes (AOL-ready, close gap, crisp `~3.83 s` pace), Faster Takeoffs (with automatic manual-turn & corner-exit taper), Coast Downhills, Automatic Turn Initiation, EnhancedStop, Always-On Lateral, Gentle Curve Slowdown, Green Light / Lead Departing / Loud Blindspot Alerts, Parked Motion Monitoring, automatic offroad updates, and Factory 1–2–3 ACC follow bars (Bar 2 Standard default).
 - **Angle-Steering Fords & Lincolns:** Unified **Stratosphere Controller** (`100 Hz` + Pinion Yaw Sensor on CD6 Aviator & Explorer; `20 Hz` on CAN-FD & Classic CAN) with live **Auto-Learn** enabled.
 
 </details>
