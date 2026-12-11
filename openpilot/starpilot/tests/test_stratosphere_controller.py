@@ -1215,6 +1215,17 @@ class TestStratosphereController(unittest.TestCase):
       acc.observe_controls(t, desired_curv=0.002, actual_curv=0.002, v_ego=20.0, clean_settled=True, live_delay_s=0.20)
     self.assertGreater(len(acc._m_cells), 0)
 
+  def test_cycle16_pingpong_damper_rejects_one_sided_crosswind_lulls_near_zero(self):
+    """Cycle-16: sustained DC crosswind lean (-0.30 mrad) with gust lulls brushing +0.04 mrad must not trip ping-pong."""
+    from openpilot.starpilot.car.ford.aviator_nextgen_control import AviatorPingPongDamper
+
+    damper = AviatorPingPongDamper(dt=0.01)
+    for step in range(1800):  # 18 s of 35 mph crosswind + 16 mph gusts
+      t = step * 0.01
+      cmd = -0.00026 + 0.00030 * math.sin(2.0 * math.pi * 0.22 * t)  # oscillates -0.56 .. +0.04 mrad (DC=-0.26)
+      damper.update(cmd, 31.5, road_kappa_max=0.00005, enabled=True)
+    self.assertEqual(damper.hunt_intensity, 0.0)
+
 
 if __name__ == "__main__":
   unittest.main()

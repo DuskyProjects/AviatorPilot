@@ -2314,6 +2314,41 @@ class TestUniversalCurbGuard(unittest.TestCase):
     self.assertAlmostEqual(c_275, 0.00020, places=5)
     self.assertAlmostEqual(c_310, 0.00040, places=6)
 
+  def test_cycle16_narrow_single_line_corridor_cap_visible_escape_and_closed_loop_responsiveness(self):
+    """Cycle-16: narrow single-line corridor_w cap, visible-line deep escape without sawtooth trim wipe, and closed-loop tau."""
+    from openpilot.starpilot.lateral.lane_centering import _limit_curb_push, SINGLE_LINE_RETURN_MAX_CORR
+    from openpilot.starpilot.lateral.lane_tracking import SingleLineTracker
+
+    # 1. Narrow unverified single-line curbed street (left=-1.34 m, right curb=+2.19 m -> corridor=3.53 m):
+    #    SingleLineTracker bounds blind DEFAULT_SPACING (1.70 m) to corridor_w - 2.15 = 1.38 m instead of aiming into curb!
+    tr = SingleLineTracker()
+    m_nar_sl = single(missing_right=True, line=-1.34, edge=2.19)
+    m_nar_sl.roadEdgeStds = [0.40, 0.30]
+    for tick in range(5):
+      tr.target(m_nar_sl.as_reader(), tick + 1, 16.0, 0.05, 0.0)
+    self.assertIsNotNone(tr.effective_spacing)
+    assert tr.effective_spacing is not None
+    self.assertAlmostEqual(tr.effective_spacing, 1.38, delta=0.02)
+
+    # 2. Crowding visible painted left line (ly=-1.00 m) on a straight road with biased model (-0.0004/m, road_curv=0)
+    #    and clear opposite right edge (+2.58 m, std=0.30 -> 2.28 m net >= 2.15 m): opens deep_vis_escape without veto!
+    m_vis = single(missing_right=True, line=-1.00, edge=2.58)
+    m_vis.roadEdgeStds = [0.40, 0.30]
+    esc = _limit_curb_push(
+      m_vis.as_reader(), -0.0004, SINGLE_LINE_RETURN_MAX_CORR, 28.0, 0,
+      measured=0.0, road_curv=0.0, verified_width=False,
+    )
+    self.assertGreater(esc, 0.00070)
+
+    # 3. Closed-loop displacement (valid measured & delay, |pos_err| >= 0.03 m) responds crisply (tau < 0.40 s)
+    #    while zero-error / open-loop observations retain exact upstream ACQUIRE_TAU = 0.40 s.
+    c_cl = LaneCenteringController()
+    m_off = model(left=-1.55, right=2.05)  # +0.25 m center error
+    first_cl = c_cl.update(observation(m_off, base_curvature=0.0, measured_curvature=0.0, speed_mps=25.0, lateral_delay_s=0.35))
+    c_ol = LaneCenteringController()
+    first_ol = c_ol.update(observation(m_off, base_curvature=0.0, measured_curvature=None, speed_mps=25.0, lateral_delay_s=None))
+    self.assertGreater(first_cl.correction, first_ol.correction * 1.35)
+
 
 class TestCenteredDamping(unittest.TestCase):
   def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):

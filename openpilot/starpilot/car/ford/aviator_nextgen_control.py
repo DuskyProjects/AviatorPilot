@@ -718,9 +718,10 @@ class AviatorPingPongDamper:
     peak_thresh = _interp_1d(v_ego, (18.0, 26.0), (cfg.damper_peak_thresh, cfg.damper_peak_thresh_hwy))
     if abs(ac) >= peak_thresh:
       sign = 1 if ac > 0.0 else -1
-      # Reject purely one-sided crown/crosswind gusts where desired curvature never approaches zero
-      # (still catches genuine zero-crossing weave even on a gently crowned road).
-      if sign * val >= -0.00005:
+      # Reject purely one-sided crown/crosswind gusts where desired curvature never reverses meaningfully
+      # across zero (require >= 0.06 mrad/m opposite-sign excursion, scaling up with steady DC lean).
+      zero_cross_min = max(0.00006, 0.35 * abs(self._curv_dc))
+      if sign * val >= zero_cross_min:
         if self._last_sign != 0 and sign != self._last_sign:
           if not self._reversals or (self._t_s - self._reversals[-1]) >= cfg.damper_min_spacing_s:
             self._reversals.append(self._t_s)

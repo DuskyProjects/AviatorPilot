@@ -36,6 +36,7 @@ class SingleLineTracker:
     self.width_at = self.width_travel = 0.0
     self.side = None
     self.spacing = None
+    self.effective_spacing = None
     self.verified_spacing = False
     self.pending = None
     self.acquired_at = 0.0
@@ -50,7 +51,7 @@ class SingleLineTracker:
     self.gore_anchor = False
 
   def _clear_line(self):
-    self.side = self.spacing = self.pending = self.path = None
+    self.side = self.spacing = self.effective_spacing = self.pending = self.path = None
     self.verified_spacing = False
     self.last_near = self.last_slope = self.last_good_at = None
     self.gore_anchor = False
@@ -113,8 +114,10 @@ class SingleLineTracker:
         width = sorted(widths)[1]
         if width < min_w:
           raise ValueError
-        max_age = self.GORE_MAX_AGE if self.gore_anchor else self.WIDTH_MAX_AGE
-        max_dist = self.GORE_MAX_DISTANCE if self.gore_anchor else self.WIDTH_MAX_DISTANCE
+        flare_spread = widths[2] - widths[0]
+        widening_flare = self.width is not None and flare_spread > 0.06 and width > self.width + 0.04
+        max_age = self.GORE_MAX_AGE if (self.gore_anchor or widening_flare) else self.WIDTH_MAX_AGE
+        max_dist = self.GORE_MAX_DISTANCE if (self.gore_anchor or widening_flare) else self.WIDTH_MAX_DISTANCE
         recent_width = (
           self.width is not None
           and (self.clock - self.width_at) <= max_age
@@ -122,7 +125,6 @@ class SingleLineTracker:
         )
         if (over_wide or width > 4.8) and not recent_width:
           raise ValueError
-        flare_spread = widths[2] - widths[0]
         if not over_wide and 2.6 <= width <= self.MAX_REMEMBERED_WIDTH:
           # Never let a highway exit-ramp / merge-gore widening flare (abrupt step OR gradual divergence
           # along the lookahead, Route 2d Seg 25) overwrite the established normal lane width.
@@ -130,6 +132,7 @@ class SingleLineTracker:
             width > self.width + self.MAX_WIDTH_FLARE_STEP
             or widths[2] > self.width + 0.30
             or flare_spread > 0.22
+            or widening_flare
           )):
             self.width, self.width_at, self.width_travel = width, self.clock, self.travel
         self._clear_line()
@@ -243,7 +246,27 @@ class SingleLineTracker:
       if self.spacing is None:
         self.path = None
         return TrackingTarget(blocked=jump)
-      signed_spacing = self.spacing if side == 0 else -self.spacing
+      eff_spacing = self.spacing
+      # On unverified narrow single-line streets where an opposite road edge/curb is clearly observed
+      # within < 3.85 m of the visible painted line, bound blind DEFAULT_SPACING (1.70 m) so the
+      # synthetic target keeps >= 2.15 m clearance to the curb while staying >= 1.28 m from the line.
+      if not self.verified_spacing:
+        opp_edge_idx = 1 if side == 0 else 0
+        if len(model.roadEdges) > opp_edge_idx and len(model.roadEdgeStds) > opp_edge_idx:
+          estd = float(model.roadEdgeStds[opp_edge_idx])
+          if math.isfinite(estd) and 0.0 <= estd <= 0.60:
+            opp_edge = self._points(model.roadEdges[opp_edge_idx])
+            if opp_edge is not None:
+              edge_near = self._at(opp_edge, samples[0])
+              if edge_near is not None:
+                corridor_w = (edge_near - near) if side == 0 else (near - edge_near)
+                # Preserve upstream hard road-edge veto (< DEFAULT_SPACING + MIN_CLEARANCE) when estd <= 0.30;
+                # bound blind DEFAULT_SPACING on 2.90..3.85 m corridors (and 2.40..3.85 m when estd > 0.30).
+                min_corridor = (self.DEFAULT_SPACING + self.MIN_CLEARANCE) if estd <= 0.30 else 2.40
+                if min_corridor <= corridor_w < self.DEFAULT_SPACING + 2.15:
+                  eff_spacing = max(1.28, min(eff_spacing, corridor_w - 2.15))
+      self.effective_spacing = eff_spacing
+      signed_spacing = eff_spacing if side == 0 else -eff_spacing
       norm = np.hypot(1.0, slopes)
       target_x, target_y = x - signed_spacing * slopes / norm, y + signed_spacing / norm
       if np.any(np.diff(target_x) <= 0):
