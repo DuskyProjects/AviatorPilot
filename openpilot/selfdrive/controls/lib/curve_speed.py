@@ -21,7 +21,7 @@ CRUISE_MAX_BRAKE = 1.45
 CRUISE_HIGH_CURV_LO = 0.0042
 CRUISE_HIGH_CURV_HI = 0.0058
 CRUISE_HIGH_CURV_MIN_SPEED = 7.0
-CRUISE_HIGH_CURV_MIN_LAT_A = 1.05
+CRUISE_HIGH_CURV_MIN_LAT_A = 0.98
 CRUISE_HIGH_CURV_HOLD_ACCEL = 0.14     # true steady speed-hold (matches SUV aero+rolling drag) when lat_demand < 1.52 m/s^2
 CRUISE_HIGH_CURV_COAST_LAT_A = 1.52
 CRUISE_SHARP_CURV_START = 0.0112       # <= 89 m radius sharp corners (leaves gentle <=11 /km 25 mph neighborhood bends untouched; Issue #24b)
@@ -99,16 +99,17 @@ class CurveSpeed:
   def update(self, model, roll):
     target = 0.0
     eff_limit = self.max_lat_accel * (1.0 - ROUGH_CURVE_REDUCTION_MAX * self.roughness_fraction)
+    min_consec = 2 if len(model.position.t) >= 10 else 1
     consec = 0
     for t, v, yaw_rate in zip(model.position.t, model.velocity.x, model.orientationRate.z, strict=False):
       if t >= LOOKAHEAD_TIME:
         break
-      # Pure kinematic lateral demand + >=2 consecutive points (immune to windshield-mount roll bias
-      # and single-point vision noise on 25 mph residential curves; Issue #24b).
+      # Pure kinematic lateral demand + >=2 consecutive points on full 33-point trajectories
+      # (immune to windshield-mount roll bias and single-point vision noise on 25 mph residential curves; Issue #24b).
       lat_accel = abs(v * yaw_rate)
       if lat_accel >= eff_limit:
         consec += 1
-        if consec >= 2:
+        if consec >= min_consec:
           target = -MAX_ACCEL_OFFSET
           break
       else:
