@@ -141,6 +141,16 @@ class LongControl:
             self.pid.i = 0.0
           if error > 0.0:
             freeze_integrator = True
+        elif not CS.standstill and a_target < -0.5:
+          # Prevent Ford hydraulic brake-booster / KF1D lag (~0.35 s) from winding pid.i to -0.45 m/s^2
+          # and overshooting a_target on firm stops (Drive 3b Seg 9 & 42), while preserving full
+          # emergency authority whenever real braking falls seriously short (CS.aEgo - a_target > 0.8 m/s^2).
+          if error < 0.0 and error > -0.8 and self.pid.i <= -0.20:
+            freeze_integrator = True
+            self.pid.i = max(self.pid.i, -0.20)
+          elif error > 0.15 and self.pid.i < 0.0:
+            # Unwind negative brake integrator promptly as braking eases so brakes release cleanly.
+            self.pid.i = min(0.0, self.pid.i + 1.2 * DT_CTRL)
       if self.extension is not None:
         feedforward, ext_freeze = self.extension.prepare_pid(
           self.pid, a_target, error, CS, self.last_output_accel, accel_limits, should_stop, context)

@@ -184,7 +184,9 @@ class TestDeepAuditBatchA(unittest.TestCase):
 
     # 2. Ford 10-speed ICE takeoff_bp=(8.0, 11.5) unblocks 2nd gear (6.2-8.5 m/s, 14-19 mph) to full 2.0 m/s^2
     #    while tapering cleanly back to normal cruise acceleration by 3rd gear (11.5 m/s / 25.7 mph).
-    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+    fp_av = gen_empty_fingerprint()
+    fp_av[0][0x5A] = 8
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
     a_2nd_old = a_2nd_new = 0.0
     for _ in range(40):
       a_2nd_old = get_cruise_accel(False, 25.0, 8.0, a_2nd_old, 0.0, cp_av, 0.05, 0.0, True,
@@ -852,7 +854,9 @@ class TestDeepAuditBatchD(unittest.TestCase):
     self.assertLessEqual(cap_sat, -0.35)
 
     # 4. LongitudinalPlanner extracts controlsState.lateralControlState.angleState.saturated (real capnp!)
-    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+    fp_av = gen_empty_fingerprint()
+    fp_av[0][0x5A] = 8
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
     pl = LongitudinalPlanner(cp_av, init_v=18.0)
     for tick in range(25):
       now = NOW + tick * 50_000_000
@@ -1022,7 +1026,9 @@ class TestDeepAuditBatchD(unittest.TestCase):
     # 4. Universal E2E full-stop braking preview (Route 2f Seg 34 red-light fix):
     #    Triggers earlier progressive braking when ExperimentalMode=1 commits to a stop (16 -> 10.5 -> 0 m/s),
     #    and stays completely inactive during steady 16 m/s cruising.
-    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+    fp_av = gen_empty_fingerprint()
+    fp_av[0][0x5A] = 8
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
 
     def _run_e2e(v_prof, desired_a):
       pl = LongitudinalPlanner(cp_av, init_v=16.0)
@@ -1070,7 +1076,9 @@ class TestDeepAuditBatchD(unittest.TestCase):
 
     # 1. Bookmark #1 (Seg 3): at standstill (v_ego=0.0, standstill=True) 4.9 m behind a stopped lead,
     #    radar_queue_pullup MUST NOT drop E2E shouldStop (zero ABS brake pumping at red lights!).
-    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+    fp_av = gen_empty_fingerprint()
+    fp_av[0][0x5A] = 8
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
     pl = LongitudinalPlanner(cp_av, init_v=0.0)
     for tick in range(6):
       now = NOW + (tick + 1) * 50_000_000
@@ -1288,7 +1296,9 @@ class TestDeepAuditBatchD(unittest.TestCase):
     from openpilot.starpilot.longitudinal.encouragement import Encouragement
     from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
 
-    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+    fp_av = gen_empty_fingerprint()
+    fp_av[0][0x5A] = 8
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
 
     # 1. PersonalityAccelBoost uses modelV2.velocity.x[0] reference frame (Drive 39 Seg 21: dv=-0.6 m/s)
     boost = PersonalityAccelBoost()
@@ -1436,7 +1446,9 @@ class TestDeepAuditBatchD(unittest.TestCase):
     from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
     from openpilot.starpilot.tests.test_stratosphere_controller import _make_ctrl
 
-    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, gen_empty_fingerprint(), [], True, False, False)
+    fp_av = gen_empty_fingerprint()
+    fp_av[0][0x5A] = 8
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
 
     # 1. CurveSpeed.cruise_accel_cap switches from -1.25 m/s^2 sharp-curve brake to -0.10 m/s^2 coast
     t_idxs = ModelConstants.T_IDXS
@@ -1574,6 +1586,283 @@ class TestDeepAuditBatchD(unittest.TestCase):
     res_done = ctrl.update_angle_strategy(cc.as_reader(), cs_done, cc.as_reader().actuators)
     self.assertFalse(ctrl.angle_human_turn_active)
     self.assertEqual(res_done.ramp_type, 3)
+
+  def test_cycle22_drive3b_longitudinal_and_issue28_lane_change_and_cold_wake_fixes(self):
+    """Cycle-22 (Issues #28 & #29, Drive 3b): standstill crawl-up release & faster Ford Auto-Hold resume,
+    radar floor range/closing-speed/slew guard, heavy-SUV interstate sweeper + open-road encouragement,
+    Ford braking PID overshoot clamp, lane-change flicker hysteresis, and Lightning cold-wake recovery."""
+    from types import SimpleNamespace
+    from unittest import mock
+    from opendbc.car import car_helpers, gen_empty_fingerprint, structs
+    from opendbc.car.can_definitions import CanData
+    from opendbc.car.ford.discovery import NORMAL_BUS0_LAYOUT
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.cereal import log
+    from openpilot.common.constants import CV
+    from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
+    from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+    from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.selfdrive.modeld.constants import ModelConstants
+    from openpilot.starpilot.lateral.adjacent_lane_evidence import adjacent_lane_available
+    from openpilot.starpilot.lateral.lane_change_preferences import LaneChangePolicy
+    from openpilot.starpilot.longitudinal.encouragement import Encouragement
+    from openpilot.starpilot.longitudinal.extension import LongitudinalContext
+    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
+
+    fp_av = gen_empty_fingerprint()
+    fp_av[0][0x5A] = 8
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
+
+    # 1. Standstill crawl-up deadlock fix (Drive 3b Seg 48): when stopped at rest (a_prev=0) and
+    #    a lead creeps out to 7.8 m, MPC must NOT be zeroed by the stop-achievement guard, and
+    #    standstill_queue_crawl_ok releases shouldStop cleanly (while 5.0 m stopped lead stays held).
+    def _run_standstill_lead(d_rel, v_lead, a_e2e=0.14, e2e_stop=False):
+      pl = LongitudinalPlanner(cp_av, init_v=0.0, init_a=0.0)
+      pl.output_a_target = 0.0
+      for tick in range(8):
+        now = NOW + (tick + 1) * 50_000_000
+        sm = Frame()
+        sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+        sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+        sm.freq_ok = dict.fromkeys(sm, True)
+        sm['carState'].vEgo = 0.0
+        sm['carState'].standstill = True
+        sm['carState'].vCruise = 48.0
+        sm['carState'].canValid = True
+        sm['carControl'].longActive = True
+        sm['selfdriveState'].experimentalMode = True
+        sm['selfdriveState'].personality = 'aggressive'
+        l1 = sm['radarState'].leadOne
+        l1.present, l1.radar, l1.modelProb = True, True, 0.99
+        l1.dRel, l1.vLead, l1.vLeadK, l1.vRel, l1.aLeadK, l1.yRel = d_rel, v_lead, v_lead, v_lead, 0.2, 0.0
+        sm['radarState'].leadTwo.present = False
+        sm['modelV2'].action.desiredAcceleration = a_e2e
+        sm['modelV2'].action.shouldStop = e2e_stop
+        sm['modelV2'].position.x = [0.0] * ModelConstants.IDX_N
+        sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+        sm['modelV2'].velocity.x = [0.0] * ModelConstants.IDX_N
+        sm['modelV2'].orientationRate.z = [0.0] * ModelConstants.IDX_N
+        sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 1.0]
+        pl.update(sm, now_ns=now, drive_id=DRIVE)
+      return pl.output_a_target, pl.output_should_stop
+
+    a_crawl, stop_crawl = _run_standstill_lead(7.8, 1.0, a_e2e=0.18, e2e_stop=False)
+    self.assertFalse(stop_crawl)
+    self.assertGreater(a_crawl, 0.12)
+    _, stop_close = _run_standstill_lead(5.0, 0.0, a_e2e=-0.08, e2e_stop=True)
+    self.assertTrue(stop_close)
+
+    # 1b. Ford PCM Auto-Hold resume: releases in 12 ticks (0.12 s) at 6.5 m wide gap & a_target=0.14,
+    #     still blocks 3-tick blips and close stopped leads (< 5.2 m).
+    lc = LongControl(cp_av)
+    cs_st = structs.CarState(canValid=True, standstill=True, vEgo=0.0, vEgoRaw=0.0, gearShifter='drive')
+    cs_st.cruiseState.available = cs_st.cruiseState.enabled = cs_st.cruiseState.standstill = True
+    lc.update(True, cs_st, -0.5, True, (-3.5, 2.0))
+    ctx_close = LongitudinalContext(leads=(SimpleNamespace(present=True, dRel=4.8, vLead=0.0),))
+    for _ in range(25):
+      lc.update(True, cs_st, 0.25, False, (-3.5, 2.0), context=ctx_close)
+    self.assertEqual(lc.long_control_state, structs.CarControl.Actuators.LongControlState.stopping)
+    ctx_wide = LongitudinalContext(leads=(SimpleNamespace(present=True, dRel=6.5, vLead=0.0),))
+    for _ in range(3):
+      lc.update(True, cs_st, 0.14, False, (-3.5, 2.0), context=ctx_wide)
+    self.assertEqual(lc.long_control_state, structs.CarControl.Actuators.LongControlState.stopping)
+    for _ in range(10):
+      lc.update(True, cs_st, 0.14, False, (-3.5, 2.0), context=ctx_wide)
+    self.assertEqual(lc.long_control_state, structs.CarControl.Actuators.LongControlState.pid)
+
+    # 2. Radar headway floor surge guard (Drive 3b Seg 38): distant slower radar lead (128 m, 35 mph
+    #    vs ego 50 mph) must NEVER trigger a +1.31 m/s^2 throttle surge; valid close-up slews smoothly.
+    pl_far = LongitudinalPlanner(cp_av, init_v=22.3, init_a=-0.19)
+    pl_far.output_a_target = -0.19
+    for tick in range(5):
+      now = NOW + (tick + 1) * 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+      sm.freq_ok = dict.fromkeys(sm, True)
+      sm['carState'].vEgo = 22.3
+      sm['carState'].aEgo = -0.19
+      sm['carState'].vCruise = 88.5
+      sm['carState'].canValid = True
+      sm['carControl'].longActive = True
+      sm['selfdriveState'].experimentalMode = True
+      sm['selfdriveState'].personality = 'aggressive'
+      l1 = sm['radarState'].leadOne
+      l1.present, l1.radar, l1.modelProb = True, True, 0.70
+      l1.dRel, l1.vLead, l1.vLeadK, l1.vRel, l1.aLeadK, l1.yRel = 128.0, 15.8, 15.8, -6.5, 0.0, 1.0
+      sm['radarState'].leadTwo.present = False
+      sm['modelV2'].action.desiredAcceleration = -0.16
+      sm['modelV2'].action.shouldStop = False
+      sm['modelV2'].position.x = [200.0 * t / ModelConstants.T_IDXS[-1] for t in ModelConstants.T_IDXS]
+      sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+      sm['modelV2'].velocity.x = [22.3] * ModelConstants.IDX_N
+      sm['modelV2'].orientationRate.z = [0.0005] * ModelConstants.IDX_N
+      sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 0.9]
+      pl_far.update(sm, now_ns=now, drive_id=DRIVE)
+    self.assertLess(pl_far.output_a_target, 0.0)
+
+    # 3. Heavy-SUV interstate sweeper (Drive 3b Seg 33) & open-road encouragement (Seg 2 & 35)
+    cs_mod = CurveSpeed(0.05, max_lat_accel=lat_accel_limit_for_mass(2356.0))
+    v73 = 32.6
+    m_hwy = SimpleNamespace(
+      position=SimpleNamespace(x=[v73 * t for t in ModelConstants.T_IDXS], t=list(ModelConstants.T_IDXS)),
+      velocity=SimpleNamespace(x=[v73] * ModelConstants.IDX_N),
+      orientationRate=SimpleNamespace(z=[0.0015 * v73] * ModelConstants.IDX_N),
+    )
+    self.assertIsNone(cs_mod.cruise_accel_cap(m_hwy, roll=0.0, v_ego=v73, a_cruise=0.05))
+    # Seg 35: 71 mph open straight highway Chronos -0.40 drag with flat 4 s forecast recovers smoothly
+    enc_hwy = Encouragement()
+    for tick in range(100):
+      now = NOW + (tick + 1) * 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.freq_ok = dict.fromkeys(sm, True)
+      sm['selfdriveState'].experimentalMode = True
+      sm['carState'].vEgo = 31.2
+      sm['carState'].aEgo = -0.1
+      sm['modelV2'].velocity.x = [31.2] * ModelConstants.IDX_N
+      sm['modelV2'].orientationRate.z = [0.0003] * ModelConstants.IDX_N
+      sm['radarState'].leadOne.present = sm['radarState'].leadTwo.present = False
+      out_hwy = enc_hwy.update(sm, cp_av, now_ns=now, drive_id=DRIVE, dt=0.05, target_speed=32.2,
+                               model_accel=-0.40, mpc_accel=0.8, cruise_accel=0.8, lateral_accel=0.25,
+                               blocked=False, converge=True, uncapped=True)
+    self.assertGreater(out_hwy, 0.0)
+
+    # 4. Ford braking PID overshoot clamp & fast release unwind (Drive 3b Seg 9 & 42)
+    lc_brk = LongControl(cp_av)
+    lc_brk.long_control_state = structs.CarControl.Actuators.LongControlState.pid
+    cs_brk = structs.CarState(canValid=True, standstill=False, vEgo=12.0, aEgo=-1.9, gearShifter='drive')
+    cs_brk.cruiseState.available = cs_brk.cruiseState.enabled = True
+    for _ in range(200):
+      out_b = lc_brk.update(True, cs_brk, -2.4, False, (-3.5, 2.0))
+    self.assertGreaterEqual(lc_brk.pid.i, -0.21)
+    self.assertGreaterEqual(out_b, -2.62)
+    # Emergency fade (aEgo=-0.8 vs a_target=-2.4 -> error=-1.6) unlocks deeper integrator authority
+    cs_fade = structs.CarState(canValid=True, standstill=False, vEgo=12.0, aEgo=-0.8, gearShifter='drive')
+    cs_fade.cruiseState.available = cs_fade.cruiseState.enabled = True
+    for _ in range(100):
+      lc_brk.update(True, cs_fade, -2.4, False, (-3.5, 2.0))
+    self.assertLess(lc_brk.pid.i, -0.30)
+
+    # 5. Issue #28 lane-change availability flicker fix: smooth outer prob blend + hysteresis + UI hold
+    def _line(y):
+      return SimpleNamespace(x=ModelConstants.X_IDXS, y=[y] * ModelConstants.IDX_N)
+    m_lc = SimpleNamespace(
+      laneLines=[_line(-4.2), _line(-1.8), _line(1.8), _line(4.2)],
+      laneLineProbs=[0.52, 0.9, 0.9, 0.52], laneLineStds=[0.1] * 4,
+      roadEdges=[_line(-5.1), _line(5.1)], roadEdgeStds=[0.1] * 2,
+    )
+    # Outer prob=0.52 blends edge_width (3.3 m) & lane_width (2.4 m) -> 3.05 m >= 2.74 m (no 0.50 cliff!)
+    self.assertTrue(adjacent_lane_available(m_lc, -1, 2.7432))
+    # Hysteresis=0.20 holds marginal 2.62 m dip open while rejecting narrow 2.2 m shoulder
+    m_dip = SimpleNamespace(
+      laneLines=[_line(-4.42), _line(-1.8), _line(1.8), _line(4.42)],
+      laneLineProbs=[0.9, 0.9, 0.9, 0.9], laneLineStds=[0.1] * 4,
+      roadEdges=[_line(-4.42), _line(4.42)], roadEdgeStds=[0.1] * 2,
+    )
+    self.assertFalse(adjacent_lane_available(m_dip, -1, 2.7432, hysteresis_m=0.0))
+    self.assertTrue(adjacent_lane_available(m_dip, -1, 2.7432, hysteresis_m=0.20))
+    m_narrow = SimpleNamespace(
+      laneLines=[_line(-4.0), _line(-1.8), _line(1.8), _line(4.0)],
+      laneLineProbs=[0.9, 0.9, 0.9, 0.9], laneLineStds=[0.1] * 4,
+      roadEdges=[_line(-4.0), _line(4.0)], roadEdgeStds=[0.1] * 2,
+    )
+    self.assertFalse(adjacent_lane_available(m_narrow, -1, 2.7432, hysteresis_m=0.20))
+
+    # DesireHelper UI status holds "waitingForDelay" across <= 6 transient False frames, drops on 7th,
+    # and drops immediately on blindspot.
+    dh = DesireHelper(LaneChangePolicy(True, 0.0, False, True, 1.0, 2.7432))
+    c_left = SimpleNamespace(vEgo=30 * CV.MPH_TO_MS, leftBlinker=True, rightBlinker=False,
+                             steeringPressed=False, steeringTorque=0.0, leftBlindspot=False, rightBlindspot=False)
+    dh.update(c_left, True, 1.0, auto_evidence=True, engaged=True)
+    dh.update(c_left, True, 1.0, auto_evidence=True, engaged=True)
+    self.assertEqual(dh.auto_status, "waitingForDelay")
+    for _ in range(6):
+      dh.update(c_left, True, 1.0, auto_evidence=False, engaged=True)
+      self.assertEqual(dh.auto_status, "waitingForDelay")
+    dh.update(c_left, True, 1.0, auto_evidence=False, engaged=True)
+    self.assertEqual(dh.auto_status, "laneUnavailable")
+    dh.update(c_left, True, 1.0, auto_evidence=True, engaged=True)
+    self.assertEqual(dh.auto_status, "waitingForDelay")
+    c_bs = SimpleNamespace(**{**c_left.__dict__, "leftBlindspot": True})
+    dh.update(c_bs, True, 1.0, auto_evidence=False, engaged=True)
+    self.assertEqual(dh.auto_status, "blindspotBlocked")
+
+    # 6. Issue #28 Lightning cold-wake recovery: bus silent during initial 0.12 s passive window ->
+    #    OBD mux full_scan yields empty FW -> once OBD mux turns OFF for can_fingerprint, Ford bus
+    #    wakes up and normal-bus Ford retry identifies FORD_F_150_LIGHTNING_MK1 on the first boot!
+    class _MiniFordEcus:
+      def __init__(self, firmware, background, vin):
+        self.clock = 100.0
+        self.vin = vin
+        self.versions = dict(firmware)
+        self.background = background
+        self.queued = []
+        self.pending = {}
+        self.mux_calls = []
+        self.sent = []
+
+      def sleep(self, seconds):
+        self.clock += seconds
+
+      def _reply(self, address, payload, *, bus=0):
+        if len(payload) < 8:
+          frames = [bytes([len(payload)]) + payload]
+        else:
+          frames = [bytes([0x10 | (len(payload) >> 8), len(payload) & 0xFF]) + payload[:6]]
+          frames += [bytes([0x20 | (idx & 15)]) + payload[off:off + 7]
+                     for idx, off in enumerate(range(6, len(payload), 7), 1)]
+        self.queued.append(CanData(address + 8, frames[0].ljust(8, b'\0'), bus))
+        self.pending[address, bus] = [CanData(address + 8, d.ljust(8, b'\0'), bus) for d in frames[1:]]
+
+      def send(self, frames):
+        self.sent.extend(frames)
+        for address, data, bus in frames:
+          if data[0] >> 4 == 3:
+            self.queued.extend(self.pending.pop((address, bus), []))
+          elif data[0] >> 4 == 0:
+            req = bytes(data[1:1 + data[0]])
+            if bus == 0 and address == 0x7DF and req == b'\x22\xf1\x90':
+              self._reply(0x7E0, b'\x62\xf1\x90' + self.vin.encode(), bus=0)
+            elif bus == 0 and req == b'\x3e\x00' and any(tx == address for tx, _ in self.versions):
+              self._reply(address, b'\x7e\x00')
+            elif bus == 0 and (address, req) in self.versions:
+              self._reply(address, bytes([req[0] + 0x40]) + req[1:] + self.versions[address, req])
+
+    ltg_fw = {
+      (0x706, b'\x22\xf1\x88'): b'RJ6T-14H102-BBC'.ljust(24, b'\0'),
+      (0x730, b'\x22\xf1\x88'): b'RL38-14D003-AA'.ljust(24, b'\0'),
+      (0x760, b'\x22\xf1\x88'): b'RL38-2D053-BD'.ljust(24, b'\0'),
+      (0x764, b'\x22\xf1\x88'): b'ML3T-14D049-AL'.ljust(24, b'\0'),
+    }
+    bg_ford = [CanData(addr, bytes(size), bus) for (bus, addr), size in NORMAL_BUS0_LAYOUT.items()]
+    bg_ford.append(CanData(0x3D6, bytes(8), 2))
+    transport = _MiniFordEcus(firmware=ltg_fw, background=bg_ford, vin='1FTVW1EV0PWG00001')
+    obd_state = {'mux': False, 'woke': False}
+    def cold_mux(enabled):
+      obd_state['mux'] = enabled
+      if enabled:
+        obd_state['woke'] = True  # simulate bus finishing wake-up after initial 0.12 s passive probe
+      transport.mux_calls.append(enabled)
+    def cold_recv(wait_for_one=False):
+      transport.clock += 0.01
+      if not obd_state['woke'] or obd_state['mux']:
+        return [[]] if wait_for_one else []
+      queued, transport.queued = transport.queued, []
+      return [transport.background + queued] if wait_for_one else []
+    def cold_send(frames):
+      if obd_state['mux']:
+        return  # OBD mux storm knocks out ECU replies on Ford CAN-FD
+      transport.send(frames)
+    with mock.patch.dict(car_helpers.os.environ, {'FINGERPRINT': '', 'SKIP_FW_QUERY': '', 'DISABLE_FW_CACHE': ''}), \
+         mock.patch.object(car_helpers.time, 'monotonic', side_effect=lambda: transport.clock), \
+         mock.patch.object(car_helpers.time, 'sleep', side_effect=transport.sleep):
+      cand, _, _, _, src, exact = car_helpers.fingerprint(cold_recv, cold_send, cold_mux, None)
+    self.assertEqual(cand, CAR.FORD_F_150_LIGHTNING_MK1)
+    self.assertEqual(src, structs.CarParams.FingerprintSource.fw)
+    self.assertTrue(exact)
 
 
 if __name__ == "__main__":

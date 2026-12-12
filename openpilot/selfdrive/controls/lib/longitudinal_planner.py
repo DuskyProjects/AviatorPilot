@@ -459,10 +459,13 @@ class LongitudinalPlanner:
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
     # Prevent get_accel_from_plan sign-inversion artifact at stop achievement (Issue #27):
-    # when v_desired_filter clamps to 0.0 while self.output_a_target is still negative (e.g. -1.2 m/s^2),
+    # when v_desired_filter clamps to 0.0 while self.output_a_target is still negative (a_prev < -0.05),
     # 2*(v_target - v_now)/action_t - a_now flips strictly positive (+1.20) even when the MPC trajectory
     # stays at rest (v <= 0.08 m/s), falsely dropping output_should_stop_mpc right after achieving a stop.
-    if (len(self.v_desired_trajectory) == len(CONTROL_N_T_IDX) and
+    # Guard strictly on a_prev < -0.05 so gentle standstill crawl/takeoff plans from rest (a_prev >= 0,
+    # Drive 3b Seg 48) are never zeroed into a standstill deadlock.
+    if (a_prev < -0.05 and
+        len(self.v_desired_trajectory) == len(CONTROL_N_T_IDX) and
         self.v_desired_trajectory[0] < 0.15 and
         output_a_target_mpc > 0.0 and
         float(np.interp(action_t, CONTROL_N_T_IDX, self.v_desired_trajectory)) <= 0.08 and
@@ -823,6 +826,29 @@ class LongitudinalPlanner:
         lead_two.present and math.isfinite(float(lead_two.dRel)) and
         math.isfinite(float(lead_one.dRel)) and float(lead_two.dRel) < float(lead_one.dRel)
       )
+      # Rolling pull-up (0.15..5.0 m/s, 4.8..12 m) keeps the car closing smoothly down to ~4 m
+      # instead of stopping 8-9 m back when E2E hits shouldStop early; standstill queue-crawl release
+      # (Drive 3b Seg 48) also unlocks standstill only once a wide gap opens (>= 5.8 m with lead moving
+      # forward >= 0.45 m/s, or >= 7.2 m while E2E is mild > -0.35 and MPC itself commands >= 0.12 m/s^2),
+      # preserving Route 38 Seg 3 standstill hold at 4.8-5.5 m (zero ABS brake pumping).
+      lead_d_f = float(lead_one.dRel) if (lead_one.present and math.isfinite(float(lead_one.dRel))) else float('nan')
+      lead_v_f = float(lead_one.vLead) if (lead_one.present and math.isfinite(float(lead_one.vLead))) else float('nan')
+      rolling_pullup_ok = (
+        not cs.standstill and
+        0.15 <= v_ego < 5.0 and
+        4.8 < lead_d_f < 12.0 and
+        lead_v_f < 1.0 and
+        output_a_target_e2e > -1.8
+      )
+      standstill_queue_crawl_ok = (
+        cs.standstill and
+        output_a_target_mpc >= 0.12 and
+        not output_should_stop_mpc and
+        (
+          (5.8 <= lead_d_f < 14.0 and 0.45 <= lead_v_f < 4.0 and output_a_target_e2e > -0.5) or
+          (7.2 <= lead_d_f < 14.0 and lead_v_f < 1.0 and output_a_target_e2e > -0.35)
+        )
+      )
       radar_queue_pullup = (
         self.CP.openpilotLongitudinalControl and
         not getattr(self.CP, 'radarUnavailable', False) and
@@ -833,16 +859,12 @@ class LongitudinalPlanner:
         not self.force_stop_plan.manual_hold and
         not self.force_stop_plan.forcing and
         not self.force_stop_plan.should_stop and
-        not cs.standstill and
-        0.35 <= v_ego < 5.0 and
         lead_one.present and lead_one.radar and
         math.isfinite(float(lead_one.modelProb)) and float(lead_one.modelProb) >= 0.5 and
-        math.isfinite(float(lead_one.dRel)) and math.isfinite(float(lead_one.vLead)) and math.isfinite(float(lead_one.yRel)) and
+        math.isfinite(lead_d_f) and math.isfinite(lead_v_f) and math.isfinite(float(lead_one.yRel)) and
         not closer_lead_two and
-        4.8 < float(lead_one.dRel) < 12.0 and
-        float(lead_one.vLead) < 1.0 and
         abs(float(lead_one.yRel)) < 1.3 and
-        output_a_target_e2e > -1.8
+        (rolling_pullup_ok or standstill_queue_crawl_ok)
       )
       if not radar_queue_pullup:
         # Radar-confirmed moving-lead personality headway floor (Drive 39 Chronos fix):
@@ -895,7 +917,9 @@ class LongitudinalPlanner:
             math.isfinite(float(lead_one.modelProb)) and float(lead_one.modelProb) >= 0.5 and
             math.isfinite(float(lead_one.dRel)) and math.isfinite(float(lead_one.vLead)) and math.isfinite(float(lead_one.yRel)) and
             not closer_lead_two_cutin and
+            float(lead_one.dRel) <= 95.0 and
             float(lead_one.vLead) >= 3.0 and
+            v_ego - float(lead_one.vLead) <= 3.5 and
             abs(float(lead_one.yRel)) <= lead_y_limit and
             output_a_target_e2e > -1.8 and
             model_horizon_m > float(lead_one.dRel) + max(20.0, 1.2 * v_ego)):
@@ -909,9 +933,15 @@ class LongitudinalPlanner:
               radar_cap = min(output_a_target_mpc, self.a_cruise)
               if not self.allow_throttle:
                 radar_cap = min(radar_cap, 0.0)
+              # Cap positive lift when raw E2E is mildly negative and slew-limit upward transitions
+              # (1.4 m/s^3) so fresh radar lock never steps -0.19 -> +1.31 m/s^2 in 50 ms (Drive 3b Seg 38).
+              if output_a_target_e2e < -0.05:
+                radar_cap = min(radar_cap, 0.65)
               if radar_cap > output_a_target_e2e:
                 blend = float(np.interp(gap_ratio, [1.05, 1.25], [0.0, 1.0]))
-                e2e_candidate_accel = output_a_target_e2e + blend * (radar_cap - output_a_target_e2e)
+                target_lifted = output_a_target_e2e + blend * (radar_cap - output_a_target_e2e)
+                slew_max = max(a_prev, output_a_target_e2e) + 1.4 * self.dt
+                e2e_candidate_accel = min(target_lifted, slew_max)
         candidates.append((e2e_candidate_accel, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     mpc_source = self.mpc.source

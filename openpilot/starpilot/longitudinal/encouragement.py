@@ -25,6 +25,8 @@ MIN_BRIEF_COAST_ACCEL = -.02
 MAX_BRIEF_COAST_SECONDS = .5
 MIN_STEADY_MODEL_ACCEL = -.15
 MIN_CLEAR_STRAIGHT_COAST_ACCEL = -.23
+MIN_CLEAR_HIGHWAY_COAST_ACCEL = -.50
+CLEAR_HIGHWAY_MIN_SPEED = 26.8  # 60 mph interstate/highway open-road cruise drag recovery (Drive 3b Seg 35)
 MIN_SLC_COAST_ACCEL = -.25
 STEADY_FORECAST_SAMPLES = 21
 MAX_STEADY_SPEED_DROP = .4
@@ -159,24 +161,32 @@ class Encouragement:
       speed_gap = target_speed - car.vEgo
       deeper_slc_coast = (slc_limited and not leads and speed_gap >= LARGE_STEADY_SPEED_GAP and
                           abs(lateral_accel) < .5 and MIN_SLC_COAST_ACCEL < model_accel < MIN_STEADY_MODEL_ACCEL)
-      # Conservative e2e models (e.g., Chronos) can exhibit -0.16..-0.22 m/s^2 steady cruise drag
-      # on empty straight roads while their 4 s speed forecast stays flat (Drive 39 Seg 4). Allow
-      # dead-straight clear-road convergence down to -0.23 m/s^2 while real braking (<= -0.23/-0.25)
-      # continues to yield immediately.
+      # Conservative e2e models (e.g., Chronos) can exhibit -0.16..-0.22 m/s^2 steady cruise drag on
+      # empty straight/gentle-sweeper roads (Drive 39 Seg 4, Drive 3b Seg 2) and -0.25..-0.48 m/s^2
+      # transient open-interstate drag above 60 mph (Drive 3b Seg 35) while their 4 s speed forecast
+      # stays flat. Allow clear-road convergence while any forecast slowdown (> 0.4 m/s), lead,
+      # curve, or deeper braking continues to yield immediately.
       clear_straight_coast = (uncapped and not leads and (speed_gap >= MIN_STEADY_HESITATION_GAP or self.boost > 0.) and
-                              abs(lateral_accel) < .35 and MIN_CLEAR_STRAIGHT_COAST_ACCEL < model_accel < MIN_STEADY_MODEL_ACCEL)
+                              abs(lateral_accel) < MAX_STEADY_LATERAL_ACCEL and
+                              MIN_CLEAR_STRAIGHT_COAST_ACCEL < model_accel < MIN_STEADY_MODEL_ACCEL)
+      clear_highway_coast = (uncapped and not leads and car.vEgo >= CLEAR_HIGHWAY_MIN_SPEED and
+                             (speed_gap >= MIN_STEADY_HESITATION_GAP or self.boost > 0.) and
+                             abs(lateral_accel) < .45 and
+                             MIN_CLEAR_HIGHWAY_COAST_ACCEL < model_accel <= MIN_CLEAR_STRAIGHT_COAST_ACCEL)
       gentle_bend = not leads and (slc_limited or
                                   uncapped and cp.carFingerprint in NO_ACC_BOLT_CAR and is_bolt_pedal_profile(cp))
       steering_limit = GENTLE_BEND_LATERAL_ACCEL if gentle_bend else MAX_STEADY_STEERING_ACCEL
       # Once active on a clear road, let the existing taper carry boost toward set speed.
       if (eligible and converge and recovery_allowed and
-          (model_accel >= MIN_STEADY_MODEL_ACCEL or deeper_slc_coast or clear_straight_coast) and
+          (model_accel >= MIN_STEADY_MODEL_ACCEL or deeper_slc_coast or clear_straight_coast or clear_highway_coast) and
           (speed_gap >= MIN_STEADY_HESITATION_GAP or (self.boost > 0. and not leads)) and
           abs(lateral_accel) < steering_limit and unimpeded):
         try:
-          lateral_limit = .35 if clear_straight_coast else (GENTLE_BEND_LATERAL_ACCEL if gentle_bend else MAX_STEADY_LATERAL_ACCEL)
-          steady_road = steady_road_forecast(model, car.vEgo, lateral_limit,
-                                            speed_drop=MAX_STEADY_SPEED_DROP if (deeper_slc_coast or clear_straight_coast) else forecast_speed_drop)
+          lateral_limit = (.45 if clear_highway_coast else
+                           (GENTLE_BEND_LATERAL_ACCEL if gentle_bend else MAX_STEADY_LATERAL_ACCEL))
+          steady_road = steady_road_forecast(
+            model, car.vEgo, lateral_limit,
+            speed_drop=MAX_STEADY_SPEED_DROP if (deeper_slc_coast or clear_straight_coast or clear_highway_coast) else forecast_speed_drop)
           recovery_road = (speed_gap > FAST_RECOVERY_MIN_GAP and
                            (steady_road or (model_accel >= 0. and abs(lateral_accel) < FAST_RECOVERY_MAX_LATERAL_ACCEL and
                                             steady_road_forecast(model, car.vEgo, FAST_RECOVERY_MAX_LATERAL_ACCEL))))
@@ -233,7 +243,8 @@ class Encouragement:
     gap_scale = min(1., max(0., (speed_gap - .2) / taper_range))
     turn_scale = min(1., (CONVERGENCE_MAX_LATERAL_ACCEL - abs(lateral_accel)) / .25) if converge else 1.
     bonus = max(0.0, self.boost * gap_scale * turn_scale - max(0., model_accel))
-    return min(model_accel + scale * bonus, mpc_accel, cruise_accel)
+    base_accel = max(model_accel, MIN_STEADY_MODEL_ACCEL) if (clear_highway_coast and self.boost > 0.) else model_accel
+    return min(base_accel + scale * bonus, mpc_accel, cruise_accel)
 
 
 class NudgePreferences:

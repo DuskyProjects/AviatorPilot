@@ -175,14 +175,14 @@ class CurveSpeed:
       lat_mod = abs(v * yaw_rate)
       lat_demand = max(lat_ego, lat_mod)
 
-      # Twisty suburban/backroad curves (>= 2.8 /km) need slightly earlier throttle lift than banked
-      # highway sweepers (<= 1.6 /km), WITHOUT double-scaling heavy SUVs into over-slowing on 45 mph
-      # suburban curves (Route 2f Seg 4/7/17/33/35): leaves benign <= 1.40 m/s^2 bends untouched while
-      # smoothly coasting on 1.64+ m/s^2 tight curves and braking only above 2.11 m/s^2.
+      # Banked interstate sweepers (<= 1.6 /km) allow full eff_limit comfort before lifting throttle
+      # (prevents heavy-SUV false cruise dips at 70-75 mph on gentle 1.2-1.8 /km highway curves, Drive 3b Seg 33),
+      # while tight suburban/backroad curves (>= 2.8 /km) keep the exact earlier lift/coast/brake thresholds
+      # (1.42 / 1.64 / 2.11 m/s^2 on a 2220+ kg SUV).
       tight_blend = float(np.clip((curv - 0.0016) / (0.0028 - 0.0016), 0.0, 1.0))
-      lift_lat = (0.84 - 0.11 * tight_blend) * eff_limit    # 1.64 hwy -> 1.42 tight on 2220 kg SUV
-      coast_lat = (0.96 - 0.12 * tight_blend) * eff_limit   # 1.87 hwy -> 1.64 tight on 2220 kg SUV
-      brake_lat = (1.16 - 0.08 * tight_blend) * eff_limit   # 2.26 hwy -> 2.11 tight on 2220 kg SUV
+      lift_lat = (1.00 - 0.27 * tight_blend) * eff_limit    # 1.95 hwy -> 1.42 tight on 2220 kg SUV
+      coast_lat = (1.14 - 0.30 * tight_blend) * eff_limit   # 2.22 hwy -> 1.64 tight on 2220 kg SUV
+      brake_lat = (1.30 - 0.22 * tight_blend) * eff_limit   # 2.54 hwy -> 2.11 tight on 2220 kg SUV
 
       if lat_demand >= lift_lat:
         consec_lift += 1

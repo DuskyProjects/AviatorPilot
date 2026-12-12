@@ -130,16 +130,17 @@ class LongitudinalExtension:
     if (self.ford_pcm_resume and active and CS.standstill and CS.cruiseState.standstill):
       # On Ford OP-long platforms (Mach-E, Lightning, Aviator, etc.) openpilot owns ACCDATA (0x186).
       # PCM holds EngBrakeData.AccStopMde_D_Rq == 3 (cruiseState.standstill) until openpilot clears
-      # AccStopStat_B_Rq and commands positive propulsion; require 0.25 s confirmation and no close
-      # stopped lead so 1-frame E2E/radar blips never drop Auto-Hold while real departures stay crisp (Issues #26 & #27).
+      # AccStopStat_B_Rq and commands positive propulsion; require 0.12 s confirmation and no close
+      # stopped lead (< 5.2 m) so 1-3 frame E2E/radar blips never drop Auto-Hold while real departures
+      # and red-light queue crawl-ups stay crisp (Issues #26, #27, Drive 3b Seg 48).
       stopped_close_lead = any(
         getattr(ld, 'present', False) and
-        math.isfinite(getattr(ld, 'dRel', float('inf'))) and getattr(ld, 'dRel', float('inf')) < 7.0 and
+        math.isfinite(getattr(ld, 'dRel', float('inf'))) and getattr(ld, 'dRel', float('inf')) < 5.2 and
         math.isfinite(getattr(ld, 'vLead', 0.0)) and getattr(ld, 'vLead', 0.0) < 0.45
         for ld in (context.leads or ())
       )
       can_resume_now = (not should_stop and not context.force_stop_braking and not stopped_close_lead and
-                        math.isfinite(a_target) and a_target >= 0.15 and
+                        math.isfinite(a_target) and a_target >= 0.12 and
                         CS.canValid and not CS.canTimeout and
                         CS.cruiseState.available and CS.cruiseState.enabled and
                         not CS.stockAeb and not CS.accFaulted and
@@ -152,7 +153,7 @@ class LongitudinalExtension:
         self._ford_resume_ticks = min(self._ford_resume_ticks + 1, 100)
       else:
         self._ford_resume_ticks = 0
-      return LongCtrlState.pid if self._ford_resume_ticks >= 25 else LongCtrlState.stopping
+      return LongCtrlState.pid if self._ford_resume_ticks >= 12 else LongCtrlState.stopping
     self._ford_resume_ticks = 0
     if (self.toyota_stopped_lead and self.toyota_output is not None and active and previous_state == LongCtrlState.stopping and
         state != LongCtrlState.off and not should_stop and not CS.brakePressed and
