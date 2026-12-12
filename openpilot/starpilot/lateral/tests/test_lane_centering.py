@@ -2450,6 +2450,20 @@ class TestUniversalCurbGuard(unittest.TestCase):
     self.assertTrue(ctrl_tb._tracker.gore_anchor)
     self.assertLessEqual(res_tb.correction, 0.0001)
 
+  def test_cycle23_wide_curved_ramp_inside_cut_restores_outward_authority(self):
+    # Drive 41 Bookmark #3: 4.15 m wide right-hand freeway ramp (+4.0 /km @ 49 mph = 22 m/s),
+    # drifting -58 cm inside right (L=-2.655 m, R=+1.495 m -> R > old fixed 1.35 m threshold!).
+    # Wide-lane curved ramp guard must restore outward left authority well before reaching -73 cm.
+    ctrl = LaneCenteringController()
+    settings = LaneCenteringSettings(enabled=True, e2e_authority=0.35, strength=1.5)
+    m_ramp = model(left=-2.655, right=1.495, prob=0.90, std=0.07)
+    res = None
+    for tick in range(25):
+      res = ctrl.update(observation(m_ramp, base_curvature=+0.0040, measured_curvature=+0.0040, speed_mps=22.0,
+                                    settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35))
+    assert res is not None
+    self.assertLess(res.correction, -0.00035)
+
 
 class TestCenteredDamping(unittest.TestCase):
   def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):

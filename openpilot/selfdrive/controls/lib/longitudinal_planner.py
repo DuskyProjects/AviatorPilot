@@ -170,6 +170,10 @@ class LongitudinalPlanner:
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt, max_lat_accel=lat_accel_limit_for_mass(float(CP.mass)))
     self.gentle_curve_slowdown = True
+    self._curve_gas_override = False
+    self._was_curve_slowdown_active = False
+    self._was_gas_pressed = False
+    self._curve_override_clear_s = 0.0
     self.personality_accel_boost = PersonalityAccelBoost(dt)
     self.personality_boost_scale = 1.0
     self.encouragement = Encouragement()
@@ -517,12 +521,23 @@ class LongitudinalPlanner:
       cruise_profile = None
     elif curve.effective_mps is not None:
       # Mild curve overspeed coasts smoothly (-0.5 m/s^2); harsher curve overspeed ramps braking up to -1.35 m/s^2.
+      # When CSC is the sole binding cap (not driver lowering SET or SLC), cap curve deceleration at curve_brake_mag
+      # so Sport/Aggressive global decel (2.4 m/s^2) cannot slam -2.2 m/s^2 on curves (Issue #31).
       curve_overspeed = max(0.0, v_ego - curve.effective_mps)
       curve_brake_mag = float(np.interp(curve_overspeed, [1.5, 4.5, 8.5], [abs(A_CRUISE_MIN), 0.95, 1.35]))
-      global_floor = min(global_floor, -curve_brake_mag)
-      if cruise_profile is not None:
-        cruise_profile = replace(cruise_profile, cruise_brake_magnitude=max(cruise_profile.cruise_brake_magnitude,
-                                                                            curve_brake_mag))
+      csc_owns_decel = (
+        ceiling.effective_mps is None and navigation_target is None and
+        v_cruise == curve.effective_mps and v_ego <= v_cruise_kph * CV.KPH_TO_MS + 0.5
+      )
+      if csc_owns_decel:
+        global_floor = -curve_brake_mag
+        if cruise_profile is not None:
+          cruise_profile = replace(cruise_profile, cruise_brake_magnitude=curve_brake_mag)
+      else:
+        global_floor = min(global_floor, -curve_brake_mag)
+        if cruise_profile is not None:
+          cruise_profile = replace(cruise_profile, cruise_brake_magnitude=max(cruise_profile.cruise_brake_magnitude,
+                                                                              curve_brake_mag))
     if navigation_target is not None and not sm['controlsState'].forceDecel:
       # A later turn approach must remain reachable with a soft cruise profile.
       global_floor = min(global_floor, -NAVIGATION_BRAKE_MAGNITUDE)
@@ -674,6 +689,16 @@ class LongitudinalPlanner:
         except (AttributeError, KeyError, TypeError, ValueError):
           vert_accel = None
       self.curve_speed.observe_vertical_accel(vert_accel)
+    # Track driver gas-pedal override of active curve slowdowns (Drive 41 Bookmark #3):
+    # tapping gas while CSC or CurveSpeed is slowing suppresses CurveSpeed's comfort braking until
+    # the curve clears (still keeping tight >=11.2 /km hairpin and EPS-saturation safety active!).
+    gas_rising = bool(cs.gasPressed and not self._was_gas_pressed)
+    if reset_state or not sm['carControl'].longActive or cs.brakePressed or cs.standstill or sm['controlsState'].forceDecel:
+      self._curve_gas_override = False
+      self._curve_override_clear_s = 0.0
+    elif gas_rising and self._was_curve_slowdown_active:
+      self._curve_gas_override = True
+      self._curve_override_clear_s = 0.0
     if curve_slowdown_eligible:
       ctrl_st = sm['controlsState']
       des_curv = float(getattr(ctrl_st, 'desiredCurvature', 0.0))
@@ -688,7 +713,7 @@ class LongitudinalPlanner:
             steer_lim = bool(getattr(sub, 'saturated', False))
           except (AttributeError, TypeError, ValueError):
             steer_lim = False
-      if e2e_active and curve.effective_mps is None and not hard_manual_turn:
+      if e2e_active and curve.effective_mps is None and not hard_manual_turn and not self._curve_gas_override:
         curve_offset = self.curve_speed.update(sm['modelV2'], roll)
       else:
         self.curve_speed.accel_offset = 0.0
@@ -700,11 +725,27 @@ class LongitudinalPlanner:
         desired_curvature=des_curv, measured_curvature=meas_curv,
         steer_limited=steer_lim, steering_pressed=bool(cs.steeringPressed),
         manual_turn_coast=hard_manual_turn,
+        gas_override=self._curve_gas_override,
       )
       if cruise_curve_cap is not None and cruise_curve_cap < self.a_cruise:
         self.a_cruise = cruise_curve_cap
+      if self._curve_gas_override:
+        meas_lat = abs(meas_curv) * v_ego * v_ego if math.isfinite(meas_curv) else 0.0
+        if curve.effective_mps is None and meas_lat < 1.0 and self.curve_speed.last_max_lat_demand < 1.5:
+          self._curve_override_clear_s += self.dt
+          if self._curve_override_clear_s >= 0.5:
+            self._curve_gas_override = False
+            self._curve_override_clear_s = 0.0
+        else:
+          self._curve_override_clear_s = 0.0
     else:
       self.curve_speed.reset()
+    self._was_curve_slowdown_active = bool(
+      curve.effective_mps is not None or
+      self.curve_speed.accel_offset < -0.05 or
+      (self.curve_speed.cruise_cap is not None and self.curve_speed.cruise_cap < -0.05)
+    )
+    self._was_gas_pressed = bool(cs.gasPressed)
 
     boost_blocked = (
       not e2e_active or not profile_eligible or reset_state or self.fcw or not self.allow_throttle or self.force_stop_plan.forcing or
@@ -876,8 +917,9 @@ class LongitudinalPlanner:
         e2e_candidate_accel = output_a_target_e2e
         radar_any_err = (bool(any(radar_errors.to_dict().values()))
                          if (radar_errors is not None and hasattr(radar_errors, 'to_dict')) else radar_temp_unavail)
-        pos_x = sm['modelV2'].position.x
-        yaw_z = sm['modelV2'].orientationRate.z
+        model_reader = sm['modelV2'].as_reader() if hasattr(sm['modelV2'], 'as_reader') else sm['modelV2']
+        pos_x = model_reader.position.x
+        yaw_z = model_reader.orientationRate.z
         model_horizon_m = float(pos_x[-1]) if len(pos_x) > 0 and math.isfinite(float(pos_x[-1])) else 0.0
         future_straight = (
           len(yaw_z) >= 21 and
@@ -917,7 +959,7 @@ class LongitudinalPlanner:
             math.isfinite(float(lead_one.modelProb)) and float(lead_one.modelProb) >= 0.5 and
             math.isfinite(float(lead_one.dRel)) and math.isfinite(float(lead_one.vLead)) and math.isfinite(float(lead_one.yRel)) and
             not closer_lead_two_cutin and
-            float(lead_one.dRel) <= 95.0 and
+            float(lead_one.dRel) <= 125.0 and
             float(lead_one.vLead) >= 3.0 and
             v_ego - float(lead_one.vLead) <= 3.5 and
             abs(float(lead_one.yRel)) <= lead_y_limit and

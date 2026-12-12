@@ -4,7 +4,7 @@ import numpy as np
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 
 MAX_LAT_ACCEL = 2.8
-HEAVY_VEHICLE_LAT_ACCEL = 1.95
+HEAVY_VEHICLE_LAT_ACCEL = 2.15
 MASS_LAT_ACCEL_BP = (1650.0, 2150.0)
 MASS_LAT_ACCEL_VALS = (MAX_LAT_ACCEL, HEAVY_VEHICLE_LAT_ACCEL)
 MAX_ACCEL_OFFSET = 0.5
@@ -66,6 +66,7 @@ class CurveSpeed:
     self._az_dc: float | None = None
     self.roughness_ema = 0.0
     self._shortfall_s = 0.0
+    self.last_max_lat_demand = 0.0
 
   def reset(self):
     self.accel_offset = 0.0
@@ -73,6 +74,7 @@ class CurveSpeed:
     self._az_dc = None
     self.roughness_ema = 0.0
     self._shortfall_s = 0.0
+    self.last_max_lat_demand = 0.0
 
   def observe_vertical_accel(self, az_mps2: float | None) -> float:
     """Track sustained road roughness via high-pass vertical accel EMA (rejects single joints & grade)."""
@@ -130,6 +132,7 @@ class CurveSpeed:
     steer_limited: bool = False,
     steering_pressed: bool = False,
     manual_turn_coast: bool = False,
+    gas_override: bool = False,
   ) -> float | None:
     """Progressive coast-and-brake cap for harsh/extreme curves & steering-limited turns.
 
@@ -157,6 +160,7 @@ class CurveSpeed:
     best_brake_need = 0.0
     best_high_curv = 0.0
     best_high_curv_lat = 0.0
+    max_lat_demand = 0.0
 
     xs = model.position.x
     ts = model.position.t
@@ -174,53 +178,56 @@ class CurveSpeed:
       lat_ego = curv * v_ego * v_ego
       lat_mod = abs(v * yaw_rate)
       lat_demand = max(lat_ego, lat_mod)
+      if lat_demand > max_lat_demand:
+        max_lat_demand = lat_demand
 
       # Banked interstate sweepers (<= 1.6 /km) allow full eff_limit comfort before lifting throttle
       # (prevents heavy-SUV false cruise dips at 70-75 mph on gentle 1.2-1.8 /km highway curves, Drive 3b Seg 33),
-      # while tight suburban/backroad curves (>= 2.8 /km) keep the exact earlier lift/coast/brake thresholds
-      # (1.42 / 1.64 / 2.11 m/s^2 on a 2220+ kg SUV).
+      # while tight suburban/backroad curves (>= 2.8 /km) keep progressive earlier lift/coast/brake thresholds.
       tight_blend = float(np.clip((curv - 0.0016) / (0.0028 - 0.0016), 0.0, 1.0))
-      lift_lat = (1.00 - 0.27 * tight_blend) * eff_limit    # 1.95 hwy -> 1.42 tight on 2220 kg SUV
-      coast_lat = (1.14 - 0.30 * tight_blend) * eff_limit   # 2.22 hwy -> 1.64 tight on 2220 kg SUV
-      brake_lat = (1.30 - 0.22 * tight_blend) * eff_limit   # 2.54 hwy -> 2.11 tight on 2220 kg SUV
+      lift_lat = (1.00 - 0.27 * tight_blend) * eff_limit
+      coast_lat = (1.14 - 0.30 * tight_blend) * eff_limit
+      brake_lat = (1.30 - 0.22 * tight_blend) * eff_limit
 
-      if lat_demand >= lift_lat:
-        consec_lift += 1
-        if consec_lift >= 2:
-          lift_frac = float(np.clip((lat_demand - lift_lat) / max(coast_lat - lift_lat, 0.05), 0.0, 1.0))
-          best_lift_excess = max(best_lift_excess, lift_frac)
-      else:
-        consec_lift = 0
+      if not gas_override:
+        if lat_demand >= lift_lat:
+          consec_lift += 1
+          if consec_lift >= 2:
+            lift_frac = float(np.clip((lat_demand - lift_lat) / max(coast_lat - lift_lat, 0.05), 0.0, 1.0))
+            best_lift_excess = max(best_lift_excess, lift_frac)
+        else:
+          consec_lift = 0
 
-      if lat_demand >= coast_lat and curv > 1e-4:
-        consec_coast += 1
-        if consec_coast >= 2:
-          v_safe = max(CRUISE_HAIRPIN_MIN_SPEED_MPS, math.sqrt(coast_lat / curv))
-          if v_ego > v_safe:
-            need = (v_safe * v_safe - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
-            best_coast_need = min(best_coast_need, need)
-      else:
-        consec_coast = 0
+        if lat_demand >= coast_lat and curv > 1e-4:
+          consec_coast += 1
+          if consec_coast >= 2:
+            v_safe = max(CRUISE_HAIRPIN_MIN_SPEED_MPS, math.sqrt(coast_lat / curv))
+            if v_ego > v_safe:
+              need = (v_safe * v_safe - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
+              best_coast_need = min(best_coast_need, need)
+        else:
+          consec_coast = 0
 
-      if lat_demand >= brake_lat and curv > 1e-4:
-        consec_brake += 1
-        if consec_brake >= 2:
-          # Target comfortable cornering speed (0.90 * brake_lat) over >= 14 m horizon so braking
-          # shaves excess overspeed smoothly without dropping 45 mph roads down to 20 mph.
-          v_safe = max(CRUISE_HAIRPIN_MIN_SPEED_MPS, math.sqrt((0.90 * brake_lat) / curv))
-          if v_ego > v_safe:
-            need = (v_safe * v_safe - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
-            best_brake_need = min(best_brake_need, need)
-      else:
-        consec_brake = 0
+        if lat_demand >= brake_lat and curv > 1e-4:
+          consec_brake += 1
+          if consec_brake >= 2:
+            # Target comfortable cornering speed (0.90 * brake_lat) over >= 14 m horizon so braking
+            # shaves excess overspeed smoothly without dropping 45 mph roads down to 20 mph.
+            v_safe = max(CRUISE_HAIRPIN_MIN_SPEED_MPS, math.sqrt((0.90 * brake_lat) / curv))
+            if v_ego > v_safe:
+              need = (v_safe * v_safe - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
+              best_brake_need = min(best_brake_need, need)
+        else:
+          consec_brake = 0
 
       if (v_ego >= CRUISE_HIGH_CURV_MIN_SPEED and curv >= CRUISE_HIGH_CURV_LO) or curv >= CRUISE_SHARP_CURV_START:
         consec_high_curv += 1
         if consec_high_curv >= 2:
-          best_high_curv = max(best_high_curv, curv)
-          best_high_curv_lat = max(best_high_curv_lat, lat_demand)
+          if not gas_override or curv >= CRUISE_SHARP_CURV_START:
+            best_high_curv = max(best_high_curv, curv)
+            best_high_curv_lat = max(best_high_curv_lat, lat_demand)
           if curv >= CRUISE_SHARP_CURV_START and v_ego >= CRUISE_HIGH_CURV_MIN_SPEED:
-            # Tight 90-deg city corners & hairpins (>= 11 /km, <= 91 m radius): ease entry speed before
+            # Tight 90-deg city corners & hairpins (>= 11.2 /km, <= 89 m radius): ease entry speed before
             # turn-in while respecting a realistic floor so we never crawl at 12-14 mph.
             v_floor = CRUISE_HAIRPIN_MIN_SPEED_MPS if curv >= 0.025 else CRUISE_SHARP_MIN_SPEED_MPS
             v_sharp = max(v_floor, math.sqrt(CRUISE_SHARP_CURV_LAT_A / curv))
@@ -230,6 +237,7 @@ class CurveSpeed:
               best_brake_need = min(best_brake_need, max(-sharp_max_brake, need))
       else:
         consec_high_curv = 0
+    self.last_max_lat_demand = max_lat_demand
 
     if best_brake_need < -CRUISE_COAST_MAX:
       # Extreme / sharp curve: smooth progressive braking up to -CRUISE_MAX_BRAKE (-1.45 m/s^2)

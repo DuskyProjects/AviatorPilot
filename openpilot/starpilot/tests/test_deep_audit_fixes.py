@@ -118,11 +118,18 @@ class TestDeepAuditBatchA(unittest.TestCase):
     assert cap_mod is not None
     self.assertGreaterEqual(cap_mod, -0.51)
     self.assertLessEqual(cap_mod, 0.15)
-    # Harsh 43 mph curve (4.5 /km -> 1.68 m/s^2): lifts throttle & coasts smoothly (-0.50..0.0)
+    # Moderate 43 mph curve (4.5 /km -> 1.68 m/s^2): lifts throttle cleanly; harsher 46 mph (1.92 m/s^2) coasts (-0.50..-0.10)
+    cs.reset()
+    cap_lift = None
+    for _ in range(25):
+      cap_lift = cs.cruise_accel_cap(make_m(19.3, 0.0045), 0.0, 19.3, 0.4)
+    assert cap_lift is not None
+    self.assertLessEqual(cap_lift, 0.15)
+    self.assertGreaterEqual(cap_lift, -0.20)
     cs.reset()
     cap_harsh = None
     for _ in range(25):
-      cap_harsh = cs.cruise_accel_cap(make_m(19.3, 0.0045), 0.0, 19.3, 0.4)
+      cap_harsh = cs.cruise_accel_cap(make_m(20.8, 0.0045), 0.0, 20.8, 0.4)
     assert cap_harsh is not None
     self.assertLessEqual(cap_harsh, -0.10)
     self.assertGreaterEqual(cap_harsh, -0.52)
@@ -164,8 +171,8 @@ class TestDeepAuditBatchA(unittest.TestCase):
     assert cap_rough_str is not None
     self.assertLess(cap_rough_str, -0.04)
     self.assertGreaterEqual(cap_rough_str, -0.23)
-    # E2E CurveSpeed.update() also responds earlier to rough curves
-    self.assertLess(cs_r.update(make_m(18.0, 0.0058), 0.0), 0.0)
+    # E2E CurveSpeed.update() also responds earlier to rough curves (2.01 m/s^2 < 2.15 smooth, > 1.94 rough)
+    self.assertLess(cs_r.update(make_m(18.0, 0.0062), 0.0), 0.0)
     # Low speed (< 11 m/s) straight rough road never coasts/stalls
     cs_r_lo = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
     for i in range(200):
@@ -1863,6 +1870,202 @@ class TestDeepAuditBatchD(unittest.TestCase):
     self.assertEqual(cand, CAR.FORD_F_150_LIGHTNING_MK1)
     self.assertEqual(src, structs.CarParams.FingerprintSource.fw)
     self.assertTrue(exact)
+
+  def test_cycle23_drive41_bookmarks_and_issues30_31_32_fixes(self):
+    """Cycle-23 (Drive 41 Bookmarks #2/#3, Issues #30/#31/#32):
+    - Suburban wide-open Chronos speed-bleed encouragement & 125 m radar-headway floor
+    - CurveSpeed driver gas-override release (keeping hairpin/EPS safety) & Sport CSC decel cap
+    - Lightning calibrated highway lookahead (22.62/24.36 m @ 29 m/s), AutoTune OLS guard, & EV regen-first braking
+    - Wide-lane curved ramp inside-cut guard & SLC auto-accepted speed-limit clearing prior pedal override.
+    """
+    from types import SimpleNamespace
+    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car.ford.carcontroller import CarController, apply_brake_rate_limit
+    from opendbc.car.ford.carstate import CarState
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR, DBC
+    from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.selfdrive.modeld.constants import ModelConstants
+    from openpilot.starpilot.car.ford.aviator_autotune import AviatorAngleAutoTuner, KEY_HIGH_DAMPENING
+    from openpilot.starpilot.car.ford.stratosphere_controller import platform_model_for
+    from openpilot.starpilot.longitudinal.encouragement import Encouragement
+    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
+    from openpilot.starpilot.speed_limits import acceptance as slc_acc, composition as slc_comp, selection as slc_sel, speed_domain as slc_sd
+
+    fp_av = gen_empty_fingerprint()
+    fp_av[0][0x5A] = 8
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
+
+    # 1. Drive 41 Seg 27: 34 mph open-road Chronos speed-bleed (-0.35 m/s^2, aEgo=-0.25, SET 45, wide horizon)
+    #    recovers cleanly, while a short stop-sign horizon (45 m) yields immediately!
+    enc = Encouragement()
+    for tick in range(100):
+      now = NOW + (tick + 1) * 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.freq_ok = dict.fromkeys(sm, True)
+      sm['selfdriveState'].experimentalMode = True
+      sm['carState'].vEgo = 15.0
+      sm['carState'].aEgo = -0.25
+      sm['modelV2'].position.x = [float(i * 4.5) for i in range(ModelConstants.IDX_N)]  # 144 m open horizon
+      sm['modelV2'].velocity.x = [15.0] * ModelConstants.IDX_N
+      sm['modelV2'].orientationRate.z = [0.0020 * 15.0] * ModelConstants.IDX_N  # gentle 0.45 m/s^2
+      sm['radarState'].leadOne.present = sm['radarState'].leadTwo.present = False
+      out_open = enc.update(sm, cp_av, now_ns=now, drive_id=DRIVE, dt=0.05, target_speed=20.1,
+                            model_accel=-0.35, mpc_accel=0.8, cruise_accel=0.8, lateral_accel=0.45,
+                            blocked=False, converge=True, uncapped=True)
+    self.assertGreater(out_open, 0.0)
+    # Short 45 m horizon (red light / stop sign) immediately withdraws!
+    sm['modelV2'].position.x = [float(i * 1.4) for i in range(ModelConstants.IDX_N)]
+    now2 = NOW + 101 * 50_000_000
+    sm.logMonoTime = dict.fromkeys(sm, now2 - 5_000_000)
+    out_short = enc.update(sm, cp_av, now_ns=now2, drive_id=DRIVE, dt=0.05, target_speed=20.1,
+                           model_accel=-0.35, mpc_accel=0.8, cruise_accel=0.8, lateral_accel=0.45,
+                           blocked=False, converge=True, uncapped=True)
+    self.assertAlmostEqual(out_short, -0.35, places=4)
+
+    # 2. Drive 41 Seg 10: radar headway floor covers moving lead at 110 m (<= 125 m, slow closing 1.5 m/s)
+    pl_110 = LongitudinalPlanner(cp_av, init_v=18.0, init_a=-0.20)
+    pl_110.output_a_target = -0.20
+    for tick in range(15):
+      now = NOW + (tick + 1) * 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+      sm.freq_ok = dict.fromkeys(sm, True)
+      sm['carState'].vEgo = 18.0
+      sm['carState'].aEgo = -0.20
+      sm['carState'].vCruise = 72.4
+      sm['carState'].canValid = True
+      sm['carControl'].longActive = True
+      sm['selfdriveState'].experimentalMode = True
+      sm['selfdriveState'].personality = 'aggressive'
+      l1 = sm['radarState'].leadOne
+      l1.present, l1.radar, l1.modelProb = True, True, 0.95
+      l1.dRel, l1.vLead, l1.vLeadK, l1.vRel, l1.aLeadK, l1.yRel = 110.0, 16.5, 16.5, -1.5, 0.0, -0.7
+      sm['radarState'].leadTwo.present = False
+      sm['modelV2'].action.desiredAcceleration = -0.25
+      sm['modelV2'].action.shouldStop = False
+      sm['modelV2'].position.x = [180.0 * t / ModelConstants.T_IDXS[-1] for t in ModelConstants.T_IDXS]
+      sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+      sm['modelV2'].velocity.x = [18.0] * ModelConstants.IDX_N
+      sm['modelV2'].orientationRate.z = [0.0010 * 18.0] * ModelConstants.IDX_N
+      sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 1.0]
+      pl_110.update(sm, now_ns=now, drive_id=DRIVE)
+    self.assertGreater(pl_110.output_a_target, 0.05)
+
+    # 3. Drive 41 Bookmark #3: CurveSpeed gas_override suppresses comfort ramp braking while preserving hairpins!
+    cs_ramp = CurveSpeed(0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
+    t_idx = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+    def _mk_m(v, curv):
+      return SimpleNamespace(
+        position=SimpleNamespace(x=[v * t for t in t_idx], t=t_idx),
+        velocity=SimpleNamespace(x=[v] * len(t_idx)),
+        orientationRate=SimpleNamespace(z=[v * curv] * len(t_idx)),
+      )
+    for _ in range(30):
+      cap_ramp = cs_ramp.cruise_accel_cap(_mk_m(26.0, 0.0048), 0.0, 26.0, 0.2, gas_override=False)
+    self.assertIsNotNone(cap_ramp)
+    self.assertLess(cap_ramp, -0.5)
+    cs_ramp.reset()
+    self.assertIsNone(cs_ramp.cruise_accel_cap(_mk_m(26.0, 0.0048), 0.0, 26.0, 0.2, gas_override=True))
+    # Tight 20 /km hairpin STILL protected even with gas_override=True
+    for _ in range(30):
+      cap_hp = cs_ramp.cruise_accel_cap(_mk_m(11.0, 0.020), 0.0, 11.0, 0.0, gas_override=True)
+    self.assertIsNotNone(cap_hp)
+    self.assertLess(cap_hp, -0.5)
+
+    # 4. Issues #30/#31: Lightning 65 mph lookahead calibrated to 22.62/24.36 m & AutoTune blocks noisy OLS upward bias
+    pm_ltg = platform_model_for(CAR.FORD_F_150_LIGHTNING_MK1)
+    lo65, _, _, _ = pm_ltg.lookahead_m(29.0, 0.0002)
+    hi65_1, _, _, _ = pm_ltg.lookahead_m(29.0, 0.0020)
+    hi65_2, _, _, _ = pm_ltg.lookahead_m(29.0, 0.0030)
+    marg65 = (0.0030 * hi65_2 - 0.0020 * hi65_1) / (0.0030 - 0.0020)
+    self.assertAlmostEqual(lo65, 22.62, delta=0.20)
+    self.assertAlmostEqual(marg65, 24.36, delta=0.20)
+
+    tuner = AviatorAngleAutoTuner(is_cd6=False, rack_lpf_tau_s=0.06)
+    dt = 0.05
+    a_r = 1.0 - math.exp(-dt / 0.06)
+    pipe = [0.0] * 3
+    cf = 0.0
+    for i in range(400):
+      t = i * dt
+      cmd = 0.00024 * math.sin(2.0 * math.pi * 0.20 * t)
+      dc = pipe.pop(0)
+      pipe.append(cmd)
+      cf += a_r * (dc - cf)
+      # Noisy straightaway where OLS ~ 0.85 while true RMS ratio >= 1.0 (over-gained rack with r ~ 0.82)
+      meas = 0.85 * cf + 0.00014 * math.sin(2.0 * math.pi * 0.60 * t)
+      tuner.observe(
+        dt=dt, lat_active=True, v_ego=29.0, a_ego=0.0, kappa_cmd=cmd, measured_curvature=meas,
+        lateral_delay_s=0.20, steering_pressed=False, steering_torque=0.0, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=3.0, chassis_drive_mode=0,
+      )
+    self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 1.0)
+
+    # 5. Issue #32: Ford EV (Lightning) stays in pure motor regen down to -0.45 m/s^2 (no hydraulic precharge/brake)
+    #    and eases moderate -1.4 m/s^2 approach smoothly at -2.0 m/s^3 through the regen band while FCW stays instant!
+    fp_ltg = gen_empty_fingerprint()
+    fp_ltg[0][0x5A] = 8
+    fp_ltg[2].update({0x3D6: 8, 0x186: 8})
+    cp_ltg = FordInterface.get_params(CAR.FORD_F_150_LIGHTNING_MK1, fp_ltg, [], True, False, False)
+    cs_ltg = CarState(cp_ltg)
+    cs_ltg.update(cs_ltg.get_can_parsers(cp_ltg))
+    cc_ltg = CarController(DBC[CAR.FORD_F_150_LIGHTNING_MK1], cp_ltg)
+    cmd_ev = structs.CarControl(longActive=True, orientationNED=[0., 0., 0.])
+    cmd_ev.actuators.accel = -0.40
+    cmd_ev.actuators.longControlState = 'pid'
+    st_ev = structs.CarState(canValid=True, vEgo=15.0, vEgoRaw=15.0)
+    cs_ltg.out = st_ev.as_reader()
+    for f in range(15):
+      cc_ltg.frame = 2 * f
+      cc_ltg.update(cmd_ev.as_reader(), cs_ltg, (f + 1) * 20_000_000)
+    self.assertFalse(cc_ltg.precharge_request)
+    self.assertFalse(cc_ltg.brake_request)
+    a_ev_entry, _ = apply_brake_rate_limit(
+      -1.4, -1.4, 0.2, 15.0, CAR.FORD_F_150_LIGHTNING_MK1, stopping=False, standstill=False, fcw=False,
+    )
+    self.assertAlmostEqual(a_ev_entry, -0.04, places=3)  # 2.0 m/s^3 * 0.02 s smooth regen onset!
+    a_ev_fcw, _ = apply_brake_rate_limit(
+      -3.0, -3.0, 0.2, 15.0, CAR.FORD_F_150_LIGHTNING_MK1, stopping=False, standstill=False, fcw=True,
+    )
+    self.assertAlmostEqual(a_ev_fcw, -3.0, places=3)
+
+    # 6. Issue #30 SLC bug: auto-accepted lower speed limit MUST clear prior SPEED_REACHED pedal override!
+    state = slc_comp.new_session("s1")
+    policy_auto = slc_acc.Policy(confirm_lower=False, confirm_higher=False)
+    sel_policy = slc_sel.SelectionPolicy(slc_sel.SelectionMode.ORDERED, (slc_sel.Source.DASHBOARD, None), False)
+    auth_normal = slc_acc.Authority(slc_acc.Mode.COMBINED, slc_acc.LongitudinalOwner.SYSTEM, True, True, False, False, False)
+    auth_gas = slc_acc.Authority(slc_acc.Mode.COMBINED, slc_acc.LongitudinalOwner.SYSTEM, True, False, False, False, True)
+    host_ok = slc_comp.HostState(True, True, True, False, 108.0, 108.0)
+    host_gas = slc_comp.HostState(True, False, True, False, 108.0, 108.0)
+    sched = slc_sd.OffsetSchedule((slc_sd.OffsetBand(0.0, None, 0.0),))
+    def _slc_frame(t_s, limit_mps, *, gas=False, ego_mps=25.0):
+      obs = {s: slc_acc.Observation(slc_acc.ObservationKind.ABSENT) for s in slc_sel.Source}
+      obs[slc_sel.Source.DASHBOARD] = slc_acc.Observation(
+        slc_acc.ObservationKind.VALID,
+        slc_acc.Candidate("dashboard", slc_acc.ObservationIdentity(slc_acc.IdentityKind.PRODUCER_EPISODE, value=f"d{t_s}"), limit_mps),
+      )
+      return slc_comp.Frame(
+        now_ns=t_s * 1_000_000_000, observations=obs, selection_policy=sel_policy,
+        authority=auth_gas if gas else auth_normal, acceptance_policy=policy_auto,
+        offset_schedule=sched, host=host_gas if gas else host_ok,
+        ego_pair=slc_sd.SpeedPair(slc_sd.DomainStatus.VALID, ego_mps, ego_mps, "s1", t_s * 1_000_000_000),
+        selected_kind=slc_sd.DomainStatus.VALID, is_metric=False,
+        pedal_override=slc_comp.PedalOverride.SPEED_REACHED, pedal_pressed=gas,
+      )
+    r1 = slc_comp.step(state, _slc_frame(1, 24.5872, gas=False, ego_mps=24.0))  # 55 mph accepted
+    self.assertAlmostEqual(r1.ceiling.speed_mps, 24.5872, places=3)
+    r2 = slc_comp.step(r1.state, _slc_frame(2, 24.5872, gas=True, ego_mps=27.0))  # driver gas override to 27 m/s
+    self.assertAlmostEqual(r2.ceiling.speed_mps, 27.0, places=3)
+    r3 = slc_comp.step(r2.state, _slc_frame(3, 24.5872, gas=False, ego_mps=27.0))  # holds 27 m/s in same 55 zone
+    self.assertAlmostEqual(r3.ceiling.speed_mps, 27.0, places=3)
+    r4 = slc_comp.step(r3.state, _slc_frame(4, 20.1168, gas=False, ego_mps=26.5))  # NEW 45 mph sign auto-accepted!
+    self.assertAlmostEqual(r4.ceiling.speed_mps, 20.1168, places=3)
+    self.assertEqual(r4.state.pedal_target_mps, 0.0)
 
 
 if __name__ == "__main__":

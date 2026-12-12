@@ -700,12 +700,11 @@ def _damp_highway_curve_resistance(correction: float, base: float, speed: float,
   """Calm centered AC chatter on highway curves while preserving steady _position_trim & corner-cutting guard.
 
   At 50-75 mph in curves (|base| >= 0.00045/m):
-  - Outward (correction * base < 0): static painted lane lines at 28-31 m lookahead lag the driving
-    model's anticipatory curve entry. Smoothly damp outward AC resistance up to 70% inside +-6 cm,
-    releasing by 9.5 cm so steady curve bias settles cleanly without creating a mid-lane cliff.
-  - Inward same-sign reinforcement (correction * base > 0): damp up to 45% inside +-12 cm, releasing
-    by 20 cm so model+LC double-steering does not amplify high-speed curve weave while steady
-    _position_trim stays at 100%.
+  - Outward (correction * base < 0): smooth C1 smoothstep damping (55% inside +-4 cm, releasing smoothly
+    across 4..16 cm) eliminates the old 3.3x gain cliff across 6..9.5 cm that caused highway-curve
+    micro-adjustments on fast racks (Issues #30 & #31).
+  - Inward same-sign reinforcement (correction * base > 0): smooth C1 smoothstep damping (45% inside +-6 cm,
+    releasing across 6..18 cm) prevents model+LC double-steering from amplifying curve weave.
   """
   hwy = clip_scalar((speed - 21.0) / 5.0, 0.0, 1.0)
   if hwy <= 0.0:
@@ -714,11 +713,13 @@ def _damp_highway_curve_resistance(correction: float, base: float, speed: float,
   if curved <= 0.0:
     return correction
   if correction * base < 0.0:
-    centered = clip_scalar((0.095 - abs(position_error)) / 0.035, 0.0, 1.0)
-    return correction * (1.0 - 0.70 * hwy * curved * centered)
+    c = clip_scalar((0.160 - abs(position_error)) / 0.120, 0.0, 1.0)
+    centered = c * c * (3.0 - 2.0 * c)
+    return correction * (1.0 - 0.55 * hwy * curved * centered)
   if correction * base > 0.0:
-    gentle_inward = clip_scalar((0.0025 - abs(base)) / 0.0010, 0.0, 1.0)
-    centered = clip_scalar((0.150 - abs(position_error)) / 0.060, 0.0, 1.0)
+    gentle_inward = clip_scalar((0.0032 - abs(base)) / 0.0012, 0.0, 1.0)
+    c = clip_scalar((0.180 - abs(position_error)) / 0.120, 0.0, 1.0)
+    centered = c * c * (3.0 - 2.0 * c)
     return correction * (1.0 - 0.45 * hwy * curved * centered * gentle_inward)
   return correction
 
@@ -1507,6 +1508,16 @@ class LaneCenteringController:
               off_full = 0.36 - 0.10 * narrow_w_blend
               hwy_start = min(ENCROACH_START_CLEARANCE_M, 0.5 * lane_w_near - off_start)
               hwy_full = min(ENCROACH_FULL_CLEARANCE_M, max(0.98, 0.5 * lane_w_near - off_full))
+              # Wide curved freeway ramps (> 3.65 m lane width, |base| >= 1.8 /km; Drive 41 Bookmark #3):
+              # scale encroachment clearance with lane half-width so the car starts fighting inside-curve
+              # cutting around -42 cm off-center instead of waiting until -73 cm (1.35 m from edge).
+              if lane_w_near > 3.65 and abs(base) >= 0.0018:
+                wide_curve = (clip_scalar((lane_w_near - 3.65) / 0.35, 0.0, 1.0) *
+                              clip_scalar((abs(base) - 0.0018) / 0.0012, 0.0, 1.0))
+                wide_start = max(hwy_start, 0.5 * lane_w_near - 0.42)
+                wide_full = max(hwy_full, 0.5 * lane_w_near - 0.65)
+                hwy_start += (wide_start - hwy_start) * wide_curve
+                hwy_full += (wide_full - hwy_full) * wide_curve
               hwy_frac = 0.0
               if (hwy_enc > 0.0 and 0.0 < enc_dist < hwy_start and
                   opp_dist >= hwy_opp_min and opp_dist > enc_dist + ENCROACH_SUB_ASYMMETRY_M):
@@ -1794,13 +1805,14 @@ class LaneCenteringController:
           # bridges the initial trim ramp cleanly and seamlessly fades to 0 as _position_trim takes over.
           dist_ff_acc = 0.0
           dist_ff_speed = clip_scalar((speed - 18.0) / 4.0, 0.0, 1.0)
-          if dist_aligned and dist_ff_speed > 0.0 and remaining_frac >= 0.35 and abs(position_error) > CENTER_ERROR_DEADBAND:
+          rem_gate = clip_scalar((remaining_frac - 0.30) / 0.25, 0.0, 1.0)
+          if dist_aligned and dist_ff_speed > 0.0 and rem_gate > 0.0 and abs(position_error) > CENTER_ERROR_DEADBAND:
             err_gate = clip_scalar((abs(position_error) - CENTER_ERROR_DEADBAND) / 0.08, 0.0, 1.0)
             trim_cov = clip_scalar(
               (-self._position_trim / self._disturbance_accel) if (self._position_trim * self._disturbance_accel < 0.0) else 0.0,
               0.0, 1.0,
             )
-            ff_mag = clip_scalar(0.95 * (abs(self._disturbance_accel) - 0.06), 0.0, 0.32) * dist_ff_speed * err_gate * (1.0 - trim_cov)
+            ff_mag = clip_scalar(0.95 * (abs(self._disturbance_accel) - 0.06), 0.0, 0.32) * dist_ff_speed * err_gate * rem_gate * (1.0 - trim_cov)
             dist_ff_acc = math.copysign(ff_mag, -self._disturbance_accel)
           target = clip_scalar(target + (self._position_trim + dist_ff_acc) / speed / speed, -corr_ceiling, corr_ceiling)
           if model_catching_return:
@@ -1870,26 +1882,27 @@ class LaneCenteringController:
       target = curb_allowed
       curb_limited = True
     hwy_calm = 0.0
-    if (position_error_now is not None and speed > 22.0 and restore_frac <= 0.0 and
+    if (position_error_now is not None and speed > 14.0 and restore_frac <= 0.0 and
         (lane_w_near_now is None or lane_w_near_now >= 3.05)):
-      gentle_road = clip_scalar((0.0025 - abs(base)) / 0.0010, 0.0, 1.0)
-      hwy_calm = (clip_scalar((speed - 22.0) / 6.0, 0.0, 1.0) *
-                  clip_scalar((0.14 - abs(position_error_now)) / 0.06, 0.0, 1.0) *
+      gentle_road = clip_scalar((0.0028 - abs(base)) / 0.0012, 0.0, 1.0)
+      hwy_calm = (clip_scalar((speed - 14.0) / 8.0, 0.0, 1.0) *
+                  clip_scalar((0.16 - abs(position_error_now)) / 0.08, 0.0, 1.0) *
                   gentle_road)
     if closing_release:
       base_tau = RELEASE_TAU
     elif position_error_now is not None:
-      cl_blend = clip_scalar((abs(position_error_now) - 0.005) / 0.025, 0.0, 1.0)
-      # Preserve calm phase margin at 25-35 mph city speeds (0.32 s) while opening crisp 0.22 s
-      # suburban/highway response (>= 21 m/s) and 0.16 s highway / 0.11 s city boundary-encroachment recovery.
+      # Widen small-error blend (3..13 cm) so +-3..10 cm vision lane-edge noise on straights and
+      # highway curves stays smoothly filtered instead of snapping into fast 0.22 s micro-chatter
+      # (Issues #30, #31, #32), while >= 13 cm drift and boundary encroachment keep full speed.
+      cl_blend = clip_scalar((abs(position_error_now) - 0.03) / 0.10, 0.0, 1.0)
       speed_tight = clip_scalar((speed - 15.5) / 5.5, 0.0, 1.0)
       enc_tau_drop = 0.11 - 0.05 * clip_scalar((speed - 21.0) / 5.0, 0.0, 1.0)
       base_tau = ACQUIRE_TAU - (0.08 + 0.10 * speed_tight) * cl_blend - enc_tau_drop * restore_frac
     else:
       base_tau = ACQUIRE_TAU
-    tau = base_tau + 0.08 * hwy_calm
+    tau = base_tau + 0.10 * hwy_calm
     step = (target - self._correction) * (1.0 - math.exp(-dt / tau))
-    max_jerk = MAX_CORRECTION_JERK * (1.0 - 0.25 * hwy_calm)
+    max_jerk = MAX_CORRECTION_JERK * (1.0 - 0.30 * hwy_calm)
     max_step = max_jerk * dt / speed / speed
     self._correction += clip_scalar(step, -max_step, max_step)
     self._correction = clip_scalar(self._correction, -corr_ceiling, corr_ceiling)

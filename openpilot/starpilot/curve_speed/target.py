@@ -17,6 +17,9 @@ RELEASE_DEBOUNCE = 0.25
 MAX_LATERAL_ACCEL = 4.0
 MAX_PROFILE_POINTS = 129
 MAX_STEP_SECONDS = 0.2
+FARFIELD_CURVATURE_MIN = 0.006
+FARFIELD_DISTANCE_MIN = 30.0
+FARFIELD_CURVATURE_SCALE = 1.10
 
 
 @dataclass(frozen=True)
@@ -68,10 +71,20 @@ def evaluate(profile: CurveProfile, comfort: LearnedCurve, cruise_mps: float, *,
       not finite_number(comfort_scale) or not 0.5 <= comfort_scale <= 1.5):
     raise ValueError("invalid cruise, weather, or comfort input")
   result = Envelope(float(cruise_mps), 0.0)
-  for curvature, distance in zip(profile.curvatures, profile.distances, strict=True):
+  curvatures = profile.curvatures
+  distances = profile.distances
+  n_pts = len(curvatures)
+  filter_spikes = n_pts >= 10
+  for idx, (curvature, distance) in enumerate(zip(curvatures, distances, strict=True)):
     magnitude = abs(curvature)
-    if magnitude >= 0.004 and distance >= 30.0:
-      magnitude *= 1.23
+    if filter_spikes:
+      # Reject isolated single-point horizon curvature spikes on hilly crests/inclines (Issue #31):
+      # real curves span >= 2 consecutive horizon points, so bound each point by its largest neighbor.
+      adj_max = max(abs(curvatures[idx - 1]) if idx > 0 else 0.0,
+                    abs(curvatures[idx + 1]) if idx + 1 < n_pts else 0.0)
+      magnitude = min(magnitude, adj_max)
+    if magnitude >= FARFIELD_CURVATURE_MIN and distance >= FARFIELD_DISTANCE_MIN:
+      magnitude *= FARFIELD_CURVATURE_SCALE
     magnitude = min(magnitude, MAX_CURVATURE)
     denominator = max(magnitude, 1e-4)
     lateral = min(MAX_LATERAL_ACCEL, comfort.comfort(magnitude) * comfort_scale * (1 - weather_reduction))

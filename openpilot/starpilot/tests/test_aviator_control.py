@@ -477,7 +477,7 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     )
     lp = LongitudinalPlanner(cp)
     self.assertTrue(lp.cd6_distance_braking)
-    self.assertAlmostEqual(lp.curve_speed.max_lat_accel, 1.95, delta=0.01)
+    self.assertAlmostEqual(lp.curve_speed.max_lat_accel, 2.15, delta=0.01)
 
   def test_universal_force_stop_distance_braking_and_ford_mild_brake_rate(self):
     from types import SimpleNamespace

@@ -520,7 +520,17 @@ def apply_brake_rate_limit(accel: float, gas: float, accel_last: float, v_ego: f
   mild_braking = (
     -1.0 < gas < 0.0 and v_ego >= 5.0 and not (stopping or standstill)
   )
-  if mild_braking:
+  # On Ford EVs (Lightning, Mach-E; Issue #32), ease moderate non-urgent brake entry (-1.8 < accel < 0.0)
+  # smoothly through the pure motor-regen band (0.0 -> -0.50 m/s^2 at -2.0 m/s^3, ~0.25 s) before
+  # ramping into hydraulic friction braking; hard/emergency stops (<= -1.8 m/s^2 or FCW) keep full speed.
+  ev_regen_entry = (
+    car_fingerprint in FORD_EV_CARS and
+    -1.8 < accel < 0.0 and
+    accel_last > CarControllerParams.MIN_GAS and
+    v_ego >= 5.0 and
+    not (stopping or standstill)
+  )
+  if mild_braking or ev_regen_entry:
     accel = max(accel, min(accel_last, 0.0) - 2.0 * dt)
     gas = accel
   elif accel < 0.0:
@@ -821,9 +831,11 @@ class CarController(CarControllerBase):
         is_cd6 = self.CP.carFingerprint in FORD_CD6_CARS
         is_ev = self.CP.carFingerprint in FORD_EV_CARS
         if is_ev:
-          release_thresh = -0.10
-          precharge_thresh = -0.26
-          brake_thresh = -0.34
+          # Let Ford EVs (Lightning, Mach-E; Issue #32) use the full -0.50 m/s^2 AccPrpl_A_Rq motor-regen
+          # window before engaging hydraulic ABS pre-charge (-0.42) and friction braking (-0.50).
+          release_thresh = -0.15
+          precharge_thresh = -0.42
+          brake_thresh = -0.50
         elif is_cd6:
           release_thresh = -0.08
           precharge_thresh = -0.18

@@ -145,18 +145,19 @@ _CANFD_BOF_STEP_KNEE_VALS = (0.014, 0.0085, 0.0040)
 _CANFD_BOF_STEP_KNEE_SLOPE = 0.65
 
 # 3. CAN-FD Body-on-Frame Trucks & SUVs 20 Hz (F-150 / Lightning RL38-14D003-AA, Expedition, Navigator, Ranger):
-# Calibrated directly from Issues #8, #12, #22 & #27 PlantSysId (n=5,026+, R^2=0.991-0.995):
+# Calibrated directly from Issues #8, #12, #22, #27, #30 & #31 PlantSysId (n=8,000+, R^2=0.94-0.996):
 #   23 mph (10.0 m/s): 9.9 m gentle / 10.8 m sharp (preserves Issue #8/#12 neighborhood anti-oversteer)
 #   34 mph (15.0 m/s): 16.0 m gentle / 17.8 m sharp (measured 15.82 m low / 17.88 m mid-high)
 #   40 mph (18.0 m/s): 17.8 m gentle / 19.8 m sharp (closes Issue #27 low/mid-speed curve understeer)
 #   48 mph (21.5 m/s): 19.6 m gentle / 21.8 m sharp
-#   54 mph (24.5 m/s): 20.6 m gentle / 23.3 m sharp (Issue #22 measured 20.38 m straight / 23.69 m curve)
-#   65-72 mph (29-32 m/s): 0.88*v straight / 0.96*v curve
+#   54 mph (24.5 m/s): 20.6 m gentle / 23.3 m sharp (Issues #22/#30 measured 20.38-20.76 m straight / 22.3-23.7 m curve)
+#   65-72 mph (29-32 m/s): 0.78*v straight / 0.84*v curve (Issues #30/#31 measured 22.40 m low / 23.55 m mid / 23.99 m high @ 28.6 m/s;
+#                          removes +14-18% highway overgain on the fast 60 ms RL38 rack!)
 _CANFD_BOF_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 10.0, 15.0, 18.0, 21.5, 24.5, 29.0, 32.0)
-_CANFD_BOF_LOOKAHEAD_LO_M = (0.0, 2.4, 4.8, 6.7, 9.9, 16.0, 17.8, 19.6, 20.6, 25.52, 28.16)
-_CANFD_BOF_LOOKAHEAD_HI_M = (0.0, 2.4, 5.0, 7.1, 10.8, 17.8, 19.8, 21.8, 23.3, 27.84, 30.72)
-_CANFD_BOF_LOOKAHEAD_LO_T_S = 0.88
-_CANFD_BOF_LOOKAHEAD_HI_T_S = 0.96
+_CANFD_BOF_LOOKAHEAD_LO_M = (0.0, 2.4, 4.8, 6.7, 9.9, 16.0, 17.8, 19.6, 20.6, 22.62, 24.96)
+_CANFD_BOF_LOOKAHEAD_HI_M = (0.0, 2.4, 5.0, 7.1, 10.8, 17.8, 19.8, 21.8, 23.3, 24.36, 26.88)
+_CANFD_BOF_LOOKAHEAD_LO_T_S = 0.78
+_CANFD_BOF_LOOKAHEAD_HI_T_S = 0.84
 
 # Non-CD6 20 Hz smooth 3-point city/highway curvature breakpoints
 _STD_LOW_CURV_BP = (0.0007, 0.0005)
@@ -390,26 +391,27 @@ MODEL_CANFD_BOF_20HZ = FordPlatformModel(
   lookahead_lo_t_s=_CANFD_BOF_LOOKAHEAD_LO_T_S,
   lookahead_hi_t_s=_CANFD_BOF_LOOKAHEAD_HI_T_S,
   inv_entry_scale=0.44,
-  inv_entry_scale_hwy=0.36,
+  inv_entry_scale_hwy=0.24,
   inv_exit_scale=0.22,
-  inv_exit_scale_hwy=0.20,
+  inv_exit_scale_hwy=0.18,
   inv_deadtime_scale=0.42,
-  inv_deadtime_scale_hwy=0.34,
+  inv_deadtime_scale_hwy=0.22,
   inv_max_abs_kappa=0.00050,
-  inv_max_lat_accel=0.19,
+  inv_max_lat_accel=0.17,
   inv_deadzone_city=0.00012,
-  inv_deadzone_hwy=0.000050,
-  inv_lpf_city_s=0.115,
-  inv_lpf_hwy_s=0.115,
-  # Issues #13 & #22 PlantSysId (R^2=0.995, bestL=80ms, bestTau=60ms, residualLag=-96ms):
-  # keep straightaway lead subtle on the fast 60 ms RL38 rack so low-speed micro-adjustments stay calm.
-  straight_lead_tau_s=0.032,
-  straight_lead_tau_hwy_s=0.050,
-  straight_pole_city_s=0.095,
-  straight_pole_hwy_s=0.105,
-  straight_lead_max_abs=0.00015,
-  straight_lead_e2e_cap_s=0.028,
-  straight_lead_accel_cap=0.09,
+  inv_deadzone_hwy=0.000080,
+  inv_lpf_city_s=0.120,
+  inv_lpf_hwy_s=0.145,
+  # Issues #13, #22, #30, #31 & #32 PlantSysId (bestTau=60ms, residualLag=-66..-137ms):
+  # Disable derivative straightaway lead on the fast 60 ms RL38 rack below highway speed so 20 Hz
+  # vision/LC noise never amplifies into straightaway micro-adjustments (Issue #32).
+  straight_lead_tau_s=0.0,
+  straight_lead_tau_hwy_s=0.015,
+  straight_pole_city_s=0.11,
+  straight_pole_hwy_s=0.12,
+  straight_lead_max_abs=0.00012,
+  straight_lead_e2e_cap_s=0.0,
+  straight_lead_accel_cap=0.07,
 )
 
 MODEL_CANFD_MACHE_20HZ = FordPlatformModel(

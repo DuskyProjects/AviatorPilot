@@ -195,8 +195,9 @@ def _read_latest_autotune_history(storage: Path) -> dict[str, tuple[str, float]]
   return latest
 
 
-def _append_autotune_reset_history(storage: Path, entries: list[tuple[str, float, float]]) -> None:
-  """Record Cycle-13 auto-tune reset entries so Galaxy history clearly shows the fresh baseline."""
+def _append_autotune_reset_history(storage: Path, entries: list[tuple[str, float, float]], *,
+                                   reason: str = "cycle13_autotune_reset") -> None:
+  """Record auto-tune reset entries so Galaxy history clearly shows the fresh baseline."""
   if not entries:
     return
   try:
@@ -210,7 +211,7 @@ def _append_autotune_reset_history(storage: Path, entries: list[tuple[str, float
           "key": key,
           "old": round(float(old_val), 4),
           "new": round(float(new_val), 4),
-          "reason": "cycle13_autotune_reset",
+          "reason": reason,
           "source": "auto",
         }, separators=(",", ":")) + "\n")
   except OSError:
@@ -229,6 +230,7 @@ def enroll_aviator_defaults(params, storage, *, model_root: Path | None = None) 
     converge_marker = storage / "aviator-converge-v2-once" / f"{digest(str(namespace).encode())}.json"
     lc_aol_marker = storage / "aviator-lc-aol-defaults-once" / f"{digest(str(namespace).encode())}.json"
     c13_reset_marker = storage / "aviator-c13-autotune-reset-once" / f"{digest(str(namespace).encode())}.json"
+    c23_damp_reset_marker = storage / "aviator-c23-damp-reset-once" / f"{digest(str(namespace).encode())}.json"
     chronos_model_marker = storage / "aviator-default-model-chronos-once" / f"{digest(str(namespace).encode())}.json"
     already_enrolled = _marker_complete(marker, identity)
     changed = False
@@ -359,6 +361,29 @@ def enroll_aviator_defaults(params, storage, *, model_root: Path | None = None) 
       if reset_records:
         _append_autotune_reset_history(storage, reset_records)
       _write_complete_marker(storage, "aviator-c13-autotune-reset-once", namespace, identity)
+
+    if not _marker_complete(c23_damp_reset_marker, identity):
+      # One-time Cycle-23 reset of auto-learned FordHighSpeedDampening_ang (preserving explicit
+      # manual Galaxy edits) so devices pushed off-baseline by pre-Cycle-23 OLS attenuation or
+      # CAN-FD BOF highway overgain start fresh at 1.00x (Issues #30, #31, #32).
+      latest_hist = _read_latest_autotune_history(storage)
+      damp_key = "FordHighSpeedDampening_ang"
+      raw, readable = _read_optional(namespace / damp_key)
+      if readable and raw is not None:
+        try:
+          val = float(raw.decode("utf-8").strip())
+        except (UnicodeDecodeError, ValueError):
+          val = 1.0
+        if math.isfinite(val) and abs(val - 1.0) > 1e-6:
+          hist_entry = latest_hist.get(damp_key)
+          if hist_entry is None or hist_entry[0] != "manual":
+            proven_auto = hist_entry is not None and hist_entry[0] == "auto" and abs(hist_entry[1] - val) <= 0.02
+            in_auto_range = 0.74 <= val <= 1.06
+            if proven_auto or ((already_enrolled or bool(latest_hist)) and in_auto_range):
+              _write_param(namespace, damp_key, b"1.0")
+              _append_autotune_reset_history(storage, [(damp_key, val, 1.0)], reason="cycle23_hwy_damp_reset")
+              changed = True
+      _write_complete_marker(storage, "aviator-c23-damp-reset-once", namespace, identity)
 
     if not _marker_complete(chronos_model_marker, identity):
       try:

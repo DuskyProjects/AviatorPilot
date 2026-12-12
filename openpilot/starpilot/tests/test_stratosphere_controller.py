@@ -582,8 +582,8 @@ class TestStratosphereController(unittest.TestCase):
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 22.0), 0.04, places=6)
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 24.0), 0.0, places=6)
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_MUSTANG_MACH_E_MK1, 16.0), 0.0, places=6)
-    # Issue #13 PlantSysId v2 (+0.04 s measured subhwyDelayGapS on Lightning):
-    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_F_150_LIGHTNING_MK1, 16.0), 0.04, places=6)
+    # Issues #30/#31/#32: Lightning RL38 has negative subhwyDelayGapS (-55 ms), so delay boost is 0.0 s!
+    self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_F_150_LIGHTNING_MK1, 16.0), 0.0, places=6)
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.FORD_F_150_LIGHTNING_MK1, 16.0, 0.0020), 0.0, places=6)
     # Curvature fade: full boost on straights (<=0.5/km), midpoint at 1.0/km, 0.0 in loaded curves (>=1.5/km) & NaN fail-closed
     self.assertAlmostEqual(cd6_subhighway_delay_boost(CAR.LINCOLN_AVIATOR_MK2, 16.0, abs_curvature=0.0003), 0.08, places=6)
@@ -720,7 +720,8 @@ class TestStratosphereController(unittest.TestCase):
       peaks[name] = peak
     self.assertGreater(peaks["cd6"], peaks["c2"])
     self.assertGreater(peaks["c2"], peaks["bof"])
-    self.assertGreater(peaks["bof"], 0.000015)
+    # Issue #32: fast 60 ms Lightning RL38 rack disables sub-highway straightaway derivative lead (0.0)
+    self.assertEqual(peaks["bof"], 0.0)
     self.assertGreater(peaks["mache"], 0.000015)
 
     # 3. Generalized sub-highway delay boost registry preserves CD6 + returns 0.0 for uncalibrated models
@@ -833,11 +834,11 @@ class TestStratosphereController(unittest.TestCase):
     self.assertLess(ctrl.last_fopdt_ff, -0.00003)
     self.assertEqual(ctrl.fopdt_inverse.last_straight_lead, 0.0)
 
-    # 3. _damp_highway_curve_resistance: damps outward freeway curve resistance while centered (<= 6 cm)
-    #    and calms centered inward AC reinforcement (<= 12 cm -> 0.55x), releasing completely by >= 20 cm,
+    # 3. _damp_highway_curve_resistance: smooth C1 curve damping (55% inside +-4 cm -> 100% by 16 cm; Issues #30/#31)
+    #    and calms centered inward AC reinforcement (<= 6 cm -> 0.55x, releasing smoothly by 18 cm),
     #    while leaving suburban speeds and dead straights untouched.
-    self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 30.0, 0.03), -0.00006, places=6)
-    self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 30.0, 0.11), -0.00020, places=6)
+    self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 30.0, 0.03), -0.00009, places=6)
+    self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 30.0, 0.17), -0.00020, places=6)
     self.assertAlmostEqual(_damp_highway_curve_resistance(+0.00020, +0.0010, 30.0, 0.03), +0.00011, places=6)
     self.assertAlmostEqual(_damp_highway_curve_resistance(+0.00020, +0.0010, 30.0, 0.21), +0.00020, places=6)
     self.assertAlmostEqual(_damp_highway_curve_resistance(-0.00020, +0.0010, 18.0, 0.03), -0.00020, places=6)

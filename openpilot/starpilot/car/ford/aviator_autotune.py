@@ -159,7 +159,8 @@ FORD_LKAS_MAX_LAT_ACCEL_MPS2 = 2.0
 FORD_LKAS_MAX_CURV = 0.010         # 10.0 /km (~100 m radius, ~31 deg wheel on CD6)
 # Signal-quality & persistence gates so single-corner road camber or highway crown never chatter sliders.
 CURVE_MIN_CORRELATION = 0.80       # minimum cmd/meas cosine similarity on curves & lane changes
-STRAIGHT_MIN_CORRELATION = 0.72    # minimum AC (crown-removed) correlation on highway straights
+STRAIGHT_MIN_CORRELATION = 0.85    # minimum AC (crown-removed) correlation on highway straights (rejects noisy OLS attenuation; Issues #30/#31)
+STRAIGHT_UPWARD_MAX_RMS_RATIO = 0.96  # require true variance ratio < 0.96 before stepping highway straight factor UP
 STRAIGHT_DC_MIN_CORRELATION = 0.70 # minimum uncentered correlation for severe DC-only understeer recovery
 STRAIGHT_DC_SEVERE_UNDERSTEER = 0.65 # only recover severe DC understeer (<65%); ignore mild road-crown DC bias
 CONFIRM_FAST_DEV = 0.195           # >=19.5% curve gain error adapts on 1st window; 5-19.5% needs 2 consecutive windows
@@ -925,10 +926,13 @@ class AviatorAngleAutoTuner:
       bucket.reset(clear_streak=True)
       return
 
+    straight_rms_ratio: float | None = None
     if key == KEY_HIGH_DAMPENING:
       # On highway straightaways, separate constant road-crown / angleOffset DC bias from active
       # steering corrections and use unbiased AC OLS (cov_cm / var_c) rather than sqrt(var_m / var_c),
       # which divides by correlation r and falsely inflates noisy windows into apparent oversteer.
+      # For upward steps (apparent understeer), also verify sqrt(var_m / var_c) < 0.96 so OLS
+      # attenuation bias on noisy straights can never push FordHighSpeedDampening_ang UP into oscillation (Issues #30/#31).
       mean_c = bucket.sum_cmd_dt / dur
       mean_m = bucket.sum_meas_dt / dur
       mean_c2 = c2 / dur
@@ -941,6 +945,7 @@ class AviatorAngleAutoTuner:
         corr = cov_cm / math.sqrt(var_c * var_m)
         min_corr = STRAIGHT_MIN_CORRELATION
         gain_ratio = cov_cm / var_c
+        straight_rms_ratio = math.sqrt(var_m / var_c)
       else:
         # Pure-DC straightaway windows are dominated by road crown & angleOffsetDeg drift (+-0.12/km);
         # only allow recovery from severe understeer (< 65%, e.g. legacy 0.50x stranded devices)
@@ -1000,8 +1005,13 @@ class AviatorAngleAutoTuner:
     current = self._targets[key]
     desired = current / gain_ratio
     delta = LEARNING_RATE * (desired - current)
-    if key == KEY_HIGH_DAMPENING and delta > 0.0 and self._t < self._osc_up_block_until:
-      return
+    if key == KEY_HIGH_DAMPENING and delta > 0.0:
+      if self._t < self._osc_up_block_until:
+        return
+      if straight_rms_ratio is not None and straight_rms_ratio >= STRAIGHT_UPWARD_MAX_RMS_RATIO:
+        bucket.streak_dir = 0
+        bucket.streak_count = 0
+        return
     # Never let a stranded low FordHighSpeedDampening_ang (<0.75) cross-contaminate curve factors upward.
     if (key in (KEY_LOW_SPEED, KEY_HIGH_SPEED) and delta > 0.0
         and self._targets[KEY_HIGH_DAMPENING] < SPECS[KEY_HIGH_DAMPENING].auto_min - 1e-6):
