@@ -368,3 +368,123 @@ def feather_mild_lead_decel(target: float, a_prev: float, *, radar_state, mpc_so
   brake_onset_jerk = float(np.interp(urgency, (0.0, 0.5, 1.0), (0.45, 0.85, 1.60)))
   floor = start - brake_onset_jerk * dt
   return max(target, floor)
+
+
+def evaluate_experimental_radar_pullup(
+  *,
+  openpilot_longitudinal: bool,
+  radar_unavailable: bool,
+  radar_temp_unavail: bool,
+  mpc_solution_status: int,
+  mpc_source,
+  fcw: bool,
+  force_stop_blocked: bool,
+  reset_state: bool,
+  brake_pressed: bool,
+  gas_pressed: bool,
+  standstill: bool,
+  v_ego: float,
+  output_a_target_mpc: float,
+  output_should_stop_mpc: bool,
+  cruise_should_stop: bool,
+  output_a_target_e2e: float,
+  output_should_stop_e2e: bool,
+  lead_one,
+  lead_two,
+  launch_active: bool,
+) -> tuple[bool, bool]:
+  """Return (radar_queue_pullup, next_launch_active) for Experimental Mode radar queue/departure handoff.
+
+  1. Rolling pull-up (0.15..5.0 m/s, 4.8..12 m): smoothly closes behind stopped cars when E2E stops early.
+  2. Standstill departing-lead release & 0..3.5 m/s rollout latch (Issue #33 / Drive 3b Seg 48):
+     releases hesitant E2E standstill holds (output_a_target_e2e > -1.0) behind a confirmed in-lane
+     radar+vision lead pulling away (5.8..35 m, vLead >= 0.45 m/s, aLead >= -0.25, |yRel| < 1.1 m)
+     even after MPC switches from lead0 to cruise, while staying strictly vetoed by ForceStop, FCW,
+     hard E2E braking <= -1.0, closer leadTwo, off-lane leads, and close stopped leads (< 5.8 m).
+  """
+  if (reset_state or brake_pressed or gas_pressed or fcw or force_stop_blocked or
+      output_should_stop_mpc or cruise_should_stop or v_ego >= 3.5 or not output_should_stop_e2e):
+    launch_active = False
+
+  if (not openpilot_longitudinal or radar_unavailable or radar_temp_unavail or
+      mpc_solution_status != 0 or fcw or force_stop_blocked or
+      lead_one is None or not bool(getattr(lead_one, 'present', False)) or
+      not bool(getattr(lead_one, 'radar', False))):
+    return False, (launch_active if standstill else False)
+
+  try:
+    prob = float(lead_one.modelProb)
+    lead_d_f = float(lead_one.dRel)
+    lead_v_f = float(lead_one.vLead)
+    lead_a_f = float(lead_one.aLeadK)
+    lead_y_f = float(lead_one.yRel)
+  except (AttributeError, TypeError, ValueError):
+    return False, False
+
+  if not (math.isfinite(prob) and prob >= 0.5 and
+          math.isfinite(lead_d_f) and math.isfinite(lead_v_f) and math.isfinite(lead_y_f)):
+    return False, False
+
+  closer_lead_two = False
+  if lead_two is not None and bool(getattr(lead_two, 'present', False)):
+    try:
+      d2 = float(lead_two.dRel)
+      if math.isfinite(d2) and d2 < lead_d_f - 0.5:
+        closer_lead_two = True
+    except (AttributeError, TypeError, ValueError):
+      pass
+  if closer_lead_two or abs(lead_y_f) >= 1.3:
+    return False, (launch_active if standstill else False)
+
+  rolling_pullup_ok = (
+    not standstill and
+    0.15 <= v_ego < 5.0 and
+    4.8 < lead_d_f < 12.0 and
+    lead_v_f < 1.0 and
+    output_a_target_e2e > -1.8
+  )
+  departing_lead_ok = (
+    5.8 <= lead_d_f <= 35.0 and
+    lead_v_f >= 0.45 and
+    math.isfinite(lead_a_f) and lead_a_f >= -0.25 and
+    abs(lead_y_f) < 1.1 and
+    output_a_target_e2e > -1.0
+  )
+  standstill_depart_ok = (
+    standstill and
+    output_a_target_mpc >= 0.12 and
+    not output_should_stop_mpc and
+    not cruise_should_stop and
+    departing_lead_ok
+  )
+  launch_continue_ok = (
+    launch_active and
+    not standstill and
+    v_ego < 3.5 and
+    output_a_target_mpc >= 0.12 and
+    not output_should_stop_mpc and
+    not cruise_should_stop and
+    departing_lead_ok and
+    lead_v_f > v_ego + 0.35
+  )
+  slow_queue_crawl_ok = (
+    standstill and
+    output_a_target_mpc >= 0.12 and
+    not output_should_stop_mpc and
+    7.2 <= lead_d_f < 14.0 and
+    lead_v_f < 1.0 and
+    output_a_target_e2e > -0.35
+  )
+  depart_launch_req = standstill_depart_ok or launch_continue_ok
+  mpc_source_ok = (
+    mpc_source in (LongitudinalPlanSource.lead0, LongitudinalPlanSource.cruise)
+    if depart_launch_req else mpc_source == LongitudinalPlanSource.lead0
+  )
+  pullup = bool(mpc_source_ok and (rolling_pullup_ok or slow_queue_crawl_ok or depart_launch_req))
+  if pullup and standstill_depart_ok:
+    next_launch = True
+  elif pullup and launch_continue_ok:
+    next_launch = True
+  else:
+    next_launch = False if not standstill else launch_active
+  return pullup, next_launch

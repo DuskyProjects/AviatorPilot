@@ -702,9 +702,10 @@ class FordBluePilotController(BluePilotLateral):
           write_ford_slippery_mode(slippery, now_ns)
         self._slippery_mode_sent = slippery
         self._slippery_mode_sent_ns = now_ns
-    # Active Nexteer 0x07E pinion checksum guard (CD6 MM531A only, matching Panda ford_bp_100hz):
+    # Active Nexteer 0x07E pinion checksum guard (Lincoln Aviator MK2 MM531A only, matching Panda ford_bp_pinion_cs):
     # fall back cleanly to yaw curvature after >=3 consecutive bad checksum frames while pinion mode is active.
-    if self._is_cd6 and self.inputs.bp_pinion_curvature_enabled and not bool(getattr(CS, "pinion_checksum_valid", True)):
+    if (self.CP.carFingerprint == CAR.LINCOLN_AVIATOR_MK2 and
+        self.inputs.bp_pinion_curvature_enabled and not bool(getattr(CS, "pinion_checksum_valid", True))):
       self._bad_pinion_cs_count = min(self._bad_pinion_cs_count + 1, 10)
     else:
       self._bad_pinion_cs_count = 0

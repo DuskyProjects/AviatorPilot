@@ -146,6 +146,68 @@ class TestCreepCompensation(unittest.TestCase):
       self.assertEqual(parser.vl['ACCDATA']['AccBrkPrchg_B_Rq'], 1)
       self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 1)
 
+  def test_mach_e_releases_hydraulic_brakes_on_standstill_launch_and_downhill(self):
+    """Issue #33 regression: Mach-E guarded_brake_hold must never clamp hydraulic brakes at standstill
+    when longitudinal control transitions from stopping to launch (including slight downhill pitch)."""
+    candidate = CAR.FORD_MUSTANG_MACH_E_MK1
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x5A] = 8
+    fingerprint[2].update({0x3D6: 8, 0x186: 8})
+    cp = CarInterface.get_params(candidate, fingerprint, [], True, False, False)
+    state = CarState(cp)
+    state.update(state.get_can_parsers(cp))
+    controller = CarController(DBC[candidate], cp)
+    parser = CANParser(DBC[candidate][Bus.pt], [('ACCDATA', 50)], controller.CAN.main)
+    controller.brake_release_inputs = SimpleNamespace(clear_road=lambda *_: False)
+    from opendbc.bluepilot_lateral.hosts.starpilot.lateral import FrameInputs
+    controller.bluepilot_inputs = SimpleNamespace(
+      update=lambda: FrameInputs(), radar_valid=True, lead_one=(9.0, 2.0, 2.0), lead_two=None,
+    )
+
+    # 1. Mild standstill launch on slight downhill (pitch -0.025 rad -> accel_pitch_compensated <= 0.3):
+    #    must release AccBrkPrchg_B_Rq and AccBrkDecel_B_Rq immediately!
+    controller.frame = 0
+    controller.brake_request = True
+    controller.precharge_request = True
+    controller.accel = 0.0
+    command = structs.CarControl(longActive=True, orientationNED=[0., -0.025, 0.])
+    command.actuators.accel = 0.25
+    command.actuators.longControlState = 'pid'
+    state.out = structs.CarState(canValid=True, vEgo=0., vEgoRaw=0., standstill=True).as_reader()
+    _, messages = controller.update(command.as_reader(), state, 20_000_000)
+    parser.update([(20_000_000, [msg for msg in messages if msg[0] == 0x186])])
+    self.assertEqual(parser.vl['ACCDATA']['AccBrkPrchg_B_Rq'], 0)
+    self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 0)
+
+    # 2. Breakaway launch from prior -0.60 brake hold (apply_brake_rate_limit keeps accel=0.05 while
+    #    apply_ford_standstill_breakaway_gas lifts gas >= 0.45): must release hydraulic brakes on tick 1!
+    controller.frame = 2
+    controller.brake_request = True
+    controller.precharge_request = True
+    controller.accel = -0.60
+    command.actuators.accel = 0.40
+    _, messages = controller.update(command.as_reader(), state, 40_000_000)
+    parser.update([(40_000_000, [msg for msg in messages if msg[0] == 0x186])])
+    self.assertEqual(parser.vl['ACCDATA']['AccBrkPrchg_B_Rq'], 0)
+    self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 0)
+
+    # 3. Safety gates: stock FCW / driver brake / invalid CAN still keep hydraulic brakes held at standstill!
+    for blocked in ('stock_fcw', 'driver_brake', 'invalid_can'):
+      with self.subTest(blocked=blocked):
+        controller.frame = 4
+        controller.brake_request = True
+        controller.precharge_request = True
+        controller.accel = 0.0
+        command.actuators.accel = 0.25
+        state.out = structs.CarState(
+          canValid=blocked != 'invalid_can', vEgo=0., vEgoRaw=0., standstill=True,
+          stockFcw=blocked == 'stock_fcw', brakePressed=blocked == 'driver_brake',
+        ).as_reader()
+        _, messages = controller.update(command.as_reader(), state, 60_000_000)
+        parser.update([(60_000_000, [msg for msg in messages if msg[0] == 0x186])])
+        self.assertEqual(parser.vl['ACCDATA']['AccBrkPrchg_B_Rq'], 1)
+        self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 1)
+
 
 if __name__ == '__main__':
   unittest.main()

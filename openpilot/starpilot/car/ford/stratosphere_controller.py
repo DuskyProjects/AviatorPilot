@@ -898,6 +898,7 @@ class StratosphereController:
     self.sim_curvature_last = 0.0
     self.angle_human_turn_active = False
     self._human_turn_release_hold = False
+    self._human_turn_release_wait_s = 0.0
     self._fast_manual_turn_s = 0.0
     self.stall_blip_hold_s = 0.0
     self.stall_blip_frames_left = 0
@@ -1015,6 +1016,7 @@ class StratosphereController:
       self.shared.precision_type = 1
       self.angle_human_turn_active = False
       self._human_turn_release_hold = False
+      self._human_turn_release_wait_s = 0.0
       self._fast_manual_turn_s = 0.0
       self.shared.human_turn_detector.reset()
       self.stall_blip_hold_s = 0.0
@@ -1052,9 +1054,24 @@ class StratosphereController:
     fast_manual_turn = self._fast_manual_turn_s >= 0.15
     if human_turn_raw or fast_manual_turn:
       self._human_turn_release_hold = True
+      self._human_turn_release_wait_s = 0.0
     elif self._human_turn_release_hold:
-      if not CS.out.steeringPressed and abs(float(CS.out.steeringTorque)) < 0.8 and abs(ang_deg) < 45.0:
+      hands_free = not CS.out.steeringPressed and abs(float(CS.out.steeringTorque)) < 0.8
+      # Wait until BOTH wheel angle (< 20 deg) and lagged yaw curvature have actually unwound
+      # out of the manual turn before re-engaging PSCM (Issue #34); keep a 1.5 s hands-free
+      # timeout below 45 deg so intentionally releasing hands on a steady sweeping curve resumes.
+      unwound = (
+        abs(ang_deg) < 20.0
+        and (v_ego <= 9.0 or abs(current_curvature) < 0.0035
+             or abs(desired_curvature - current_curvature) <= CarControllerParams.CURVATURE_ERROR)
+      )
+      if hands_free and abs(ang_deg) < 45.0:
+        self._human_turn_release_wait_s += self._steer_dt
+      else:
+        self._human_turn_release_wait_s = 0.0
+      if hands_free and (unwound or self._human_turn_release_wait_s >= 1.5):
         self._human_turn_release_hold = False
+        self._human_turn_release_wait_s = 0.0
         if self._is_nexteer_eps:
           self.recovery_ramp_frames_left = self._recovery_ramp_frames
     human_turn = bool(human_turn_raw or fast_manual_turn or self._human_turn_release_hold)
@@ -1207,6 +1224,10 @@ class StratosphereController:
     self.last_fopdt_ff = self.fopdt_inverse.last_total_ff
 
     # 6. Native curvature error envelope & Panda pinion/yaw bounds (mirrors ford.h exactly: v_ego > 9 m/s)
+    #    Keep `kappa_cmd` strictly inside the Panda shadow curvature envelope (0x3CA), while allowing
+    #    the angle actuator (`kappa_act` -> 0x3D6/0x3D3 path_angle) to unwind smoothly toward 0.0
+    #    whenever desired curvature is straightening out of a sharper measured turn (Issue #34:
+    #    prevents lagged yaw-curvature clamping from forcing path_angle back into the completed turn).
     pre_clip = kappa_ff
     kappa_cmd = kappa_ff
     if v_ego > 9.0:
@@ -1219,7 +1240,13 @@ class StratosphereController:
       n_low, n_high = self.native_curvature_bounds
       kappa_cmd = _clip(kappa_cmd, n_low, n_high)
     self.shared.bp_curvature_deviation_limited = bool(abs(kappa_cmd - pre_clip) > 1e-9)
-    if self.shared.bp_curvature_deviation_limited:
+    unwinding_clamped = (
+      self.shared.bp_curvature_deviation_limited
+      and kappa_cmd * current_curvature > 0.0
+      and (kappa_ff - kappa_cmd) * current_curvature < 0.0
+    )
+    kappa_act = _clip(kappa_ff, min(0.0, kappa_cmd), max(0.0, kappa_cmd)) if unwinding_clamped else kappa_cmd
+    if self.shared.bp_curvature_deviation_limited and not unwinding_clamped:
       self.fopdt_inverse.clamp_state(kappa_cmd)
 
     # 7. Nexteer T3T6/CD6 EPS health & thermal/voltage derate detection
@@ -1266,7 +1293,7 @@ class StratosphereController:
     # 9. Exact C2-Smooth Pure-Pursuit Lookahead Integral Inverse: c1 = sign(u) * Phi(|u|)
     #    Evaluating lookahead_m() directly at |kappa_total| eliminates BOTH the old 200 ms filter
     #    phase lag and the multiplicative product-rule mid-curve gain cliff (d(c1)/du == M_marg(|u|)).
-    kappa_total = kappa_cmd + smith_trim
+    kappa_total = kappa_act + smith_trim
     self._look_kappa_filt = abs(kappa_total)
     lookahead_m, low_g, mid_g, high_g = self.platform.lookahead_m(
       v_ego, self._look_kappa_filt,

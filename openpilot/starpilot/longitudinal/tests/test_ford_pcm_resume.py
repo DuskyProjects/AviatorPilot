@@ -74,6 +74,59 @@ class TestFordPcmResumeGuard(unittest.TestCase):
     ctx = inputs._vehicle_context(True)
     self.assertEqual(ctx.leads, (stopped_lead,))
 
+  def test_issue33_experimental_standstill_releases_on_brisk_departing_radar_lead(self):
+    """Issue #33 regression: when Chronos E2E hesitates at standstill (shouldStop=True, a_e2e=-0.6)
+    behind a briskly departing radar+vision lead (even > 4 m/s, > 14 m, mpc.source=cruise, and during
+    0->3 m/s rollout), evaluate_experimental_radar_pullup releases standstill cleanly while staying
+    stopped on hard E2E stops (<= -1.0), close stopped leads, ForceStop holds, or off-lane leads."""
+    from openpilot.cereal import log
+    from openpilot.starpilot.longitudinal.lead_coast import evaluate_experimental_radar_pullup
+
+    src = log.LongitudinalPlan.LongitudinalPlanSource
+
+    def eval_case(*, standstill=True, v_ego=0.0, d_rel=18.0, v_lead=6.0, a_lead=0.5, y_rel=0.0,
+                  e2e_a=-0.6, e2e_stop=True, mpc_a=0.8, mpc_source=src.cruise, launch_active=False,
+                  force_stop=False, lead_two=None):
+      lead_one = SimpleNamespace(present=True, radar=True, modelProb=0.95, dRel=d_rel,
+                                 vLead=v_lead, aLeadK=a_lead, yRel=y_rel)
+      return evaluate_experimental_radar_pullup(
+        openpilot_longitudinal=True, radar_unavailable=False, radar_temp_unavail=False,
+        mpc_solution_status=0, mpc_source=mpc_source, fcw=False, force_stop_blocked=force_stop,
+        reset_state=False, brake_pressed=False, gas_pressed=False, standstill=standstill, v_ego=v_ego,
+        output_a_target_mpc=mpc_a, output_should_stop_mpc=False, cruise_should_stop=False,
+        output_a_target_e2e=e2e_a, output_should_stop_e2e=e2e_stop,
+        lead_one=lead_one, lead_two=lead_two, launch_active=launch_active,
+      )
+
+    # 1. Briskly departing lead (18 m, 6 m/s, mpc.source=cruise) while E2E holds -0.6 / shouldStop=True -> releases!
+    pullup, latched = eval_case(standstill=True, v_ego=0.0, d_rel=18.0, v_lead=6.0, mpc_source=src.cruise)
+    self.assertTrue(pullup)
+    self.assertTrue(latched)
+
+    # 2. Next tick: rolling out at 0.8 m/s while E2E still hesitates -> keeps launching cleanly!
+    pullup_roll, latched_roll = eval_case(standstill=False, v_ego=0.8, d_rel=20.0, v_lead=7.0,
+                                          mpc_source=src.cruise, launch_active=latched)
+    self.assertTrue(pullup_roll)
+    self.assertTrue(latched_roll)
+
+    # 3. Duplicate leadTwo at identical dRel (jitter <= 0.5 m) does not falsely block departure!
+    dup_l2 = SimpleNamespace(present=True, dRel=17.9)
+    pullup_dup, _ = eval_case(standstill=True, d_rel=18.0, v_lead=6.0, lead_two=dup_l2)
+    self.assertTrue(pullup_dup)
+
+    # 4. Distinct closer cut-in leadTwo DOES veto!
+    cutin_l2 = SimpleNamespace(present=True, dRel=10.0)
+    pullup_cutin, _ = eval_case(standstill=True, d_rel=18.0, v_lead=6.0, lead_two=cutin_l2)
+    self.assertFalse(pullup_cutin)
+
+    # 5. Hard E2E stop (<= -1.0), ForceStop, off-lane turning lead (|yRel| >= 1.1 m), and close stopped lead veto!
+    self.assertFalse(eval_case(e2e_a=-1.2)[0])
+    self.assertFalse(eval_case(force_stop=True)[0])
+    self.assertFalse(eval_case(d_rel=12.0, v_lead=4.0, y_rel=1.4)[0])
+    self.assertFalse(eval_case(d_rel=4.8, v_lead=0.0, a_lead=0.0, mpc_source=src.lead0)[0])
+    # Rolling without prior standstill latch (approaching intersection at 2 m/s behind departing car) never arms!
+    self.assertFalse(eval_case(standstill=False, v_ego=2.0, d_rel=18.0, v_lead=6.0, launch_active=False)[0])
+
 
 if __name__ == '__main__':
   unittest.main()

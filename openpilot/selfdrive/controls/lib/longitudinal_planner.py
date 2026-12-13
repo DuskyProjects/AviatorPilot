@@ -49,7 +49,8 @@ from openpilot.starpilot.longitudinal.highlander_cruise import owner_for as high
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
 from openpilot.starpilot.longitudinal.lead_behavior import adjust as adjust_lead_behavior
 from openpilot.starpilot.longitudinal.lead_coast import (
-  CloseStoppedLeadGuard, feather_mild_lead_decel, personality_stopped_gap_trim_m, smooth_decel_jerk_override,
+  CloseStoppedLeadGuard, evaluate_experimental_radar_pullup, feather_mild_lead_decel,
+  personality_stopped_gap_trim_m, smooth_decel_jerk_override,
 )
 from openpilot.starpilot.longitudinal.hkg_vision_stop import owner_for as vision_stop_owner
 from openpilot.starpilot.car.ford.stopped_lead import owner_for as ford_stop_owner
@@ -174,6 +175,7 @@ class LongitudinalPlanner:
     self._was_curve_slowdown_active = False
     self._was_gas_pressed = False
     self._curve_override_clear_s = 0.0
+    self._lead_depart_launch_active = False
     self.personality_accel_boost = PersonalityAccelBoost(dt)
     self.personality_boost_scale = 1.0
     self.encouragement = Encouragement()
@@ -852,60 +854,33 @@ class LongitudinalPlanner:
                                               self.force_stop_plan.model_approach_age_s, self.dt)
         candidates.append((stop_target, LongitudinalPlanSource.cruise, False))
     if sm['selfdriveState'].experimentalMode:
-      # Universal radar queue pull-up: when slowly closing right behind a vision+radar confirmed
-      # in-lane stopped car (4.8-12 m), vision-only E2E frequently hits shouldStop at 6-10 m back while
-      # radar MPC brings the car cleanly to ~3.8-4.4 m. Let radar lead0 own the gentle pull-up while
-      # preserving hard E2E emergency braking (<= -1.8 m/s^2), ForceStop authority, closer leadTwo,
-      # and full E2E authority once <= 4.8 m.
       radar_state = sm['radarState']
       radar_reader = radar_state.as_reader() if hasattr(radar_state, 'as_reader') else radar_state
       lead_one = radar_reader.leadOne
       lead_two = radar_reader.leadTwo
       radar_errors = getattr(radar_reader, 'radarErrors', None)
       radar_temp_unavail = bool(getattr(radar_errors, 'radarUnavailableTemporary', False)) if radar_errors is not None else False
-      closer_lead_two = bool(
-        lead_two.present and math.isfinite(float(lead_two.dRel)) and
-        math.isfinite(float(lead_one.dRel)) and float(lead_two.dRel) < float(lead_one.dRel)
-      )
-      # Rolling pull-up (0.15..5.0 m/s, 4.8..12 m) keeps the car closing smoothly down to ~4 m
-      # instead of stopping 8-9 m back when E2E hits shouldStop early; standstill queue-crawl release
-      # (Drive 3b Seg 48) also unlocks standstill only once a wide gap opens (>= 5.8 m with lead moving
-      # forward >= 0.45 m/s, or >= 7.2 m while E2E is mild > -0.35 and MPC itself commands >= 0.12 m/s^2),
-      # preserving Route 38 Seg 3 standstill hold at 4.8-5.5 m (zero ABS brake pumping).
-      lead_d_f = float(lead_one.dRel) if (lead_one.present and math.isfinite(float(lead_one.dRel))) else float('nan')
-      lead_v_f = float(lead_one.vLead) if (lead_one.present and math.isfinite(float(lead_one.vLead))) else float('nan')
-      rolling_pullup_ok = (
-        not cs.standstill and
-        0.15 <= v_ego < 5.0 and
-        4.8 < lead_d_f < 12.0 and
-        lead_v_f < 1.0 and
-        output_a_target_e2e > -1.8
-      )
-      standstill_queue_crawl_ok = (
-        cs.standstill and
-        output_a_target_mpc >= 0.12 and
-        not output_should_stop_mpc and
-        (
-          (5.8 <= lead_d_f < 14.0 and 0.45 <= lead_v_f < 4.0 and output_a_target_e2e > -0.5) or
-          (7.2 <= lead_d_f < 14.0 and lead_v_f < 1.0 and output_a_target_e2e > -0.35)
-        )
-      )
-      radar_queue_pullup = (
-        self.CP.openpilotLongitudinalControl and
-        not getattr(self.CP, 'radarUnavailable', False) and
-        not radar_temp_unavail and
-        self.mpc.solution_status == 0 and
-        self.mpc.source == LongitudinalPlanSource.lead0 and
-        not self.fcw and
-        not self.force_stop_plan.manual_hold and
-        not self.force_stop_plan.forcing and
-        not self.force_stop_plan.should_stop and
-        lead_one.present and lead_one.radar and
-        math.isfinite(float(lead_one.modelProb)) and float(lead_one.modelProb) >= 0.5 and
-        math.isfinite(lead_d_f) and math.isfinite(lead_v_f) and math.isfinite(float(lead_one.yRel)) and
-        not closer_lead_two and
-        abs(float(lead_one.yRel)) < 1.3 and
-        (rolling_pullup_ok or standstill_queue_crawl_ok)
+      radar_queue_pullup, self._lead_depart_launch_active = evaluate_experimental_radar_pullup(
+        openpilot_longitudinal=bool(self.CP.openpilotLongitudinalControl),
+        radar_unavailable=bool(getattr(self.CP, 'radarUnavailable', False)),
+        radar_temp_unavail=radar_temp_unavail,
+        mpc_solution_status=self.mpc.solution_status,
+        mpc_source=self.mpc.source,
+        fcw=bool(self.fcw),
+        force_stop_blocked=bool(self.force_stop_plan.manual_hold or self.force_stop_plan.forcing or self.force_stop_plan.should_stop),
+        reset_state=bool(reset_state),
+        brake_pressed=bool(cs.brakePressed),
+        gas_pressed=bool(cs.gasPressed),
+        standstill=bool(cs.standstill),
+        v_ego=float(v_ego),
+        output_a_target_mpc=float(output_a_target_mpc),
+        output_should_stop_mpc=bool(output_should_stop_mpc),
+        cruise_should_stop=bool(cruise_should_stop),
+        output_a_target_e2e=float(output_a_target_e2e),
+        output_should_stop_e2e=bool(output_should_stop_e2e),
+        lead_one=lead_one,
+        lead_two=lead_two,
+        launch_active=self._lead_depart_launch_active,
       )
       if not radar_queue_pullup:
         # Radar-confirmed moving-lead personality headway floor (Drive 39 Chronos fix):
@@ -985,6 +960,9 @@ class LongitudinalPlanner:
                 slew_max = max(a_prev, output_a_target_e2e) + 1.4 * self.dt
                 e2e_candidate_accel = min(target_lifted, slew_max)
         candidates.append((e2e_candidate_accel, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+
+    else:
+      self._lead_depart_launch_active = False
 
     mpc_source = self.mpc.source
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])

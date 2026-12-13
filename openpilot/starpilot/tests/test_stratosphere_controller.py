@@ -1262,6 +1262,79 @@ class TestStratosphereController(unittest.TestCase):
     self.assertGreater(res.path_angle, 0.175)
     self.assertEqual(res.ramp_type, 2)  # CAN-FD always uses proven ramp_type=2 (Fast), never CD6 ramp_type=3
 
+  def test_issue34_mache_post_left_turn_never_pulls_left_on_release_or_unwind(self):
+    """Issue #34 regression: releasing the wheel after a manual left turn on Mach-E must hold Mode 0
+    until the wheel & yaw curvature unwind (< 20 deg), and unwinding desired=0.0 must never be clamped
+    back into a hard-left path_angle while keeping 0x3CA shadow curvature strictly Panda-safe."""
+    cur_k = [-0.014]
+    ctrl = _make_ctrl(CAR.FORD_MUSTANG_MACH_E_MK1, pinion=False, measured_fn=lambda _cs: cur_k[0])
+    ctrl.autotuner = None
+    v_ego = 12.0
+    cc = structs.CarControl.new_message(enabled=True, latActive=True)
+    cc.actuators.curvature = 0.0  # road is straight ahead after the left turn!
+
+    # 1. Driver makes a manual left turn (+120 deg with left blinker for 0.25 s @ 20 Hz) -> Mode 0 active
+    for _ in range(5):
+      cs_turn = SimpleNamespace(
+        out=structs.CarState.new_message(
+          vEgo=v_ego, vEgoRaw=v_ego, yawRate=0.014 * v_ego, steeringAngleDeg=120.0,
+          steeringTorque=2.0, steeringPressed=True, leftBlinker=True, canValid=True,
+        ).as_reader(),
+        eps_current_amps=8.0, eps_module_stat=2, eps_voltage_v=14.7, la_act_deny=False,
+        lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=1, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+      )
+      res = ctrl.update_angle_strategy(cc.as_reader(), cs_turn, cc.as_reader().actuators)
+    self.assertTrue(ctrl.angle_human_turn_active)
+    self.assertEqual(res.path_angle, 0.0)
+
+    # 2. Driver relaxes grip at +38 deg while yaw curvature is still -0.014 /m (still turning left!):
+    #    MUST remain in Mode 0 (path_angle == 0.0) instead of re-engaging early and pulling left!
+    cs_early_rel = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=v_ego, vEgoRaw=v_ego, yawRate=0.014 * v_ego, steeringAngleDeg=38.0,
+        steeringTorque=0.1, steeringPressed=False, leftBlinker=False, canValid=True,
+      ).as_reader(),
+      eps_current_amps=5.0, eps_module_stat=2, eps_voltage_v=14.7, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=1, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    res_early = ctrl.update_angle_strategy(cc.as_reader(), cs_early_rel, cc.as_reader().actuators)
+    self.assertTrue(ctrl.angle_human_turn_active)
+    self.assertEqual(res_early.path_angle, 0.0)
+
+    # 3. Wheel straightens to +8 deg and yaw curvature decays to -0.002 /m -> cleanly resumes straight!
+    cur_k[0] = -0.002
+    cs_straight = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=v_ego, vEgoRaw=v_ego, yawRate=0.002 * v_ego, steeringAngleDeg=8.0,
+        steeringTorque=0.0, steeringPressed=False, leftBlinker=False, canValid=True,
+      ).as_reader(),
+      eps_current_amps=2.0, eps_module_stat=2, eps_voltage_v=14.7, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    res_straight = ctrl.update_angle_strategy(cc.as_reader(), cs_straight, cc.as_reader().actuators)
+    self.assertFalse(ctrl.angle_human_turn_active)
+    self.assertAlmostEqual(res_straight.path_angle, 0.0, delta=0.01)
+
+    # 4. Even without human_turn_release_hold (e.g. unsignaled <75 deg left turn), if measured yaw
+    #    curvature lags at -0.012 /m while desired_curvature == 0.0 at 14 m/s, path_angle MUST unwind
+    #    to 0.0 (never pull hard left!) while bp_kappa_cmd stays inside [-0.014, -0.010] for 0x3CA Panda!
+    cur_k2 = [-0.012]
+    ctrl2 = _make_ctrl(CAR.FORD_MUSTANG_MACH_E_MK1, pinion=False, measured_fn=lambda _cs: cur_k2[0])
+    ctrl2.autotuner = None
+    ctrl2.native_curvature_bounds = (-0.014, -0.010)
+    cs_lag = SimpleNamespace(
+      out=structs.CarState.new_message(
+        vEgo=14.0, vEgoRaw=14.0, yawRate=0.012 * 14.0, steeringAngleDeg=15.0,
+        steeringTorque=0.0, steeringPressed=False, canValid=True,
+      ).as_reader(),
+      eps_current_amps=4.0, eps_module_stat=2, eps_voltage_v=14.7, la_act_deny=False,
+      lat_ctl_telemetry_seen=True, lat_ctl_ste_stat=2, lat_ctl_lim_stat=0, chassis_drive_mode=0,
+    )
+    res_unwind = ctrl2.update_angle_strategy(cc.as_reader(), cs_lag, cc.as_reader().actuators)
+    self.assertAlmostEqual(res_unwind.path_angle, 0.0, delta=1e-6)
+    self.assertGreaterEqual(ctrl2.bp_kappa_cmd, -0.014)
+    self.assertLessEqual(ctrl2.bp_kappa_cmd, -0.010)
+
 
 if __name__ == "__main__":
   unittest.main()
