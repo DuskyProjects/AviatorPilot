@@ -208,6 +208,33 @@ class TestCreepCompensation(unittest.TestCase):
         self.assertEqual(parser.vl['ACCDATA']['AccBrkPrchg_B_Rq'], 1)
         self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 1)
 
+  def test_manual_turn_coast_preserved_over_standstill_breakaway(self):
+    from opendbc.bluepilot_lateral.hosts.starpilot.lateral import FrameInputs
+    candidate = CAR.FORD_F_150_MK14
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x5A] = 8
+    fingerprint[2].update({0x3D6: 8, 0x186: 8})
+    cp = CarInterface.get_params(candidate, fingerprint, [], True, False, False)
+    state = CarState(cp)
+    state.update(state.get_can_parsers(cp))
+    controller = CarController(DBC[candidate], cp)
+    parser = CANParser(DBC[candidate][Bus.pt], [('ACCDATA', 50)], controller.CAN.main)
+    controller.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), radar_valid=True, lead_one=None, lead_two=None)
+
+    command = structs.CarControl(longActive=True, latActive=True, orientationNED=[0., 0., 0.])
+    command.actuators.accel = 0.6
+    command.actuators.longControlState = 'pid'
+    state.out = structs.CarState(
+      canValid=True, vEgo=0., vEgoRaw=0., standstill=True,
+      steeringAngleDeg=45.0, steeringPressed=True, leftBlinker=True,
+    ).as_reader()
+    for step in range(8):
+      controller.frame = 2 * step
+      _, messages = controller.update(command.as_reader(), state, (step + 1) * 20_000_000)
+      parser.update([((step + 1) * 20_000_000, [msg for msg in messages if msg[0] == 0x186])])
+      self.assertLessEqual(parser.vl['ACCDATA']['AccPrpl_A_Rq'], 0.6)
+    self.assertLess(parser.vl['ACCDATA']['AccPrpl_A_Rq'], -4.0)
+
 
 if __name__ == '__main__':
   unittest.main()

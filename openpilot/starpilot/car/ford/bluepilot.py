@@ -106,6 +106,55 @@ def encode(value) -> bytes:
   return (b"1" if value else b"0") if isinstance(value, bool) else str(value).encode()
 
 
+RADAR_MAX_AGE_NS = 100_000_000  # Two periods of the 20 Hz radarState service
+
+
+def _extract_radar_leads(
+  sm, now_ns: int | None = None,
+) -> tuple[bool, tuple[float, float, float] | None, tuple[float, float, float] | None]:
+  """Read fresh, fault-free radarState leadOne/leadTwo tuples; fails closed when unavailable or stale."""
+  seen = getattr(sm, "seen", None)
+  alive = getattr(sm, "alive", None)
+  valid = getattr(sm, "valid", None)
+  log_mono = getattr(sm, "logMonoTime", None)
+  recv_time = getattr(sm, "recv_time", None)
+  if not (isinstance(seen, dict) and isinstance(alive, dict) and isinstance(valid, dict) and
+          isinstance(log_mono, dict) and isinstance(recv_time, dict)):
+    return False, None, None
+  if not (bool(seen.get("radarState", False)) and bool(alive.get("radarState", False)) and
+          bool(valid.get("radarState", False))):
+    return False, None, None
+  now = time.monotonic_ns() if now_ns is None else int(now_ns)
+  raw_msg_ns = log_mono.get("radarState")
+  raw_recv_s = recv_time.get("radarState")
+  if raw_msg_ns is None or raw_recv_s is None:
+    return False, None, None
+  try:
+    msg_ns = int(raw_msg_ns)
+    recv_s = float(raw_recv_s)
+  except (TypeError, ValueError):
+    return False, None, None
+  if not math.isfinite(recv_s) or recv_s <= 0.0:
+    return False, None, None
+  recv_ns = int(recv_s * 1e9)
+  if not (0 < msg_ns <= now and now - msg_ns <= RADAR_MAX_AGE_NS):
+    return False, None, None
+  if not (0 < recv_ns <= now and now - recv_ns <= RADAR_MAX_AGE_NS):
+    return False, None, None
+  rs = sm["radarState"]
+  errors = getattr(rs, "radarErrors", None)
+  if errors is not None and (
+    getattr(errors, "canError", False) or getattr(errors, "radarFault", False) or
+    getattr(errors, "wrongConfig", False) or getattr(errors, "radarUnavailableTemporary", False)
+  ):
+    return False, None, None
+  lead = getattr(rs, "leadOne", None)
+  lead_one = (float(lead.dRel), float(lead.vRel), float(lead.vLead)) if (lead is not None and lead.present) else None
+  lead2 = getattr(rs, "leadTwo", None)
+  lead_two = (float(lead2.dRel), float(lead2.vRel), float(lead2.vLead)) if (lead2 is not None and lead2.present) else None
+  return True, lead_one, lead_two
+
+
 AVIATOR_HISTORY_FILENAME = "aviator-autotune-history.jsonl"
 AVIATOR_HISTORY_MAX_BYTES = 64 * 1024
 AVIATOR_HISTORY_KEEP_LINES = 200
@@ -406,24 +455,7 @@ class BluePilotInputs:
     self.frames += 1
 
     updated = getattr(self.sm, "updated", None)
-    radar_seen = bool(self.sm.seen.get("radarState", False))
-    radar_alive = bool(self.sm.alive.get("radarState", True)) if hasattr(self.sm, "alive") else True
-    radar_valid_map = bool(self.sm.valid.get("radarState", True)) if hasattr(self.sm, "valid") else True
-    rs = self.sm["radarState"] if radar_seen else None
-    errors = getattr(rs, "radarErrors", None) if rs is not None else None
-    radar_fault = bool(errors is not None and (
-      getattr(errors, "canError", False) or getattr(errors, "radarFault", False) or
-      getattr(errors, "wrongConfig", False) or getattr(errors, "radarUnavailableTemporary", False)
-    ))
-    self.radar_valid = bool(radar_seen and radar_alive and radar_valid_map and not radar_fault)
-    if not self.radar_valid or rs is None:
-      self.lead_one = None
-      self.lead_two = None
-    elif updated is None or updated.get("radarState", False):
-      lead = getattr(rs, "leadOne", None)
-      self.lead_one = (float(lead.dRel), float(lead.vRel), float(lead.vLead)) if (lead is not None and lead.present) else None
-      lead2 = getattr(rs, "leadTwo", None)
-      self.lead_two = (float(lead2.dRel), float(lead2.vRel), float(lead2.vLead)) if (lead2 is not None and lead2.present) else None
+    self.radar_valid, self.lead_one, self.lead_two = _extract_radar_leads(self.sm)
     inputs_updated = True if updated is None else bool(
       updated["modelV2"] or updated["vehicleParameters"] or updated["lateralDelay"]
     )
