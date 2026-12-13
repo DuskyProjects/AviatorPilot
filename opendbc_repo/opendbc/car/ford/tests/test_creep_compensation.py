@@ -235,6 +235,17 @@ class TestCreepCompensation(unittest.TestCase):
       self.assertLessEqual(parser.vl['ACCDATA']['AccPrpl_A_Rq'], 0.6)
     self.assertLess(parser.vl['ACCDATA']['AccPrpl_A_Rq'], -4.0)
 
+    # Non-finite vLead inside 3.5..8 m must fail closed and withhold standstill breakaway.
+    controller.manual_turn_coast_guard.reset()
+    controller.bluepilot_inputs = SimpleNamespace(
+      update=lambda: FrameInputs(), radar_valid=True, lead_one=(5.0, 0.0, float('nan')), lead_two=None,
+    )
+    state.out = structs.CarState(canValid=True, vEgo=0., vEgoRaw=0., standstill=True).as_reader()
+    controller.frame = 16
+    _, messages = controller.update(command.as_reader(), state, 180_000_000)
+    parser.update([(180_000_000, [msg for msg in messages if msg[0] == 0x186])])
+    self.assertLess(parser.vl['ACCDATA']['AccPrpl_A_Rq'], 0.65)
+
 
 if __name__ == '__main__':
   unittest.main()

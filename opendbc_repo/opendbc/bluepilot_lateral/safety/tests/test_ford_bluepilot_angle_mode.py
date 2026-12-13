@@ -157,6 +157,16 @@ class TestFordBPAviator100HzC3ClothoidSafety(BPFordTestCase):
     self.assertTrue(self.tx(self.lat(True, 0.0, 0.0, 0.0, 0.0)))
     self.assertTrue(self.tx(self.lat(True, 0.02, 0.0, 0.0, 0.0)))
     self.assertFalse(self.tx(self.lat(True, 0.07, 0.0, 0.0, 0.0)))
+    self.assertFalse(self.tx(self.lat(True, 0.06, 0.0, 0.0, 0.0)))
+    self.assertTrue(self.tx(self.lat(True, 0.04, 0.0, 0.0, 0.0)))
+
+  def test_100hz_rejected_path_angle_does_not_advance_history(self):
+    self.set_meas(0.0, 15.0)
+    self.tx(self.lka_bp_status_msg(True, 0.0))
+    self.assertTrue(self.tx(self.lat(True, 0.0, 0.0, 0.0, 0.0)))
+    self.assertFalse(self.tx(self.lat(True, 0.0, 0.20, 0.0, 0.0)))
+    self.assertFalse(self.tx(self.lat(True, 0.0, 0.195, 0.0, 0.0)))
+    self.assertTrue(self.tx(self.lat(True, 0.0, 0.005, 0.0, 0.0)))
 
 
 class TestFordBPExplorer100HzC3ClothoidSafety(TestFordBPAviator100HzC3ClothoidSafety):
