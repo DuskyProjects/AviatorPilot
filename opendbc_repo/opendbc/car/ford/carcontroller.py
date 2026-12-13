@@ -849,6 +849,19 @@ class CarController(CarControllerBase):
           not standstill_hold and not stopping and CS.out.standstill and accel > 0.15 and gas > 0.15
         )
         ev_mid_stop_hold = is_ev and stopping and self.brake_request
+        clear_road_release = (
+          self.brake_release_inputs is not None and
+          actuators.longControlState == LongCtrlState.pid and accel >= 0.02 and gas >= 0.02 and
+          len(CC.orientationNED) == 3 and accel_pitch_compensated >= 0.08 and
+          CS.out.vEgo >= 5. and not (CS.out.standstill or CS.out.cruiseState.standstill) and
+          CS.out.canValid and not (CS.out.canTimeout or CS.out.accFaulted or CS.out.brakePressed or CS.out.gasPressed) and
+          not (fcw_alert or CS.out.stockFcw or CS.out.stockAeb or CC.driverMonitoringEscalation) and
+          self.brake_release_inputs.clear_road(now_nanos, CS.out.vEgo)
+        )
+        guarded_brake_hold = (
+          self.brake_release_inputs is not None and self.brake_request and
+          not clear_road_release and accel_pitch_compensated <= 0.3
+        )
         if not CC.longActive:
           self.precharge_request = False
           self.brake_request = False
@@ -857,7 +870,11 @@ class CarController(CarControllerBase):
           # (real lead/stop/FCW braking <= -0.25 m/s^2 still engages hydraulic brakes immediately).
           self.precharge_request = False
           self.brake_request = False
-        elif downhill_launch_release or (not standstill_hold and not ev_mid_stop_hold and accel_pitch_compensated > release_thresh):
+        elif guarded_brake_hold:
+          self.precharge_request = True
+          self.brake_request = True
+        elif (downhill_launch_release or clear_road_release or
+              (not standstill_hold and not ev_mid_stop_hold and accel_pitch_compensated > release_thresh)):
           self.precharge_request = False
           self.brake_request = False
         else:

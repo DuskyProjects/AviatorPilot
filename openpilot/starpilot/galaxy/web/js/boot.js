@@ -1,7 +1,9 @@
 import { savedUpdateRestart } from "./update-restart.js"
 import { requestJson } from "./startup.js"
 import { bootScreenMode, dismissBootScreen, showBootScreen, showRestartScreen } from "./boot-screen.js"
+import { applyBrandDocument, brandPreference } from "./brand.js"
 
+applyBrandDocument()
 if (savedUpdateRestart()) showRestartScreen()
 let probe = null, sawOffline = false, opened = false
 function reloadWhenBack() {
@@ -18,7 +20,7 @@ function reloadWhenBack() {
 function failed(force = false) {
   reloadWhenBack()
   if (!force && bootScreenMode() !== "opening") return
-  showBootScreen("failed", "Galaxy could not finish opening. Check your connection and try again.", true)
+  showBootScreen("failed", `${brandPreference.current.appName} could not finish opening. Check your connection and try again.`, true)
 }
 const timer = setTimeout(failed, 10000)
 // Local pages use their local origin; public pages use the authenticated tunnel.
