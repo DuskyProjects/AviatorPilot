@@ -47,6 +47,13 @@ class TestFordPcmResumeGuard(unittest.TestCase):
       self.assertEqual(state, LongCtrlState.stopping)
 
     ctx_clear = LongitudinalContext(leads=(clear_lead, clear_lead))
+    cs_fcw = self._standstill_cs()
+    cs_fcw.stockFcw = True
+    for _ in range(20):
+      state = ext.transition(LongCtrlState.stopping, LongCtrlState.stopping, True, cs_fcw, 0.5, False,
+                             (-3.5, 2.0), context=ctx_clear)
+      self.assertEqual(state, LongCtrlState.stopping)
+
     for _ in range(11):
       state = ext.transition(LongCtrlState.stopping, LongCtrlState.stopping, True, cs, 0.5, False,
                              (-3.5, 2.0), context=ctx_clear)
