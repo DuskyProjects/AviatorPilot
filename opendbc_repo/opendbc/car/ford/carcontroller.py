@@ -715,9 +715,8 @@ class CarController(CarControllerBase):
           fcw=fcw_alert or CS.out.stockFcw or CS.out.stockAeb,
         )
 
-      accel_max = ACCEL_MAX_TAKEOFF if self.CP.carFingerprint in FORD_EV_CARS else CarControllerParams.ACCEL_MAX
-      accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, accel_max))
-      gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, accel_max))
+      accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, ACCEL_MAX_TAKEOFF))
+      gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, ACCEL_MAX_TAKEOFF))
       manual_turn_coast = False
       if CC.longActive:
         gas = self.rpm_shift_guard.update(
@@ -760,7 +759,7 @@ class CarController(CarControllerBase):
           long_active=bool(CC.longActive), stopping=stopping, standstill=bool(CS.out.standstill),
           brake_pressed=bool(CS.out.brakePressed), gas_pressed=bool(CS.out.gasPressed),
           fcw_active=bool(fcw_alert or CS.out.stockFcw or CS.out.stockAeb),
-          lead_one=lead_one, lead_two=lead_two, radar_valid=radar_valid, accel_max=accel_max,
+          lead_one=lead_one, lead_two=lead_two, radar_valid=radar_valid, accel_max=ACCEL_MAX_TAKEOFF,
         )
 
       else:
@@ -789,7 +788,8 @@ class CarController(CarControllerBase):
           self.bp_speed_allow = True
         elif v_mph < 24.0:
           self.bp_speed_allow = False
-        lead = getattr(self.bluepilot_inputs, "lead_one", None) if self.bluepilot_inputs is not None else None
+        lead = (getattr(self.bluepilot_inputs, "lead_one", None)
+                if self.bluepilot_inputs is not None and getattr(self.bluepilot_inputs, "radar_valid", False) else None)
         fcw_active = bool(fcw_alert or CS.out.stockFcw or CS.out.stockAeb)
         if (not CC.longActive or CS.out.gasPressed or CS.out.brakePressed or
             CS.out.leftBlinker or CS.out.rightBlinker or stopping or fcw_active):

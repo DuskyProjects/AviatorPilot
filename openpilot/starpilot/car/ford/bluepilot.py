@@ -409,12 +409,17 @@ class BluePilotInputs:
     radar_seen = bool(self.sm.seen.get("radarState", False))
     radar_alive = bool(self.sm.alive.get("radarState", True)) if hasattr(self.sm, "alive") else True
     radar_valid_map = bool(self.sm.valid.get("radarState", True)) if hasattr(self.sm, "valid") else True
-    self.radar_valid = bool(radar_seen and radar_alive and radar_valid_map)
-    if not self.radar_valid:
+    rs = self.sm["radarState"] if radar_seen else None
+    errors = getattr(rs, "radarErrors", None) if rs is not None else None
+    radar_fault = bool(errors is not None and (
+      getattr(errors, "canError", False) or getattr(errors, "radarFault", False) or
+      getattr(errors, "wrongConfig", False) or getattr(errors, "radarUnavailableTemporary", False)
+    ))
+    self.radar_valid = bool(radar_seen and radar_alive and radar_valid_map and not radar_fault)
+    if not self.radar_valid or rs is None:
       self.lead_one = None
       self.lead_two = None
     elif updated is None or updated.get("radarState", False):
-      rs = self.sm["radarState"]
       lead = getattr(rs, "leadOne", None)
       self.lead_one = (float(lead.dRel), float(lead.vRel), float(lead.vLead)) if (lead is not None and lead.present) else None
       lead2 = getattr(rs, "leadTwo", None)

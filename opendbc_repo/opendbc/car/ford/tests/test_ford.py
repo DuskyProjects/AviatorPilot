@@ -97,6 +97,10 @@ class TestFordFW(unittest.TestCase):
           assert matches == {CAR.FORD_EXPLORER_MK6, CAR.LINCOLN_AVIATOR_MK2}
           assert FW_QUERY_CONFIG.match_fw_to_car_fuzzy(build_fw_dict(CP.carFw), '5LM5J7XC0LGL00001', FW_VERSIONS) == {CAR.LINCOLN_AVIATOR_MK2}
           assert FW_QUERY_CONFIG.match_fw_to_car_fuzzy(build_fw_dict(CP.carFw), '1FM5K8GC0LGA00001', FW_VERSIONS) == {CAR.FORD_EXPLORER_MK6}
+        elif platform in (CAR.FORD_EXPEDITION_MK4, CAR.LINCOLN_NAVIGATOR_MK4) and len(matches) > 1:
+          assert matches == {CAR.FORD_EXPEDITION_MK4, CAR.LINCOLN_NAVIGATOR_MK4}
+          assert FW_QUERY_CONFIG.match_fw_to_car_fuzzy(build_fw_dict(CP.carFw), '5LMJJ2LT0NEL00001', FW_VERSIONS) == {CAR.LINCOLN_NAVIGATOR_MK4}
+          assert FW_QUERY_CONFIG.match_fw_to_car_fuzzy(build_fw_dict(CP.carFw), '1FMJU1JT0NEA00001', FW_VERSIONS) == {CAR.FORD_EXPEDITION_MK4}
         else:
           assert matches == {platform}
 
