@@ -166,7 +166,6 @@ def render_nightfall(view: HomeView, state: HomeState) -> None:
     return
 
   _eclipse()
-  _text(view, "StarPilot", FontRole.BRAND, 58, 84, 54, LILAC, width=250)
   _text(view, "AviatorPilot", FontRole.BRAND, 58, 84, 54, LILAC, width=360)
   # Native alert and update pills own the top row to the right of the wordmark.
   branch = "Stable" if state.branch in ("StarPilot", "stable") else state.branch
