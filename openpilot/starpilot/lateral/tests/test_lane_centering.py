@@ -2464,6 +2464,92 @@ class TestUniversalCurbGuard(unittest.TestCase):
     assert res is not None
     self.assertLess(res.correction, -0.00035)
 
+  def test_issue38_post_intersection_reacquire_ramp_and_suburban_overshoot_catch(self):
+    """Issue #38: post-intersection line re-acquisition settles gently without step-kick, preserves
+    boundary encroachment authority, and catches 36 mph rotational overshoot."""
+    settings = LaneCenteringSettings(enabled=True, e2e_authority=0.35, strength=1.5)
+    m_off = model(left=-1.92, right=1.48, prob=0.92, std=0.07)  # 3.40 m lane, +22 cm off-center
+    m_drop = model(left=-1.70, right=1.70, prob=0.08, std=0.80)
+
+    # Baseline without prior intersection dropout
+    ctrl_cold = LaneCenteringController()
+    cold_res = ctrl_cold.update(observation(
+      m_off, base_curvature=0.0, measured_curvature=0.0, speed_mps=16.0,
+      settings=settings, model_sample_id=1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+    ))
+
+    # Post-intersection 1.0 s dropout followed by lines reappearing +22 cm off-center
+    ctrl_int = LaneCenteringController()
+    for tick in range(10):
+      ctrl_int.update(observation(
+        model(left=-1.70, right=1.70, prob=0.92, std=0.07), base_curvature=0.0, measured_curvature=0.0,
+        speed_mps=16.0, settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    for tick in range(20):  # 1.0 s intersection line dropout
+      ctrl_int.update(observation(
+        m_drop, base_curvature=0.0, measured_curvature=0.0, speed_mps=16.0,
+        settings=settings, model_sample_id=20 + tick, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    reacq_1 = ctrl_int.update(observation(
+      m_off, base_curvature=0.0, measured_curvature=0.0, speed_mps=16.0,
+      settings=settings, model_sample_id=50, elapsed_seconds=0.05, lateral_delay_s=0.35,
+    ))
+    self.assertLess(abs(reacq_1.correction), abs(cold_res.correction) * 0.55)
+
+    # Boundary encroachment immediately after dropout releases re-acquire calming for full safety
+    m_enc = model(left=-2.45, right=0.95, prob=0.92, std=0.07)  # right tire encroaching (< 1.02 m)
+    reacq_enc = ctrl_int.update(observation(
+      m_enc, base_curvature=0.0, measured_curvature=0.0, speed_mps=16.0,
+      settings=settings, model_sample_id=51, elapsed_seconds=0.05, lateral_delay_s=0.35,
+    ))
+    self.assertGreater(abs(reacq_enc.correction), abs(reacq_1.correction) * 2.0)
+
+    # 36 mph (16.0 m/s) rotational overshoot catch: when already swinging back strongly toward center
+    # (measured=-0.0014 -> closing_accel_net ~ 0.25 m/s^2) and model reverses +0.0004 to catch overshoot,
+    # Lane Centering yields instead of piling onto the snap-back.
+    ctrl_no_catch = LaneCenteringController()
+    ctrl_catch = LaneCenteringController()
+    for tick in range(15):
+      ctrl_no_catch.update(observation(
+        m_off, base_curvature=0.0, measured_curvature=0.0, speed_mps=16.0,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+      ctrl_catch.update(observation(
+        m_off, base_curvature=+0.0004, measured_curvature=-0.0014, speed_mps=16.0,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    self.assertLess(abs(ctrl_catch._correction), abs(ctrl_no_catch._correction) * 0.65)
+
+  def test_issue37_poor_weather_noisy_highway_lines_calm_centered_jitter(self):
+    """Issue #37: noisy poor-weather highway lines calm centered jitter without hurting dry lines or encroachment."""
+    settings = LaneCenteringSettings(enabled=True, e2e_authority=0.35, strength=1.5)
+    m_dry = model(left=-1.90, right=1.70, prob=0.95, std=0.06)    # 3.60 m lane, +10 cm centered offset
+    m_wet = model(left=-1.90, right=1.70, prob=0.66, std=0.22)    # poor-weather noisy lines, same geometry
+
+    ctrl_dry = LaneCenteringController()
+    ctrl_wet = LaneCenteringController()
+    res_dry = res_wet = None
+    for tick in range(30):
+      res_dry = ctrl_dry.update(observation(
+        m_dry, base_curvature=0.0, measured_curvature=0.0, speed_mps=29.0,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+      res_wet = ctrl_wet.update(observation(
+        m_wet, base_curvature=0.0, measured_curvature=0.0, speed_mps=29.0,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    assert res_dry is not None and res_wet is not None
+    self.assertLess(abs(res_wet.correction), abs(res_dry.correction) * 0.78)
+
+    # Once encroaching a lane edge (R=1.08 m, restore_frac=1.0), noisy-line calm releases cleanly
+    m_wet_enc = model(left=-2.52, right=1.08, prob=0.72, std=0.18)
+    for tick in range(30, 50):
+      res_wet = ctrl_wet.update(observation(
+        m_wet_enc, base_curvature=0.0, measured_curvature=0.0, speed_mps=29.0,
+        settings=settings, model_sample_id=tick + 1, elapsed_seconds=0.05, lateral_delay_s=0.35,
+      ))
+    self.assertLess(res_wet.correction, -0.00045)
+
 
 class TestCenteredDamping(unittest.TestCase):
   def test_reinforcement_is_reduced_but_needed_correction_is_preserved(self):

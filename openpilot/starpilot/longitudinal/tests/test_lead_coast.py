@@ -208,7 +208,7 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     cc_ctrl.bp.update = lambda *a, **k: False
 
     # 35 mph (~15.6 m/s) suburban road, ~1.05 s headway (~16.4 m), TTC ~ 16 s
-    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), lead_one=(16.4, -1.0, 14.6))
+    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), radar_valid=True, lead_one=(16.4, -1.0, 14.6))
     cs = SimpleNamespace(
       out=structs.CarState.new_message(vEgo=15.6, vEgoRaw=15.6, canValid=True).as_reader(),
       buttons_stock_values=defaultdict(int),
@@ -227,11 +227,11 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     self.assertFalse(cc_ctrl.precharge_request)
     self.assertFalse(cc_ctrl.brake_request)
 
-    # 2. Stronger braking (-0.42 m/s^2) engages hydraulic precharge + brake cleanly
-    cc_ctrl.accel = -0.40
-    cc_ctrl.bp_accel_last = -0.40
+    # 2. Stronger braking (-0.52 m/s^2, past full -0.50 EV regen band) engages hydraulic precharge + brake cleanly
+    cc_ctrl.accel = -0.50
+    cc_ctrl.bp_accel_last = -0.50
     cc_brake = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
-    cc_brake.actuators.accel = -0.42
+    cc_brake.actuators.accel = -0.52
     cc_ctrl.frame = 2
     cc_ctrl.update(cc_brake.as_reader(), cs, 20_000_000)
     self.assertTrue(cc_ctrl.precharge_request)
@@ -275,7 +275,7 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
 
     # 1. Distant car 65 m ahead (4.2 s headway) matching ego speed (v_rel=0.0):
     #    raising set speed (accel=0.70 m/s^2) must NOT be capped at 0.20 m/s^2!
-    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), lead_one=(65.0, 0.0, 15.6))
+    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), radar_valid=True, lead_one=(65.0, 0.0, 15.6))
     cc_ctrl.accel = 0.70
     cc_raise = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
     cc_raise.actuators.accel = 0.70
@@ -286,7 +286,7 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
 
     # 2. Close car-following 20 m ahead (1.28 s headway, v_rel=0.0) with mild 0.50 m/s^2 pacing:
     #    pacing cap still limits gas to 0.20 m/s^2 to eliminate rubber-banding!
-    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), lead_one=(20.0, 0.0, 15.6))
+    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), radar_valid=True, lead_one=(20.0, 0.0, 15.6))
     cc_ctrl.accel = 0.50
     cc_close = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
     cc_close.actuators.accel = 0.50
@@ -296,7 +296,7 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
 
     # 3. Deliberate strong acceleration request (1.10 m/s^2) even at 25 m (1.6 s headway):
     #    never choked down to 0.20 m/s^2.
-    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), lead_one=(25.0, 0.0, 15.6))
+    cc_ctrl.bluepilot_inputs = SimpleNamespace(update=lambda: FrameInputs(), radar_valid=True, lead_one=(25.0, 0.0, 15.6))
     cc_ctrl.accel = 1.10
     cc_strong = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
     cc_strong.actuators.accel = 1.10
@@ -444,6 +444,58 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
       long_active=True, stopping=False, standstill=True,
       brake_pressed=False, gas_pressed=False, fcw_active=False, lead_one=None,
     ), (0.20, 0.20))
+
+  def test_issue35_unhurried_stopped_lead_approach_smoothing_and_fail_closed(self):
+    """Issue #35: Standard/Relaxed soften unhurried stoplight/stopped-lead MPC jerk with fail-closed bounds."""
+    # Approaching a stopped car 40 m ahead at 18.3 mph (8.2 m/s): TTC=4.88 s, req_brake=0.95 m/s^2
+    rs_stop = _radar(_lead(d_rel=40.0, v_lead=0.0, a_lead=0.0))
+    # mild_lead_slowdown_context remains strictly False (feather_mild_lead_decel must never delay stops)
+    self.assertEqual(mild_lead_slowdown_context(rs_stop, 8.2, 1.10), (False, 1.0))
+
+    # Standard & Relaxed receive smooth MPC jerk shaping (1.05..1.30x)
+    a_std, s_std = smooth_decel_jerk_override(Personality.standard, rs_stop, 8.2, 1.10)
+    self.assertIsNotNone(a_std)
+    self.assertGreater(a_std, 1.05)
+    self.assertLessEqual(a_std, 1.30)
+    self.assertEqual(a_std, s_std)
+    a_rel, _ = smooth_decel_jerk_override(Personality.relaxed, rs_stop, 8.2, 1.40)
+    self.assertIsNotNone(a_rel)
+    self.assertGreater(a_rel, 1.05)
+
+    # Aggressive personality and custom profiles remain untouched
+    self.assertEqual(smooth_decel_jerk_override(Personality.aggressive, rs_stop, 8.2, 0.80), (None, None))
+    self.assertEqual(
+      smooth_decel_jerk_override(Personality.standard, rs_stop, 8.2, 1.10, has_custom_profile=True),
+      (None, None),
+    )
+
+    # Strict fail-closed safety bounds -> (None, None) immediately:
+    # 1. Tight distance (< 18 m)
+    self.assertEqual(
+      smooth_decel_jerk_override(Personality.standard, _radar(_lead(d_rel=16.0, v_lead=0.0, a_lead=0.0)), 8.2, 1.10),
+      (None, None),
+    )
+    # 2. Short TTC (< 4.0 s)
+    self.assertEqual(
+      smooth_decel_jerk_override(Personality.standard, _radar(_lead(d_rel=25.0, v_lead=0.0, a_lead=0.0)), 8.2, 1.10),
+      (None, None),
+    )
+    # 3. Higher kinematic brake demand (> 1.4 m/s^2: 14^2 / (2*(60-4.5)) = 1.77 m/s^2)
+    self.assertEqual(
+      smooth_decel_jerk_override(Personality.standard, _radar(_lead(d_rel=60.0, v_lead=0.0, a_lead=0.0)), 14.0, 1.10),
+      (None, None),
+    )
+    # 4. Hard lead braking (> 1.8 m/s^2)
+    self.assertEqual(
+      smooth_decel_jerk_override(Personality.standard, _radar(_lead(d_rel=45.0, v_lead=5.0, a_lead=-2.2)), 10.0, 1.10),
+      (None, None),
+    )
+    # 5. Urgent leadTwo vetoes gentle leadOne
+    rs_two = _radar(_lead(d_rel=45.0, v_lead=0.0, a_lead=0.0), _lead(d_rel=14.0, v_lead=0.0, a_lead=0.0))
+    self.assertEqual(smooth_decel_jerk_override(Personality.standard, rs_two, 8.2, 1.10), (None, None))
+    # 6. Non-finite telemetry fails closed
+    rs_nan = _radar(_lead(d_rel=float("nan"), v_lead=0.0, a_lead=0.0))
+    self.assertEqual(smooth_decel_jerk_override(Personality.standard, rs_nan, 8.2, 1.10), (None, None))
 
 
 if __name__ == "__main__":

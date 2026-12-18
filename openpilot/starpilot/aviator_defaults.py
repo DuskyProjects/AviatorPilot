@@ -18,7 +18,6 @@ import uuid
 from openpilot.starpilot.lateral import lane_change_preferences as lc_prefs
 from openpilot.starpilot.sentry_mode import preferences as sentry_prefs
 from openpilot.starpilot.sentry_mode.policy import Settings as SentrySettings
-from openpilot.starpilot.software.auto_install import DEFAULT_CRON, InstallSettings
 from openpilot.starpilot.speed_limits import offset_document as slc_offsets
 from openpilot.starpilot.state_migration import (
   _atomic_write, _fsync_dir, _outside_params, _params_lock, _private_dir, _read_value, canonical_json, digest,
@@ -151,23 +150,6 @@ def _write_complete_marker(storage: Path, dirname: str, namespace: Path, identit
   _atomic_write(marker, canonical_json({**identity, "state": "complete"}))
 
 
-def _enroll_auto_install(storage: Path) -> bool:
-  settings = InstallSettings(storage / "software" / "auto-install")
-  with settings.locked():
-    if os.path.lexists(settings.path):
-      return False
-    value = {
-      "version": 1,
-      "enabled": True,
-      "cron": DEFAULT_CRON,
-      "timezone": "UTC",
-      "revision": uuid.uuid4().hex,
-      "lastAttempt": None,
-    }
-    settings.write(value)
-    return True
-
-
 def _read_latest_autotune_history(storage: Path) -> dict[str, tuple[str, float]]:
   """Return {key: (source, new_val)} from the latest aviator-autotune-history.jsonl entry per key."""
   latest: dict[str, tuple[str, float]] = {}
@@ -284,12 +266,6 @@ def enroll_aviator_defaults(params, storage, *, model_root: Path | None = None) 
             )
           _write_param(namespace, "SLCOffsetSchedule", slc_offsets.encode(doc))
           changed = True
-
-      # 5. Scheduled offroad auto-install updates (midnight UTC, only if never configured)
-      try:
-        changed |= _enroll_auto_install(storage)
-      except (OSError, ValueError):
-        pass
 
       _write_complete_marker(storage, "aviator-defaults-once", namespace, identity)
 

@@ -246,6 +246,41 @@ class TestCreepCompensation(unittest.TestCase):
     parser.update([(180_000_000, [msg for msg in messages if msg[0] == 0x186])])
     self.assertLess(parser.vl['ACCDATA']['AccPrpl_A_Rq'], 0.65)
 
+  def test_issue35_mache_ev_brake_blend_smooth_and_urgent_fast(self):
+    """Issue #35: Mach-E EV brake rate limit blends smoothly across regen->friction while keeping urgent/FCW fast."""
+    from opendbc.car.ford.carcontroller import apply_brake_rate_limit
+
+    # 1. Pure motor regen entry (0.0 -> -1.75 at 10 m/s, dt=0.02): eases at -1.8 m/s^3 (-0.036 per tick)
+    a_reg, g_reg = apply_brake_rate_limit(
+      -1.75, -1.75, 0.0, 10.0, CAR.FORD_MUSTANG_MACH_E_MK1,
+      stopping=False, standstill=False, fcw=False,
+    )
+    self.assertAlmostEqual(a_reg, -0.036, places=4)
+    self.assertAlmostEqual(g_reg, -0.036, places=4)
+
+    # 2. Friction-brake onset crossing -0.50 m/s^2 for everyday -1.75 m/s^2 stoplight braking:
+    #    blends progressively (~3.0 m/s^3 -> -0.060/tick) instead of jumping straight to 5.8 m/s^3 (-0.116/tick)
+    a_fric, _ = apply_brake_rate_limit(
+      -1.75, -1.75, -0.50, 10.0, CAR.FORD_MUSTANG_MACH_E_MK1,
+      stopping=False, standstill=False, fcw=False,
+    )
+    self.assertGreaterEqual(a_fric, -0.565)
+    self.assertLess(a_fric, -0.545)
+
+    # 3. Urgent / emergency braking (-2.50 m/s^2) retains full 14.0 m/s^3 ramp speed (-0.28/tick)
+    a_urg, _ = apply_brake_rate_limit(
+      -2.50, -2.50, -0.50, 10.0, CAR.FORD_MUSTANG_MACH_E_MK1,
+      stopping=False, standstill=False, fcw=False,
+    )
+    self.assertAlmostEqual(a_urg, -0.78, places=4)
+
+    # 4. FCW passes through instantaneously with zero rate-limit delay
+    a_fcw, g_fcw = apply_brake_rate_limit(
+      -2.50, -2.50, 0.0, 10.0, CAR.FORD_MUSTANG_MACH_E_MK1,
+      stopping=False, standstill=False, fcw=True,
+    )
+    self.assertEqual((a_fcw, g_fcw), (-2.50, -2.50))
+
 
 if __name__ == '__main__':
   unittest.main()

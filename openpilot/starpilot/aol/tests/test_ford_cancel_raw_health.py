@@ -355,3 +355,23 @@ def test_ford_cancel_before_axis_drops_longitudinal_retains_lateral():
   pre_axis = sample(cp, t2, 3, native, combined=True, event=False, raw_controls=False)
   assert not invoke(cp, cs, feedback, pre_axis, t2)
 
+
+@pytest.mark.parametrize('fault', [None, 'no_override_event', 'override_not_flagged', 'brake_also_pressed', 'lat_denied'])
+def test_issue36_ford_gas_override_plus_pcm_disable_retains_lateral(fault):
+  """Issue #36: Ford PCM disable while driver holds gas (gasPressedOverride + pcmDisable) bridges cleanly."""
+  cp, cs, feedback, sm, native, now = fixture()
+  cs.gasPressed = True
+  cs.brakePressed = fault == 'brake_also_pressed'
+  if fault != 'no_override_event':
+    ev = message('onroadEvents', sm.logMonoTime['onroadEvents'], 2)
+    ev.onroadEvents[0] = {'name': 'gasPressedOverride', 'overrideLongitudinal': fault != 'override_not_flagged'}
+    ev.onroadEvents[1] = {'name': 'pcmDisable', 'userDisable': True}
+    sm.messages['onroadEvents'] = ev.as_reader()
+  if fault == 'lat_denied':
+    wire(sm, replace(native, lateralAllowed=False))
+  retained = feedback._native_long_withdrawal_lateral_current(
+    sm, cp, cs, sm['aolAxisState'], now, latched=True, producer='producer')
+  assert (retained is not None) == (fault is None)
+  if fault is None:
+    assert not invoke(cp, cs, feedback, sm, now)
+

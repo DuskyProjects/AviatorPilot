@@ -380,7 +380,7 @@ class AviatorAutoTuneTest(unittest.TestCase):
     )
     self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 0.95)
     self.assertEqual(tuner.get_last_reason(KEY_HIGH_DAMPENING, old_val=0.96, new_val=0.95), "oscillation")
-    # During the 120 s post-oscillation settle window, understeer on straightaways must NOT bounce it back up!
+    # During the 900 s (15 min) post-oscillation settle window, understeer on straightaways must NOT bounce it back up!
     _feed(
       tuner,
       seconds=20.0,
@@ -390,10 +390,11 @@ class AviatorAutoTuneTest(unittest.TestCase):
       meas_fn=lambda _: 0.00024,
     )
     self.assertEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 0.95)
-    # After 120 s settling passes, upward gain_ratio can step once, yet a net-downward persist still reports 'oscillation'.
+    # After 900 s settling passes, upward gain_ratio can step once, yet a net-downward persist still reports 'oscillation'.
+    tuner._t += 885.0
     _feed(
       tuner,
-      seconds=110.0,
+      seconds=16.0,
       v_ego=29.5,
       delay_s=0.24,
       cmd_fn=lambda _: 0.00040,
@@ -736,6 +737,92 @@ class AviatorAutoTuneTest(unittest.TestCase):
         lane_centering_enabled=True, lane_error_m=err,
       )
     self.assertEqual(tuner.get_targets()[KEY_LANE_STRENGTH], 1.50)
+
+  def test_issue37_lightning_phase_lag_and_lane_pingpong_anti_yoyo(self):
+    """Issue #37: straightaway phase lag must not ratchet FordHighSpeedDampening_ang UP, and
+    lane_pingpong must block lane_drift step-up for 10 min in both Ford and universal auto-tuners."""
+    from openpilot.starpilot.car.ford.aviator_autotune import (
+      LANE_OSC_UP_BLOCK_S,
+      OSC_UP_BLOCK_S,
+      STRAIGHT_UPWARD_MAX_RMS_RATIO,
+      STRAIGHT_UPWARD_MIN_CORRELATION,
+    )
+    from openpilot.starpilot.lateral.lane_strength_autotune import (
+      LANE_OSC_UP_BLOCK_S as UNIV_LANE_OSC_UP_BLOCK_S,
+      UniversalLaneStrengthAutoTuner,
+    )
+
+    self.assertEqual(OSC_UP_BLOCK_S, 900.0)
+    self.assertEqual(LANE_OSC_UP_BLOCK_S, 600.0)
+    self.assertEqual(UNIV_LANE_OSC_UP_BLOCK_S, 600.0)
+    self.assertLessEqual(STRAIGHT_UPWARD_MAX_RMS_RATIO, 0.85)
+    self.assertGreaterEqual(STRAIGHT_UPWARD_MIN_CORRELATION, 0.90)
+
+    # 1. Lightning straightaway phase lag (~250 ms unmodeled lag on 0.25 Hz sway -> RMS_ratio=0.90,
+    #    OLS gain_ratio ~ 0.65): must NOT ratchet FordHighSpeedDampening_ang UP from 0.94!
+    tuner = AviatorAngleAutoTuner({KEY_HIGH_DAMPENING: 0.94}, is_cd6=False)
+    _feed(
+      tuner,
+      seconds=22.0,
+      v_ego=29.0,
+      delay_s=0.34,
+      cmd_fn=lambda t: 0.00028 * math.sin(2.0 * math.pi * 0.25 * t),
+      meas_fn=lambda t: 0.90 * 0.00028 * math.sin(2.0 * math.pi * 0.25 * max(0.0, t - 0.60)),
+      road_straight=True,
+    )
+    self.assertLessEqual(tuner.get_targets()[KEY_HIGH_DAMPENING], 0.94)
+
+    # 2. Ford AviatorAngleAutoTuner: lane_pingpong backoff blocks lane_drift step-up for 10 min
+    tuner_lane = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.56})
+    for i in range(900):
+      t = i * 0.01
+      tuner_lane.observe(
+        dt=0.01, lat_active=True, v_ego=29.0, a_ego=0.0, kappa_cmd=0.0001, measured_curvature=0.0001,
+        lateral_delay_s=0.35, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=0.16 * math.sin(2.0 * math.pi * 0.35 * t),
+      )
+    after_pp = tuner_lane.get_targets()[KEY_LANE_STRENGTH]
+    self.assertAlmostEqual(after_pp, 1.485, places=4)
+    # Feed persistent +20 cm drift for 45 s (> 30 s cooldown) -> MUST remain blocked (< 600 s)!
+    for _ in range(900):
+      tuner_lane.observe(
+        dt=0.05, lat_active=True, v_ego=29.0, a_ego=0.0, kappa_cmd=0.0001, measured_curvature=0.0001,
+        lateral_delay_s=0.35, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=0.20,
+      )
+    self.assertAlmostEqual(tuner_lane.get_targets()[KEY_LANE_STRENGTH], after_pp, places=4)
+
+    # 3. UniversalLaneStrengthAutoTuner: same 10-min anti-yo-yo block after lane_pingpong
+    univ = UniversalLaneStrengthAutoTuner(1.56)
+    for i in range(900):
+      t = i * 0.01
+      univ.observe(
+        dt=0.01, lat_active=True, lane_centering_enabled=True, v_ego=29.0, desired_curvature=0.0001,
+        steering_pressed=False, lane_change=False, lane_error_m=0.16 * math.sin(2.0 * math.pi * 0.35 * t),
+      )
+    self.assertAlmostEqual(univ.target, 1.485, places=4)
+    for _ in range(900):
+      univ.observe(
+        dt=0.05, lat_active=True, lane_centering_enabled=True, v_ego=29.0, desired_curvature=0.0001,
+        steering_pressed=False, lane_change=False, lane_error_m=0.20,
+      )
+    self.assertAlmostEqual(univ.target, 1.485, places=4)
+    # Advance past 600 s block -> persistent drift can recover cleanly
+    for _ in range(12000):
+      univ.observe(
+        dt=0.05, lat_active=True, lane_centering_enabled=True, v_ego=29.0, desired_curvature=0.0001,
+        steering_pressed=False, lane_change=False, lane_error_m=0.0,
+      )
+    for _ in range(120):
+      univ.observe(
+        dt=0.05, lat_active=True, lane_centering_enabled=True, v_ego=29.0, desired_curvature=0.0001,
+        steering_pressed=False, lane_change=False, lane_error_m=0.20,
+      )
+    self.assertAlmostEqual(univ.target, 1.53, places=4)
 
 
 if __name__ == "__main__":

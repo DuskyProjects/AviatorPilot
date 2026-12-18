@@ -83,7 +83,7 @@ def steering_learning(started: bool, params: Params, CP: car.CarParams) -> bool:
   if not started:
     if not CP.carFingerprint:
       try:
-        from openpilot.starpilot.car_params_cache import get_cache
+        from openpilot.starpilot.schema_cache import get_cache
         cached = get_cache(params, "CarParamsPersistent")
         if cached is not None:
           with car.CarParams.from_bytes(cached) as persisted:

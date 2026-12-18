@@ -15,7 +15,6 @@ from openpilot.starpilot.aviator_defaults import (
 )
 from openpilot.starpilot.lateral import lane_change_preferences as lc_prefs
 from openpilot.starpilot.sentry_mode import preferences as sentry_prefs
-from openpilot.starpilot.software.auto_install import InstallSettings
 from openpilot.starpilot.speed_limits import offset_document as slc_offsets
 
 
@@ -56,10 +55,6 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
       self.assertEqual(slc_doc.bounds_mps, slc_offsets.IMPERIAL_BOUNDS)
       self.assertAlmostEqual(slc_doc.offsets_mps[0], 5.0 * slc_offsets.MPH_TO_MPS, places=5)
       self.assertAlmostEqual(slc_doc.offsets_mps[1], 6.0 * slc_offsets.MPH_TO_MPS, places=5)
-
-      auto_install = InstallSettings(storage_dir / "software" / "auto-install").read()
-      self.assertTrue(auto_install["enabled"])
-      self.assertEqual(auto_install["cron"], "0 0 * * *")
 
       # User turns settings back off -> second startup must NEVER overwrite them
       params.put_bool("LaneCentering", False, block=True)
@@ -531,7 +526,7 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     # 5. Highway smoother & BluePilot 7.1 split brake hysteresis run on F-150 & Mach-E
     cp_f150 = FordInterface.get_params(FORD_CAR.FORD_F_150_MK14, fp, [], True, False, False)
     cc_f150 = FordCarController(FORD_DBC[FORD_CAR.FORD_F_150_MK14], cp_f150)
-    cc_f150.bluepilot_inputs = SimpleNamespace(update=lambda: None, lead_one=(50.0, 0.0, 28.0))
+    cc_f150.bluepilot_inputs = SimpleNamespace(update=lambda: None, radar_valid=True, lead_one=(50.0, 0.0, 28.0))
     cc_f150.bp.update = lambda *a, **k: False
     cc_msg = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
     cc_msg.actuators.accel = 0.6
