@@ -10,7 +10,7 @@ from openpilot.starpilot.lateral.controller_selection import (
   DOCUMENT_KEY, LEARNING_OFF_KEY, MAX_DOCUMENT_BYTES, ControllerMode, policy_for, replace_mode, selection_from_bytes, torque_choice_cp,
 )
 from openpilot.starpilot.lateral.learning_preferences import (
-  KEY as LEARNING_PREFERENCES_KEY, MAX_BYTES as LEARNING_PREFERENCES_LIMIT, read_preference, replace_preference,
+  KEY as LEARNING_PREFERENCES_KEY, MAX_BYTES as LEARNING_PREFERENCES_LIMIT, automatic_learning_supported, read_preference, replace_preference,
 )
 from openpilot.starpilot.saved_document import commit_exact
 from openpilot.starpilot.saved_source import read_saved
@@ -98,7 +98,7 @@ class ControllerFeature:
         firmware = tuple((str(fw.ecu), bytes(fw.fwVersion)) for fw in CP.carFw)
         return (str(CP.brand), str(CP.carFingerprint), str(CP.steerControlType),
                 int(CP.flags), int(CP.alternativeExperience), *basis, str(CP.carVin), firmware)
-      if kind != 'torque':
+      if kind != 'torque' or not automatic_learning_supported(CP):
         return None
       tune = CP.lateralTuning.torque
       basis = (float(tune.latAccelFactor), float(tune.latAccelOffset), float(tune.friction),

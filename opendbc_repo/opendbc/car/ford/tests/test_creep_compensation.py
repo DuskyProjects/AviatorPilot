@@ -10,9 +10,9 @@ from opendbc.car.ford.values import CAR, DBC
 
 
 class TestCreepCompensation(unittest.TestCase):
-  def test_mach_e_only_compensates_while_holding_a_stop(self):
-    ev_cars = (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1)
-    for ev_car in ev_cars:
+  def test_evs_only_compensate_while_holding_a_stop(self):
+    evs = (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1)
+    for ev_car in evs:
       for standstill, stopping in ((False, False), (True, False), (False, True)):
         for accel in (-1., -.1, 0., .1, .2, 1.):
           for speed in (0., .5, 1., 2., 3., 10.):
@@ -20,7 +20,7 @@ class TestCreepCompensation(unittest.TestCase):
                                                      standstill=standstill, stopping=stopping), accel)
     for candidate in CAR:
       for standstill, stopping in ((False, False), (True, False), (False, True), (True, True)):
-        if candidate in ev_cars and not (standstill and stopping):
+        if candidate in evs and not (standstill and stopping):
           continue
         if candidate in FORD_10SPEED_ICE_CARS:
           if stopping and standstill:

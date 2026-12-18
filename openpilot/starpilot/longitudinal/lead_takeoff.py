@@ -8,10 +8,13 @@ import math
 
 from opendbc.car.ford.values import FORD_EV_CARS
 from opendbc.car.toyota.values import CAR as TOYOTA, ToyotaFlags
+from openpilot.starpilot.longitudinal.toyota_output_policy import corolla_eligible
 from openpilot.starpilot.model_geometry import STANDSTILL_RELEASE_SPEED_MPS
 
 BREAKAWAY_MIN_DISTANCE = 3.75
 BREAKAWAY_MIN_LEAD_SPEED = .6
+SAME_LEAD_DISTANCE = 1.
+SAME_LEAD_SPEED = .6
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,7 @@ class Frame:
   leads: tuple[Lead, ...]
   blocked: bool = False
   maximum_breakaway: bool = True
+  track_swap_tolerant: bool = False
 
 
 def confident(lead, speed):
@@ -74,6 +78,7 @@ class LeadTakeoff:
 
   def reset(self):
     self.key = None
+    self.last_lead = None
     self.last_ns = 0
     self.last_model_ns = 0
     self.confident_since = None
@@ -106,9 +111,15 @@ class LeadTakeoff:
       self.reset()
       return target, should_stop
     key = (f.drive_id, lead.identity)
-    if key != self.key or f.now_ns <= self.last_ns or f.now_ns - self.last_ns > 150_000_000 or f.model_ns <= self.last_model_ns:
+    # One car can hold two radar tracks; a swap between them is still the same lead.
+    swapped = (f.track_swap_tolerant and self.key is not None and key != self.key and key[0] == self.key[0] and
+               self.last_lead is not None and lead.radar and abs(lead.distance - self.last_lead[0]) <= SAME_LEAD_DISTANCE and
+               abs(lead.speed - self.last_lead[1]) <= SAME_LEAD_SPEED)
+    if ((key != self.key and not swapped) or f.now_ns <= self.last_ns or f.now_ns - self.last_ns > 150_000_000 or
+        f.model_ns <= self.last_model_ns):
       self.reset()
-      self.key = key
+    self.key = key
+    self.last_lead = (lead.distance, lead.speed)
     self.last_ns, self.last_model_ns = f.now_ns, f.model_ns
     safe_release = (lead.credible(.95) and abs(lead.lateral) <= 1. and lead.distance >= 3. and
                     lead.speed >= .55 and lead.speed - f.speed >= .25 and lead.acceleration >= -.15 and f.speed <= 1.5)
@@ -199,6 +210,7 @@ def project(sm, cp, *, now_ns, drive_id, stop_plan, acceleration_max, mpc_accel,
                                                   stop_plan.forcing or stop_plan.should_stop or conflict),
                  maximum_breakaway=(not ford_ice and
                                     (fp != TOYOTA.TOYOTA_HIGHLANDER_TSS2 or
-                                     bool(getattr(cp, "flags", 0) & ToyotaFlags.HYBRID))))
+                                     bool(getattr(cp, "flags", 0) & ToyotaFlags.HYBRID))),
+                 track_swap_tolerant=corolla_eligible(cp))
   except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError, RuntimeError):
     return None

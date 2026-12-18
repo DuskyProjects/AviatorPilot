@@ -63,7 +63,7 @@ class LongControl:
     if self.extension is not None:
       self.extension.reset(reset_start=reset_start)
 
-  def update(self, active, CS, a_target, should_stop, accel_limits, *, context=None):
+  def update(self, active, CS, a_target, should_stop, accel_limits, *, context=None, freeze_integrator=False):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
     context = context if context is not None else LongitudinalContext()
     if context.faster_takeoffs and takeoff_eligible(self.CP):
@@ -126,12 +126,12 @@ class LongControl:
       if self.extension is not None:
         a_target = self.extension.target(a_target, CS, should_stop, self.last_output_accel, context)
       error = a_target - CS.aEgo
-      feedforward, freeze_integrator = a_target, False
+      feedforward, extension_freeze, ford_freeze = a_target, False, False
       if getattr(self.CP, 'brand', '') == 'ford':
         if CS.standstill and a_target > 0.0:
           # Ford ABS Auto-Hold keeps VehStop=1 (aEgo=0) for ~0.6-0.8 s during launch release;
           # freezing pid.i prevents +0.4 m/s^2 integrator windup from catapulting the car at 1 mph.
-          freeze_integrator = True
+          ford_freeze = True
           if self.pid.i > 0.0:
             self.pid.i = 0.0
         elif (CS.standstill or CS.vEgo < 0.5) and a_target <= 0.0:
@@ -140,23 +140,23 @@ class LongControl:
           if self.pid.i > 0.0:
             self.pid.i = 0.0
           if error > 0.0:
-            freeze_integrator = True
+            ford_freeze = True
         elif not CS.standstill and a_target < -0.5:
           # Prevent Ford hydraulic brake-booster / KF1D lag (~0.35 s) from winding pid.i to -0.45 m/s^2
           # and overshooting a_target on firm stops (Drive 3b Seg 9 & 42), while preserving full
           # emergency authority whenever real braking falls seriously short (CS.aEgo - a_target > 0.8 m/s^2).
           if error < 0.0 and error > -0.8 and self.pid.i <= -0.20:
-            freeze_integrator = True
+            ford_freeze = True
             self.pid.i = max(self.pid.i, -0.20)
           elif error > 0.15 and self.pid.i < 0.0:
             # Unwind negative brake integrator promptly as braking eases so brakes release cleanly.
             self.pid.i = min(0.0, self.pid.i + 1.2 * DT_CTRL)
       if self.extension is not None:
-        feedforward, ext_freeze = self.extension.prepare_pid(
+        feedforward, extension_freeze = self.extension.prepare_pid(
           self.pid, a_target, error, CS, self.last_output_accel, accel_limits, should_stop, context)
-        freeze_integrator |= ext_freeze
+      # freeze_integrator: the caller's hold, e.g. a Tesla request carried on under the accelerator (controlsd)
       output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=feedforward,
-                                     freeze_integrator=freeze_integrator)
+                                     freeze_integrator=freeze_integrator or ford_freeze or extension_freeze)
       if self.extension is not None:
         output_accel = self.extension.shape_output(output_accel, a_target, error, CS, self.last_output_accel,
                                                   previous_state, should_stop, context)
