@@ -13,7 +13,7 @@ from openpilot.starpilot.conditional_mode.stop import (
 from openpilot.starpilot.lead_tracking import LeadDetector
 from openpilot.starpilot.longitudinal.enhanced_stop_hold import selected as always_hold_selected
 from openpilot.starpilot.longitudinal.enhanced_stop import (
-  EnhancedStop, SMOOTH_HANDOFF_RESERVE_M, StopFrame, StopPlan, vehicle_tune,
+  MODEL_SIGN_FINISH_DISTANCE_M, EnhancedStop, SMOOTH_HANDOFF_RESERVE_M, StopFrame, StopPlan, vehicle_tune,
 )
 from openpilot.starpilot.longitudinal.enhanced_stop_braking import eligible as distance_braking_eligible, kona_eligible
 from openpilot.starpilot.model_geometry import (
@@ -108,6 +108,22 @@ def standstill_takeoff_light(model, car) -> bool | None:
   if horizon is None:
     return None
   return should_stop or horizon < FROZEN_RAW_STOP_DISTANCE_M + STOP_MODEL_RELEASE_MARGIN_M
+
+
+def model_slow_point(model, speed: float) -> float | None:
+  position, velocity = model.position.x, model.velocity.x
+  if len(position) != len(velocity) or not position or not math.isfinite(speed):
+    return None
+  if not all(math.isfinite(value) for values in (position, velocity) for value in values):
+    return None
+  for i in range(1, len(velocity)):
+    v = velocity[i]
+    distance = position[i] - position[0]
+    if not 0. < distance <= 55. or v > min(1.8, speed - .3) or v > velocity[i - 1]:
+      continue
+    if v <= 0. or i == len(velocity) - 1 or v <= velocity[i + 1]:
+      return distance
+  return None
 
 
 def dashboard_stop_sign(sm, *, now_ns: int, drive_id: int) -> bool:
@@ -310,24 +326,30 @@ class EnhancedStopRuntime:
                         tracked is not None and tracked.tracked is True, bool(lead.present), float(lead.dRel), float(lead.vLead),
                         raw_curve[1] if raw_curve is not None else False, stop_curv,
                         bool(car.leftBlinker or car.rightBlinker), float(car.steeringAngleDeg), resume_requested=resume_requested,
-                        perception_available=perception_available, sign=dashboard_sign or vision_fresh,
+                        perception_available=perception_available,
+                        invalid_launch_path=bool(car.standstill and self.policy.forcing and horizon is None and
+                                                 not model.action.shouldStop and len(model.position.x) and
+                                                 standstill_clear_horizon(model) is None),
+                        sign=dashboard_sign or vision_fresh,
                         dashboard_sign=dashboard_sign, vision_distance_m=vision_distance, always_hold=self.always_hold,
                         acceleration_mps2=float(car.aEgo), actuator_delay_s=float(cp.longitudinalActuatorDelay),
                         radar_track_id=int(lead.radarTrackId) if lead.present and lead.radar and lead.radarTrackId >= 0 else None,
                         vision_source_ns=int(vision_sign) if vision_fresh else 0,
                         acceleration_ns=int(sm.logMonoTime['carState']), sample_ns=now_ns,
+                        secondary_lead=bool(sm['radarState'].leadTwo.present),
+                        follow_model_stop=bool(state.experimentalMode and self.offset == 0),
                         moving_preview=bool(perception_available and not model.action.shouldStop and
                                             len(model.velocity.x) == len(model.position.x) and
                                             math.isfinite(model.velocity.x[-1])))
       distance_enabled = distance_braking_eligible(cp)
       # Preserve full-approach distance_control strictly for sealed Hyundai profiles (Ioniq 6 / Ioniq 5 PE),
-      # and preserve Kona's sealed distance_handoff behavior. All other OP-long vehicles (Ford, Honda,
-      # Toyota, GM, Subaru, VW, etc.) use smooth_handoff (moving preview tracking + camera-to-bumper
-      # stop reserve + 4.5 m handoff) so the front bumper stops cleanly right behind the stop bar
-      # instead of inside the crosswalk or 6+ m early.
+      # preserve Kona's sealed distance_handoff behavior, and preserve Lightning's custom approach_profile.
+      # All other OP-long vehicles (Ford, Honda, Toyota, GM, Subaru, VW, etc.) use smooth_handoff
+      # (moving preview tracking + camera-to-bumper stop reserve + 4.5 m handoff) so the front bumper
+      # stops cleanly right behind the stop bar instead of inside the crosswalk or 6+ m early.
       base_tune = vehicle_tune(str(cp.carFingerprint))
       sealed_distance_control = str(cp.carFingerprint) in ('HYUNDAI_IONIQ_6', 'HYUNDAI_IONIQ_5_PE')
-      handoff_mode = distance_enabled and not sealed_distance_control
+      handoff_mode = distance_enabled and not sealed_distance_control and base_tune.approach_profile is None
       smooth_handoff = handoff_mode and not kona_eligible(cp) and base_tune.distance_bias_m == 0.0
       handoff_m = min(base_tune.handoff_m, 4.5) if smooth_handoff else base_tune.handoff_m
       stop_reserve_m = SMOOTH_HANDOFF_RESERVE_M if smooth_handoff else base_tune.stop_reserve_m
@@ -337,6 +359,17 @@ class EnhancedStopRuntime:
                      distance_handoff=handoff_mode,
                      smooth_handoff=smooth_handoff,
                      stop_reserve_m=stop_reserve_m)
+      if self.offset == 0 and (frame.sign or self.policy.waypoint_sign_ns):
+        slow_point = model_slow_point(model, frame.speed_mps)
+        model_accel = float(model.action.desiredAcceleration)
+        # A launch can put a shallow speed dip immediately in front of the car.
+        # Do not establish a new stop there while the model is asking to go.
+        if (self.policy.waypoint_distance is None and slow_point is not None and
+            slow_point <= MODEL_SIGN_FINISH_DISTANCE_M and not frame.model_should_stop and
+            not model_accel < 0.):
+          slow_point = None
+        frame = replace(frame, model_sign_waypoint=True, slow_point_m=slow_point,
+                        model_acceleration_mps2=model_accel if state.experimentalMode else 0.)
       offset_ft = self.offset
       model_stop = frame.light or (self.policy.forcing and self.policy.from_light)
       if (offset_ft == 0 and cp.carFingerprint == GM.CHEVROLET_BOLT_ACC_2022_2023 and is_bolt_euv_longitudinal(cp) and
@@ -344,7 +377,7 @@ class EnhancedStopRuntime:
                               self.policy.queue_line is not None)):
         offset_ft = 4
       if (offset_ft == 0 and cp.carFingerprint == GM.CHEVROLET_BOLT_CC_2018_2021 and is_bolt_pedal_profile(cp) and
-          perception_available and not (frame.lead_present or frame.tracking_lead or sm['radarState'].leadTwo.present or
+          perception_available and not (frame.lead_present or frame.tracking_lead or frame.secondary_lead or
                                         self.policy.queue_line is not None or self.policy.stop_requested or
                                         frame.model_should_stop or frame.standstill or frame.pedal_override or frame.resume_requested)):
         if (self.policy.sign_confirmed and not frame.dashboard_sign and vision_distance is not None and

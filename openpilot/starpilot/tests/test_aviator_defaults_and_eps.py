@@ -544,16 +544,18 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
     self.assertAlmostEqual(cc_f150.gas, 0.2, places=3)  # smoothed steady-speed highway cap behind matching-speed lead
     # Mild negative accel (-0.12) coasts cleanly on CAN-FD F-150 (-0.14 precharge / -0.18 brake / -0.06 release)
     cc_f150.bluepilot_inputs.lead_one = None
-    cc_msg2 = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_msg2 = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False, orientationNED=[0., 0., 0.])
     cc_msg2.actuators.accel = -0.12
+    cc_msg2.actuators.longControlState = 'pid'
     cc_f150.frame = 2
     cc_f150.update(cc_msg2.as_reader(), CS_f150, 20_000_000)
     self.assertFalse(cc_f150.precharge_request)
     self.assertFalse(cc_f150.brake_request)
     # Stronger decel (-0.22) engages both precharge and hydraulic brake cleanly
     cc_f150.accel = -0.20
-    cc_msg3 = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_msg3 = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False, orientationNED=[0., 0., 0.])
     cc_msg3.actuators.accel = -0.22
+    cc_msg3.actuators.longControlState = 'pid'
     cc_f150.frame = 4
     cc_f150.update(cc_msg3.as_reader(), CS_f150, 40_000_000)
     self.assertTrue(cc_f150.precharge_request)
@@ -754,7 +756,10 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
         self.assertEqual(captured["ACCDATA_3"]["TjaWarn_D_Rq"], 0, str(car_fp))
         self.assertEqual(captured["ACCDATA_3"]["TjaMsgTxt_D_Dsply"], 0, str(car_fp))
         self.assertEqual(captured["ACCDATA_3"]["FcwAudioWarn_B_Rq"], 1, str(car_fp))
-        self.assertTrue(vehicle_tune(str(car_fp)).distance_handoff, str(car_fp))
+        if car_fp == FORD_CAR.FORD_F_150_LIGHTNING_MK1:
+          self.assertIsNotNone(vehicle_tune(str(car_fp)).approach_profile, str(car_fp))
+        else:
+          self.assertTrue(vehicle_tune(str(car_fp)).distance_handoff, str(car_fp))
       else:
         self.assertEqual(captured["ACCDATA_3"]["TjaWarn_D_Rq"], 4, str(car_fp))
         self.assertEqual(captured["ACCDATA_3"]["FcwAudioWarn_B_Rq"], 0, str(car_fp))
@@ -772,15 +777,17 @@ class AviatorDefaultsAndCrossPlatformEpsTest(unittest.TestCase):
         acc_tja_status_stock_values=defaultdict(int),
         lkas_status_stock_values=defaultdict(int),
       )
-      cc_coast = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+      cc_coast = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False, orientationNED=[0., 0., 0.])
       cc_coast.actuators.accel = -0.12
+      cc_coast.actuators.longControlState = 'pid'
       cc_ctrl.frame = 2
       cc_ctrl.update(cc_coast.as_reader(), CS, 20_000_000)
       self.assertFalse(cc_ctrl.precharge_request, str(c2_car))
       self.assertFalse(cc_ctrl.brake_request, str(c2_car))
       cc_ctrl.accel = -0.20
-      cc_brake = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+      cc_brake = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False, orientationNED=[0., 0., 0.])
       cc_brake.actuators.accel = -0.22
+      cc_brake.actuators.longControlState = 'pid'
       cc_ctrl.frame = 4
       cc_ctrl.update(cc_brake.as_reader(), CS, 40_000_000)
       self.assertTrue(cc_ctrl.precharge_request, str(c2_car))

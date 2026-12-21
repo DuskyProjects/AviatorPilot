@@ -216,26 +216,30 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
       lkas_status_stock_values=defaultdict(int),
     )
 
-    # 1. Mild EV regen (-0.24 m/s^2) on Mach-E stays on smooth motor regen (no hydraulic precharge/brake bite)
+    # 1. Mild EV regen (-0.24 m/s^2) on Mach-E stays on smooth motor regen (EvDecelRequest keeps
+    # AccBrkDecel_B_Rq=0 while AccPrpl_A_Rq carries -0.24 m/s^2 motor regen, no friction bite)
     cc_ctrl.accel = -0.24
     cc_ctrl.bp_accel_last = -0.24
-    cc_regen = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_regen = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False, orientationNED=[0., 0., 0.])
     cc_regen.actuators.accel = -0.24
+    cc_regen.actuators.longControlState = 'pid'
     cc_ctrl.frame = 0
     cc_ctrl.update(cc_regen.as_reader(), cs, 0)
     self.assertTrue(cc_ctrl.bp_speed_allow)
-    self.assertFalse(cc_ctrl.precharge_request)
-    self.assertFalse(cc_ctrl.brake_request)
+    self.assertFalse(cc_ctrl.decel_request.active)
+    self.assertAlmostEqual(cc_ctrl.gas, -0.24, places=2)
 
-    # 2. Stronger braking (-0.52 m/s^2, past full -0.50 EV regen band) engages hydraulic precharge + brake cleanly
+    # 2. Stronger braking (-0.52 m/s^2, past -0.45 EV regen band) engages hydraulic brake decel cleanly
     cc_ctrl.accel = -0.50
     cc_ctrl.bp_accel_last = -0.50
-    cc_brake = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_brake = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False, orientationNED=[0., 0., 0.])
     cc_brake.actuators.accel = -0.52
+    cc_brake.actuators.longControlState = 'pid'
     cc_ctrl.frame = 2
     cc_ctrl.update(cc_brake.as_reader(), cs, 20_000_000)
     self.assertTrue(cc_ctrl.precharge_request)
     self.assertTrue(cc_ctrl.brake_request)
+    self.assertTrue(cc_ctrl.decel_request.active)
 
     # 3. Mild step into EV regen (-0.40 from 0.0) feathers BOTH accel AND gas (AccPrpl_A_Rq regen)
     # smoothly at -0.8 m/s^3 instead of stepping gas instantaneously to -0.40.
@@ -243,8 +247,10 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     cc_ctrl.bp_accel_last = 0.0
     cc_ctrl.precharge_request = False
     cc_ctrl.brake_request = False
-    cc_step = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False)
+    cc_ctrl.decel_request.active = False
+    cc_step = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False, orientationNED=[0., 0., 0.])
     cc_step.actuators.accel = -0.40
+    cc_step.actuators.longControlState = 'pid'
     cc_ctrl.frame = 4
     out_step, _ = cc_ctrl.update(cc_step.as_reader(), cs, 40_000_000)
     self.assertAlmostEqual(out_step.accel, -0.016, places=4)
@@ -417,8 +423,8 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
       long_active=True, stopping=False, standstill=True,
       brake_pressed=False, gas_pressed=False, fcw_active=False, lead_one=None,
     )
-    self.assertGreaterEqual(g, 0.80)
-    self.assertLessEqual(g, 1.10)
+    self.assertGreaterEqual(g, 0.55)
+    self.assertLessEqual(g, 0.85)
     # Keep accel bounded at the planner request (never poison self.accel with breakaway gas)
     self.assertAlmostEqual(a, 0.48, places=4)
     # Immediately hands back to native accel once VehStop clears (standstill=False)

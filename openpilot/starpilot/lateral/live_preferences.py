@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import threading
 
 from openpilot.selfdrive.controls.lib.highway_correction_gain import read_gain
+from openpilot.starpilot.lateral.pause import PauseSettings, read_settings as read_pause
 from openpilot.starpilot.lateral.lane_runtime import read_settings
 from openpilot.starpilot.lateral.lane_centering import LaneCenteringSettings
 from openpilot.starpilot.lateral.lane_change_preferences import read_saved, SavedLaneChange
@@ -16,6 +17,7 @@ class SteeringPreferences:
   highway_gain: float
   lane_centering: LaneCenteringSettings
   lane_change: SavedLaneChange
+  pause: PauseSettings | None = None
   lane_strength_raw: bytes | None = None
   lane_strength_raw_readable: bool = False
   auto_tune_allowed: bool = False
@@ -44,6 +46,7 @@ class LiveSteeringPreferences:
       read_gain(self.params, self.cp),
       lane_centering,
       read_saved(self.params),
+      read_pause(self.params),
       lane_strength_raw=raw_str if raw_ok else None,
       lane_strength_raw_readable=raw_ok,
       auto_tune_allowed=auto_ok,

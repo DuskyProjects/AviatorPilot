@@ -99,6 +99,7 @@ class SingleLineTracker:
         narrow_ok = float(stds[1]) <= 0.25 and float(stds[2]) <= 0.25
         min_w = 2.15 if narrow_ok else 2.6
         samples = (lookahead * 0.25, lookahead * 0.5, lookahead)
+        gradients = [(x, np.gradient(y, x)) for x, y in valid_lines]
         widths = []
         over_wide = False
         for distance in samples:
@@ -107,7 +108,7 @@ class SingleLineTracker:
             raise ValueError
           if right - left > 4.8:
             over_wide = True
-          slope = sum(float(np.interp(distance, x, np.gradient(y, x))) for x, y in valid_lines) * 0.5
+          slope = sum(float(np.interp(distance, x, gradient)) for x, gradient in gradients) * 0.5
           widths.append((right - left) / math.hypot(1.0, slope))
         if not all(math.isfinite(value) for value in widths):
           raise ValueError

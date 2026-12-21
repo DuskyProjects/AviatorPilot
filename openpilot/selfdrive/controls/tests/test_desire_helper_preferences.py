@@ -63,6 +63,30 @@ class DesireHelperPreferencesTests(unittest.TestCase):
                        auto_evidence=False, engaged=False)
     self.assertEqual(disengaged.lane_change_state, log.LaneChangeState.laneChangeStarting)
 
+  def test_auto_width_dip_pauses_once_and_requires_a_qualified_frame(self):
+    policy = LaneChangePolicy(True, 0.0, False, True, 1.0, 2.7432)
+    left = car(vEgo=53 * CV.MPH_TO_MS, leftBlinker=True)
+    for interruption in ("width", "repeated_width", "invalid", "blindspot"):
+      with self.subTest(interruption=interruption):
+        helper = DesireHelper(policy)
+        for _ in range(20):
+          helper.update(left, True, 1.0, auto_evidence=True, engaged=True)
+        self.assertAlmostEqual(helper.pre_lane_change_timer, 0.95)
+        blocked = car(vEgo=left.vEgo, leftBlinker=True, leftBlindspot=interruption == "blindspot")
+        width_dip = interruption != "invalid"
+        helper.update(blocked, True, 1.0, width_dip=width_dip, engaged=True)
+        self.assertEqual(helper.lane_change_state, log.LaneChangeState.preLaneChange)
+        if interruption == "repeated_width":
+          helper.update(left, True, 1.0, width_dip=True, engaged=True)
+        if interruption == "width":
+          self.assertAlmostEqual(helper.pre_lane_change_timer, 0.95)
+          self.assertEqual(helper.auto_status, "waitingForDelay")
+        else:
+          self.assertEqual(helper.pre_lane_change_timer, 0)
+        helper.update(left, True, 1.0, auto_evidence=True, engaged=True)
+        self.assertEqual(helper.lane_change_state, log.LaneChangeState.laneChangeStarting if interruption == "width"
+                         else log.LaneChangeState.preLaneChange)
+
   def test_auto_never_uses_blindspot_or_unengaged_and_hazards_disarm(self):
     policy = LaneChangePolicy(True, 0.0, True, True, 0.0, 3.0)
     helper = DesireHelper(policy)
@@ -120,8 +144,8 @@ class DesireHelperPreferencesTests(unittest.TestCase):
     self.assertEqual(observed(helper, car(leftBlinker=True, vEgo=minimum))[0], log.LaneChangeState.preLaneChange)
 
   def test_issue21a_transient_evidence_flicker_does_not_wipe_auto_delay_while_blindspot_resets(self):
-    """Issue #21a regression: a single-frame auto_evidence flicker during a 1.0 s delay decays by 1 tick
-    instead of resetting to 0.0 (preserving 3-blink comfort taps), while blindspot still hard-resets."""
+    """Issue #21a regression: a single-frame width-dip flicker during a 1.0 s delay pauses
+    instead of resetting to 0.0 (preserving 3-blink comfort taps), while unavailable/blindspot hard-resets."""
     policy = LaneChangePolicy(True, 0.0, False, True, 1.0, 2.7432)
     helper = DesireHelper(policy)
     left = car(leftBlinker=True)
@@ -130,13 +154,13 @@ class DesireHelperPreferencesTests(unittest.TestCase):
       helper.update(left, True, 1.0, auto_evidence=True, engaged=True)
     self.assertEqual(helper.lane_change_state, log.LaneChangeState.preLaneChange)
     self.assertAlmostEqual(helper.pre_lane_change_timer, 0.70, places=5)
-    # 1-frame transient evidence flicker decays to 0.65 s instead of wiping to 0.0
-    helper.update(left, True, 1.0, auto_evidence=False, engaged=True)
-    self.assertAlmostEqual(helper.pre_lane_change_timer, 0.65, places=5)
-    for _ in range(6):  # 0.95 s
+    # 1-frame transient width-dip flicker pauses at 0.70 s instead of wiping to 0.0
+    helper.update(left, True, 1.0, auto_evidence=False, width_dip=True, engaged=True)
+    self.assertAlmostEqual(helper.pre_lane_change_timer, 0.70, places=5)
+    for _ in range(5):  # 0.95 s
       helper.update(left, True, 1.0, auto_evidence=True, engaged=True)
     self.assertEqual(helper.lane_change_state, log.LaneChangeState.preLaneChange)
-    # Even at 0.95 s, auto_evidence=False cannot trigger; next True tick hits 1.00 s and triggers cleanly!
+    # Next True tick hits 1.00 s and triggers cleanly!
     helper.update(left, True, 1.0, auto_evidence=True, engaged=True)
     self.assertEqual(helper.lane_change_state, log.LaneChangeState.laneChangeStarting)
 

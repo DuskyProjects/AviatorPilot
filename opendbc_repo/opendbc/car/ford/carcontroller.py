@@ -41,11 +41,44 @@ def anti_overshoot(apply_curvature, apply_curvature_last, v_ego):
   return float(np.interp(v_ego, [5, 10], [apply_curvature, output_curvature]))
 
 
-LIGHTNING_STOP_BUDGET_M = 4.8  # 80% of Enhanced Stop's 6 m handoff
+# The brake bits light the stop lamps even when regen does the braking; stock ACC coasts on AccPrpl_A_Rq down to ~-0.12.
+BRAKE_HYSTERESIS_MIN_SPEED = 5.  # m/s
+BRAKE_ACTUATE_ON = -.14  # m/s^2, pitch compensated
+BRAKE_ACTUATE_OFF = -.06
+BRAKE_HOLD_ON = 0.
+BRAKE_HOLD_OFF = .3
+
+LIGHTNING_STOP_BUDGET_M = 5.8  # of Enhanced Stop's 6 m handoff
 LIGHTNING_STOP_ENTRY_SPEED = .5  # m/s
-LIGHTNING_STOP_MIN_DECEL = .5  # m/s^2
 LIGHTNING_STOP_RELEASE_JERK = 1.5  # m/s^3
 LIGHTNING_STOP_APPLY_JERK = 3.  # m/s^3
+# Entering below handover speed with an eased request, 3 m/s^3 back to the floor re-bit the friction brakes (drives 164, 166)
+LIGHTNING_STOP_REAPPLY_JERK = 1.
+# Below ~4 mph regen hands over to friction; easing the request there makes friction let go as creep torque comes in.
+LIGHTNING_STOP_HANDOVER_SPEED = 1.8  # m/s
+# friction blends in from ~2.3 m/s; easing below this re-bites
+LIGHTNING_STOP_SETTLE_SPEED = 2.4  # m/s
+# Minimum decel by speed. Friction takes over below ~4.5 mph (stock ACC too, finishing at 0.3-0.5)
+LIGHTNING_STOP_FINISH = ((0., .45, .9, LIGHTNING_STOP_HANDOVER_SPEED), (.7, .9, 1., 1.))
+LIGHTNING_STOP_TAPER_SPEED = .45  # m/s
+# Stopping entered below ENTRY_SPEED: stock ACC holds ~0.3 against creep torque until standstill (drive 175)
+LIGHTNING_STOP_CREEP_DECEL = .3
+LIGHTNING_STOP_CREEP_RELEASE_JERK = .6  # m/s^3
+LIGHTNING_STOP_CREEP_MAX_S = 4.
+LIGHTNING_STOP_CREEP_MAX_M = 1.
+# At 1 mph, decel of 1.73 or less never tripped the ABS soft-stop release; 2.4 always did
+LIGHTNING_STOP_HANDOVER_MAX_DECEL = 1.3
+LIGHTNING_STOP_MAX_DECEL = 2.
+EV_PRPL_MIN = -2.  # panda min_gas
+
+
+def _handover_distance() -> float:
+  speeds, decels = LIGHTNING_STOP_FINISH
+  grid = np.linspace(0., LIGHTNING_STOP_HANDOVER_SPEED, 201)
+  return float(np.sum(grid / np.interp(grid, speeds, decels)) * (grid[1] - grid[0]))
+
+
+LIGHTNING_STOP_HANDOVER_M = _handover_distance()
 
 
 class LightningStopProfile:
@@ -57,23 +90,83 @@ class LightningStopProfile:
   def reset(self):
     self.distance: float | None = None
     self.last = 0.
+    self.reapply = False
+    self.creep: float | None = None
+    self.creep_m = 0.
 
   def update(self, accel: float, v_ego: float, *, stopping: bool, standstill: bool, dt: float) -> float:
     if not stopping:
       self.reset()
       return accel
-    if self.distance is None:
-      if standstill or v_ego <= LIGHTNING_STOP_ENTRY_SPEED:
+    if self.distance is None and self.creep is None:
+      if standstill or v_ego < .05:
         return accel
+      if v_ego <= LIGHTNING_STOP_ENTRY_SPEED:
+        self.creep, self.creep_m, self.last = 0., 0., min(accel, 0.)
+    if self.creep is not None:
+      self.creep += dt
+      self.creep_m += max(v_ego, 0.) * dt
+      rolling = (not standstill and v_ego >= .05 and self.creep <= LIGHTNING_STOP_CREEP_MAX_S and
+                 self.creep_m <= LIGHTNING_STOP_CREEP_MAX_M)
+      target = -LIGHTNING_STOP_CREEP_DECEL if rolling else accel
+      self.last = float(np.clip(target, self.last - LIGHTNING_STOP_APPLY_JERK * dt, self.last + LIGHTNING_STOP_CREEP_RELEASE_JERK * dt))
+      return self.last
+    if self.distance is None:
       self.distance, self.last = 0., min(accel, 0.)
+      self.reapply = v_ego <= LIGHTNING_STOP_HANDOVER_SPEED
     self.distance += max(v_ego, 0.) * dt
+    remaining = LIGHTNING_STOP_BUDGET_M - self.distance
+    a_start = LIGHTNING_STOP_FINISH[1][-1]
+    upper = self.last + LIGHTNING_STOP_RELEASE_JERK * dt
     if standstill or v_ego < .05:
       target = accel
+    elif v_ego > LIGHTNING_STOP_HANDOVER_SPEED:
+      decel = (v_ego ** 2 - LIGHTNING_STOP_HANDOVER_SPEED ** 2) / (2 * max(remaining - LIGHTNING_STOP_HANDOVER_M, .5))
+      release_cap = math.sqrt(LIGHTNING_STOP_HANDOVER_MAX_DECEL ** 2 +
+                              2 * LIGHTNING_STOP_RELEASE_JERK * max(v_ego - LIGHTNING_STOP_SETTLE_SPEED, 0.))
+      target = -min(max(decel, a_start), release_cap, LIGHTNING_STOP_MAX_DECEL)
     else:
-      remaining = max(LIGHTNING_STOP_BUDGET_M - self.distance, .5)
-      target = -max(v_ego ** 2 / (2 * remaining), LIGHTNING_STOP_MIN_DECEL)
-    self.last = float(np.clip(target, self.last - LIGHTNING_STOP_APPLY_JERK * dt, self.last + LIGHTNING_STOP_RELEASE_JERK * dt))
+      scheduled = float(np.interp(v_ego, *LIGHTNING_STOP_FINISH))
+      target = -min(max(scheduled, v_ego ** 2 / (2 * max(remaining, .3))), LIGHTNING_STOP_HANDOVER_MAX_DECEL)
+    if LIGHTNING_STOP_TAPER_SPEED < v_ego <= LIGHTNING_STOP_SETTLE_SPEED:
+      upper = min(upper, max(self.last, -LIGHTNING_STOP_HANDOVER_MAX_DECEL))
+    apply_jerk = LIGHTNING_STOP_REAPPLY_JERK if self.reapply else LIGHTNING_STOP_APPLY_JERK
+    self.last = float(np.clip(target, self.last - apply_jerk * dt, upper))
+    self.reapply = self.reapply and self.last > target
     return self.last
+
+
+# Lightning stock ACC: on near -0.44, off near -0.36
+EV_DECEL_ON, EV_DECEL_OFF = -.45, -.35
+
+
+class EvDecelRequest:
+  def __init__(self):
+    self.active = False
+
+  def update(self, accel_pitch_compensated: float, *, coast_allowed: bool, brake_request: bool, long_active: bool) -> bool:
+    if not long_active:
+      self.active = False
+    elif not coast_allowed:
+      self.active = brake_request
+    elif accel_pitch_compensated > EV_DECEL_OFF:
+      self.active = False
+    elif accel_pitch_compensated < EV_DECEL_ON:
+      self.active = True
+    return self.active
+
+
+# Lightning stock ACC sets it at 0.31-0.38 m/s
+STOP_BIT_SPEED = .4
+
+
+class StopBit:
+  def __init__(self):
+    self.active = False
+
+  def update(self, stopping: bool, v_ego: float, standstill: bool) -> bool:
+    self.active = stopping and (self.active or standstill or v_ego < STOP_BIT_SPEED)
+    return self.active
 
 
 def apply_creep_compensation(accel: float, v_ego: float, car_fingerprint: str, *, standstill: bool, stopping: bool) -> float:
@@ -142,11 +235,13 @@ def apply_ford_standstill_breakaway_gas(
     if not math.isfinite(d_rel2) or not math.isfinite(v_lead2) or d_rel2 < 3.5 or (v_lead2 < 0.45 and d_rel2 < 8.0):
       return float(gas), float(accel)
   # Gentle standstill-only nudge releases ABS/BECM Auto-Hold without pre-loading 10-speed ICE torque
-  # converter or lunging Ford EVs when VehStop_D_Stat / AccStopMde_D_Rq clears.
+  # converter or lunging Ford EVs when VehStop_D_Stat / AccStopMde_D_Rq clears (Route 4b Seg 3).
   if is_ford_ev:
     breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 1.20], [0.45, 0.72])))
   else:
-    breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 1.20], [0.75, 1.10])))
+    breakaway = min(float(accel_max), float(np.interp(raw_accel, [0.30, 1.20], [0.55, 0.85])))
+    if lead_one is not None and float(lead_one[0]) < 8.0 and (len(lead_one) < 3 or float(lead_one[2]) < 2.0):
+      breakaway = min(breakaway, 0.55)
   # Lift gas to breakaway while keeping accel just above zero (+0.05) to release ABS hold cleanly
   # without poisoning self.accel if immediate braking follows on the next frame.
   return float(max(gas, breakaway)), float(max(accel, 0.05))
@@ -174,16 +269,16 @@ def apply_ford_ice_launch_slew(
       gas_pressed or brake_pressed or not math.isfinite(gas) or not math.isfinite(v_ego)):
     return float(gas), 0.0
   if standstill:
-    # Cap standstill propulsion request at 1.10 m/s^2 (matching ABS Auto-Hold breakaway) so a raw +2.0 m/s^2
-    # launch request never slams into the torque converter right at 0.0->0.1 mph before slewing back down.
-    capped = min(float(gas), 1.10) if gas > 0.0 else float(gas)
-    seed = min(max(capped, 0.0), 0.85)
+    # Cap standstill propulsion request at 0.95 m/s^2 and seed at 0.60 m/s^2 so a launch request
+    # releases ABS Auto-Hold smoothly without a +1.9 m/s^2 torque-converter lurch (Route 4b Seg 3).
+    capped = min(float(gas), 0.95) if gas > 0.0 else float(gas)
+    seed = min(max(capped, 0.0), 0.60)
     return capped, seed
   if gas <= 0.0:
     return float(gas), 0.0
   if v_ego >= 6.0:
     return float(gas), float(gas)
-  max_jerk = float(np.interp(v_ego, [0.0, 3.5, 6.0], [2.2, 2.8, 3.6]))
+  max_jerk = float(np.interp(v_ego, [0.0, 3.5, 6.0], [1.8, 2.4, 3.2]))
   base = max(0.0, float(gas_last)) if math.isfinite(gas_last) else 0.0
   slewed = min(float(gas), base + max_jerk * max(dt, 1e-3))
   return slewed, slewed
@@ -258,11 +353,13 @@ class FordIceRpmShiftGuard:
   HANG_CONFIRM_HI_S = 0.32
   HANG_CONFIRM_MOD_S = 0.55
   LIFT_MAX_S = 1.25
-  RAMP_BACK_S = 0.25
+  RAMP_BACK_S = 0.50
+  POST_LIFT_CAP_S = 1.50
+  POST_LIFT_GAS_CAP = 1.15
   COOLDOWN_S = 0.85
   RPM_SHIFT_DROP = 400.0
   MAX_SPEED_MPS = 28.0
-  FIRST_GEAR_WOT_CAP = 1.85
+  FIRST_GEAR_WOT_CAP = 1.75
   FIRST_GEAR_WOT_MAX_V = 14.5
   FIRST_GEAR_WOT_RPM = 2450.0
 
@@ -275,6 +372,7 @@ class FordIceRpmShiftGuard:
     self._lift_peak_rpm = 0.0
     self._lift_rpm_target = 0.0
     self._ramp_s = 0.0
+    self._post_lift_cap_s = 0.0
     self._cooldown_s = 0.0
 
   @property
@@ -306,6 +404,8 @@ class FordIceRpmShiftGuard:
 
     if self._cooldown_s > 0.0:
       self._cooldown_s = max(0.0, self._cooldown_s - dt)
+    if self._post_lift_cap_s > 0.0:
+      self._post_lift_cap_s = max(0.0, self._post_lift_cap_s - dt)
 
     # Active zero-torque lift-off pulse: drop AccPrpl_A_Rq to INACTIVE_GAS (zero braking) until
     # the TCM completes the upshift (RPM drops >= 400 below peak/trigger) or LIFT_MAX_S elapses.
@@ -322,9 +422,15 @@ class FordIceRpmShiftGuard:
         self._lift_s = 0.0
         self._hang_s = 0.0
         self._ramp_s = self.RAMP_BACK_S
+        self._post_lift_cap_s = self.POST_LIFT_CAP_S
         self._cooldown_s = self.COOLDOWN_S
       else:
         return float(CarControllerParams.INACTIVE_GAS)
+
+    # Post-shift torque cap prevents slamming +1.5..+1.85 m/s^2 right back into the same hung gear
+    # after a lift-off (Route 4b Seg 1 double-lift bucking fix).
+    if self._post_lift_cap_s > 0.0 and gas > self.POST_LIFT_GAS_CAP:
+      gas = self.POST_LIFT_GAS_CAP
 
     # Smooth post-shift torque re-application so there is no driveline clunk after upshift.
     if self._ramp_s > 0.0:
@@ -337,16 +443,22 @@ class FordIceRpmShiftGuard:
       self._hang_s = 0.0
       return float(gas)
 
-    # Prevent full +2.00 m/s^2 ACC request in upper 1st gear from tripping 10R60's 4,200 RPM WOT hold
-    # while keeping crisp <= 1.85 m/s^2 launches (Seg 15 clean 1->2 shift at 2,630 RPM).
-    if v_ego < self.FIRST_GEAR_WOT_MAX_V and engine_rpm >= self.FIRST_GEAR_WOT_RPM and gas > self.FIRST_GEAR_WOT_CAP:
+    # Preventative 1st-gear WOT cap (speed-based, active even below 2,450 RPM):
+    # Route 4b Seg 1 showed +1.95..+2.00 m/s^2 at 6-12 mph (1,500-2,300 RPM) trips 10R60's WOT
+    # shift-hold map and locks 1st gear all the way to 19 mph / 3,620 RPM. Keeping 1st gear <= 1.55-1.65
+    # delivers a crisp launch with clean ~2,500 RPM 1->2 upshift and zero gear hang.
+    if v_ego < 8.0:
+      low_gear_cap = float(np.interp(max(0.0, v_ego), [3.0, 6.0, 8.0], [1.55, 1.60, 1.70]))
+      if gas > low_gear_cap:
+        gas = low_gear_cap
+    elif v_ego < self.FIRST_GEAR_WOT_MAX_V and engine_rpm >= self.FIRST_GEAR_WOT_RPM and gas > self.FIRST_GEAR_WOT_CAP:
       gas = self.FIRST_GEAR_WOT_CAP
 
-    # Dual-regime RPM trigger: brisk full-load launches use 3,300+ RPM; moderate-load 2nd/3rd-gear
-    # acceleration (gas <= 1.25 m/s^2) triggers earlier at 2,950-3,150 RPM (Seg 15 2nd-gear hang fix).
+    # Dual-regime RPM trigger: brisk full-load launches use 3,150+ RPM; moderate-load 2nd/3rd-gear
+    # acceleration (gas <= 1.25 m/s^2) triggers earlier at 2,850-3,050 RPM (Route 4b / Seg 15 fix).
     hi_load_frac = float(np.clip((gas - 1.20) / (1.45 - 1.20), 0.0, 1.0))
-    rpm_hi = float(np.interp(v_ego, [14.0, 20.0, self.MAX_SPEED_MPS], [3300.0, 3450.0, 3900.0]))
-    rpm_mod = float(np.interp(v_ego, [14.0, 20.0, 23.0, self.MAX_SPEED_MPS], [2950.0, 3150.0, 3450.0, 3900.0]))
+    rpm_hi = float(np.interp(v_ego, [14.0, 20.0, self.MAX_SPEED_MPS], [3150.0, 3300.0, 3800.0]))
+    rpm_mod = float(np.interp(v_ego, [14.0, 20.0, 23.0, self.MAX_SPEED_MPS], [2850.0, 3050.0, 3350.0, 3800.0]))
     rpm_trigger = rpm_mod + hi_load_frac * (rpm_hi - rpm_mod)
     confirm_s = self.HANG_CONFIRM_MOD_S + hi_load_frac * (self.HANG_CONFIRM_HI_S - self.HANG_CONFIRM_MOD_S)
 
@@ -628,6 +740,8 @@ class CarController(CarControllerBase):
     self.apply_lka_angle_last = 0.
     self.apply_lka_curvature_last = 0.
     self.stop_profile = LightningStopProfile() if CP.carFingerprint == CAR.FORD_F_150_LIGHTNING_MK1 else None
+    self.decel_request = EvDecelRequest() if CP.carFingerprint in FORD_EV_CARS else None
+    self.stop_bit = StopBit()
 
   def update(self, CC, CS, now_nanos):
     can_sends = []
@@ -886,97 +1000,112 @@ class CarController(CarControllerBase):
         else:
           self.bp_accel_last = accel
 
-      if self.CP.carFingerprint in FORD_ANGLE_CARS:
-        # Split brake pre-charge vs brake decel and clean release across all angle-steering Ford/Lincoln
-        # platforms (BluePilot 7.1 fleet-proven on CAN-FD & C2/CD4, AviatorPilot-tuned on CD6 & EV):
-        # - Lets Ford EVs (Mach-E, F-150 Lightning) use smooth motor regen via AccPrpl_A_Rq down to -0.34 m/s^2
-        #   before engaging hydraulic ABS pre-charge/decel, and lets ICE/hybrid models coast naturally.
-        # - Only latches ABS AccStopStat_B_Rq standstill hold once actually at rest (< 0.3 m/s or standstill)
-        #   so distance-controlled Force Stops glide smoothly all the way to the stop line.
-        is_cd6 = self.CP.carFingerprint in FORD_CD6_CARS
-        is_ev = self.CP.carFingerprint in FORD_EV_CARS
-        if is_ev:
-          # Let Ford EVs (Lightning, Mach-E; Issue #32) use the full -0.50 m/s^2 AccPrpl_A_Rq motor-regen
-          # window before engaging hydraulic ABS pre-charge (-0.42) and friction braking (-0.50).
-          release_thresh = -0.15
-          precharge_thresh = -0.42
-          brake_thresh = -0.50
-        elif is_cd6:
-          release_thresh = -0.08
-          precharge_thresh = -0.18
-          brake_thresh = -0.22
+      stop_bit = self.stop_bit.update(stopping, CS.out.vEgo, CS.out.standstill)
+      coast_allowed = (
+        actuators.longControlState == LongCtrlState.pid and len(CC.orientationNED) == 3 and
+        CS.out.vEgo >= BRAKE_HYSTERESIS_MIN_SPEED and not (CS.out.standstill or CS.out.cruiseState.standstill) and
+        CS.out.canValid and not (CS.out.canTimeout or CS.out.accFaulted or CS.out.brakePressed or CS.out.gasPressed) and
+        not (fcw_alert or CS.out.stockFcw or CS.out.stockAeb or CC.driverMonitoringEscalation)
+      )
+      standstill_hold = stop_bit
+      standstill_launch_safe = (
+        not standstill_hold and not stopping and CS.out.standstill and
+        not CS.out.brakePressed and
+        not (fcw_alert or CS.out.stockFcw or CS.out.stockAeb or CC.driverMonitoringEscalation) and
+        CS.out.canValid and not (CS.out.canTimeout or CS.out.accFaulted)
+      )
+      downhill_launch_release = (
+        standstill_launch_safe and
+        ((accel > 0.15 and gas > 0.15) or (accel >= 0.05 and gas >= 0.40 and CS.out.vEgo < 0.5))
+      )
+      clear_road_release = (
+        self.brake_release_inputs is not None and
+        actuators.longControlState == LongCtrlState.pid and accel >= 0.02 and gas >= 0.02 and
+        len(CC.orientationNED) == 3 and accel_pitch_compensated >= 0.08 and
+        CS.out.vEgo >= 5. and not (CS.out.standstill or CS.out.cruiseState.standstill) and
+        CS.out.canValid and not (CS.out.canTimeout or CS.out.accFaulted or CS.out.brakePressed or CS.out.gasPressed) and
+        not (fcw_alert or CS.out.stockFcw or CS.out.stockAeb or CC.driverMonitoringEscalation) and
+        self.brake_release_inputs.clear_road(now_nanos, CS.out.vEgo)
+      )
+      manual_turn_coast_release = (
+        manual_turn_coast and not standstill_hold and not stopping and actuators.accel > -0.25
+      )
+      decel_request = self.brake_request
+      if self.decel_request is not None:
+        # Ford EVs (Mach-E, F-150 Lightning): StarPilot 7.1.3 EvDecelRequest keeps AccBrkDecel_B_Rq=0
+        # down to -0.45 m/s^2 so smooth motor regen via AccPrpl_A_Rq (down to -2.0 m/s^2) handles
+        # everyday slowing without friction-brake drag, while coast_allowed suppresses pre-charge
+        # and brake lights on light coasting above -0.14 m/s^2 and downhill_launch_release frees
+        # standstill brake hold cleanly on slight downhill launches (Issue #33).
+        brake_on, brake_off = (BRAKE_ACTUATE_ON, BRAKE_ACTUATE_OFF) if coast_allowed else (BRAKE_HOLD_ON, BRAKE_HOLD_OFF)
+        if not CC.longActive or manual_turn_coast_release or downhill_launch_release or clear_road_release:
+          self.brake_request = False
+        elif standstill_hold:
+          self.brake_request = True
+        elif accel_pitch_compensated > brake_off:
+          self.brake_request = False
+        elif accel_pitch_compensated < brake_on:
+          self.brake_request = True
+        decel_request = self.decel_request.update(
+          accel_pitch_compensated, coast_allowed=coast_allowed,
+          brake_request=self.brake_request, long_active=CC.longActive,
+        )
+        if manual_turn_coast_release or downhill_launch_release:
+          decel_request = False
+        if CC.longActive and coast_allowed:
+          gas = CarControllerParams.INACTIVE_GAS if decel_request else float(np.clip(accel, EV_PRPL_MIN, ACCEL_MAX_TAKEOFF))
+        if standstill_hold:
+          gas = CarControllerParams.INACTIVE_GAS
+        self.precharge_request = self.brake_request
+        acc_stopping = standstill_hold
+      elif self.CP.carFingerprint in FORD_ANGLE_CARS:
+        # ICE / Hybrid angle-steering Ford/Lincoln platforms: gate coast hysteresis strictly on
+        # coast_allowed so low-speed/FCW/AEB/invalid-CAN/no-pitch always retain full brake hold,
+        # while high-speed coasting uses split precharge/decel hysteresis with clean release.
+        if coast_allowed:
+          is_cd6 = self.CP.carFingerprint in FORD_CD6_CARS
+          precharge_on = -0.18 if is_cd6 else BRAKE_ACTUATE_ON
+          brake_on = -0.22 if is_cd6 else -0.18
+          brake_off = -0.08 if is_cd6 else BRAKE_ACTUATE_OFF
         else:
-          release_thresh = -0.06
-          precharge_thresh = -0.14
-          brake_thresh = -0.18
-        standstill_hold = stopping and (CS.out.standstill or CS.out.vEgo < 0.3)
-        standstill_launch_safe = (
-          not standstill_hold and not stopping and CS.out.standstill and
-          not CS.out.brakePressed and
-          not (fcw_alert or CS.out.stockFcw or CS.out.stockAeb or CC.driverMonitoringEscalation) and
-          not (self.brake_release_inputs is not None and (not CS.out.canValid or CS.out.canTimeout or CS.out.accFaulted))
-        )
-        downhill_launch_release = (
-          standstill_launch_safe and
-          ((accel > 0.15 and gas > 0.15) or (accel >= 0.05 and gas >= 0.40 and CS.out.vEgo < 0.5))
-        )
-        ev_mid_stop_hold = is_ev and stopping and self.brake_request
-        clear_road_release = (
-          self.brake_release_inputs is not None and
-          actuators.longControlState == LongCtrlState.pid and accel >= 0.02 and gas >= 0.02 and
-          len(CC.orientationNED) == 3 and accel_pitch_compensated >= 0.08 and
-          CS.out.vEgo >= 5. and not (CS.out.standstill or CS.out.cruiseState.standstill) and
-          CS.out.canValid and not (CS.out.canTimeout or CS.out.accFaulted or CS.out.brakePressed or CS.out.gasPressed) and
-          not (fcw_alert or CS.out.stockFcw or CS.out.stockAeb or CC.driverMonitoringEscalation) and
-          self.brake_release_inputs.clear_road(now_nanos, CS.out.vEgo)
-        )
-        guarded_brake_hold = (
-          self.brake_release_inputs is not None and self.brake_request and
-          not clear_road_release and not downhill_launch_release and accel_pitch_compensated <= 0.3
-        )
-        if not CC.longActive:
+          precharge_on = brake_on = BRAKE_HOLD_ON
+          brake_off = BRAKE_HOLD_OFF
+        if self.brake_request:
+          self.precharge_request = True
+        if not CC.longActive or manual_turn_coast_release or downhill_launch_release or clear_road_release:
           self.precharge_request = False
           self.brake_request = False
-        elif manual_turn_coast and not standstill_hold and not stopping and actuators.accel > -0.25:
-          # Pure foot-off-gas coast through hard manual turn: no hydraulic pre-charge or brake drag
-          # (real lead/stop/FCW braking <= -0.25 m/s^2 still engages hydraulic brakes immediately).
-          self.precharge_request = False
-          self.brake_request = False
-        elif guarded_brake_hold:
+        elif standstill_hold:
           self.precharge_request = True
           self.brake_request = True
-        elif (downhill_launch_release or clear_road_release or
-              (not standstill_hold and not ev_mid_stop_hold and accel_pitch_compensated > release_thresh)):
+        elif accel_pitch_compensated > brake_off:
           self.precharge_request = False
           self.brake_request = False
         else:
-          if standstill_hold or accel_pitch_compensated < precharge_thresh:
+          if accel_pitch_compensated < precharge_on:
             self.precharge_request = True
-          if standstill_hold or accel_pitch_compensated < brake_thresh:
+          if accel_pitch_compensated < brake_on:
             self.brake_request = True
         if standstill_hold:
           gas = CarControllerParams.INACTIVE_GAS
+        decel_request = self.brake_request
         acc_stopping = standstill_hold
       else:
-        if accel_pitch_compensated > 0.3 or not CC.longActive:
+        brake_on, brake_off = (BRAKE_ACTUATE_ON, BRAKE_ACTUATE_OFF) if coast_allowed else (BRAKE_HOLD_ON, BRAKE_HOLD_OFF)
+        if not CC.longActive or clear_road_release:
           self.brake_request = False
-        elif accel_pitch_compensated < 0.0:
+        elif accel_pitch_compensated > brake_off:
+          self.brake_request = False
+        elif accel_pitch_compensated < brake_on:
           self.brake_request = True
-        elif (self.brake_request and self.brake_release_inputs is not None and
-              actuators.longControlState == LongCtrlState.pid and accel >= 0.02 and gas >= 0.02 and
-              len(CC.orientationNED) == 3 and accel_pitch_compensated >= 0.08 and
-              CS.out.vEgo >= 5. and not (CS.out.standstill or CS.out.cruiseState.standstill) and
-              CS.out.canValid and not (CS.out.canTimeout or CS.out.accFaulted or CS.out.brakePressed or CS.out.gasPressed) and
-              not (fcw_alert or CS.out.stockFcw or CS.out.stockAeb or CC.driverMonitoringEscalation) and
-              self.brake_release_inputs.clear_road(now_nanos, CS.out.vEgo)):
-          self.brake_request = False
         self.precharge_request = self.brake_request
-        acc_stopping = stopping and (CS.out.standstill or CS.out.vEgo < 0.3)
+        decel_request = self.brake_request
+        acc_stopping = stop_bit
 
       # TODO: look into using the actuators packet to send the desired speed
       can_sends.append(fordcan.create_acc_msg(
         self.packer, self.CAN, CC.longActive, gas, accel, acc_stopping, self.brake_request,
-        v_ego_kph=V_CRUISE_MAX, precharge_request=self.precharge_request,
+        v_ego_kph=V_CRUISE_MAX, precharge_request=self.precharge_request, decel_request=decel_request,
       ))
 
       self.accel = accel

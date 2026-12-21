@@ -5,23 +5,25 @@ from opendbc.car.ford.values import CAR, FordFlags
 from opendbc.car.structs import CarParams
 
 LIGHTNING_EPS_ADDRESS = 0x730
-FORD_ESSENTIAL_ECU_ADDRESSES = frozenset({0x706, 0x730, 0x760, 0x764})
+ESSENTIAL_ECU_ADDRESSES = frozenset({0x706, 0x730, 0x760, 0x764})
+FORD_ESSENTIAL_ECU_ADDRESSES = ESSENTIAL_ECU_ADDRESSES
 
 
-def ford_normal_bus_layout_present(finger: dict[int, dict]) -> bool:
-  """Return True when live passive CAN fingerprint matches a normal Ford PT + camera steering bus."""
+def normal_bus_layout_present(finger):
   if not finger:
     return False
-  for (bus, addr), expected_len in NORMAL_BUS0_LAYOUT.items():
-    if finger.get(bus, {}).get(addr) != expected_len:
-      return False
-  return any(finger.get(bus, {}).get(addr) == expected_len for (bus, addr), expected_len in CAMERA_STEERING_LAYOUT.items())
+  if any(finger.get(bus, {}).get(addr) != length for (bus, addr), length in NORMAL_BUS0_LAYOUT.items()):
+    return False
+  return any(finger.get(bus, {}).get(addr) == length for (bus, addr), length in CAMERA_STEERING_LAYOUT.items())
 
 
-def ford_essential_ecu_count(car_fw) -> int:
-  """Count distinct essential Ford platform ECUs that replied on normal bus 0/4."""
+def essential_ecu_count(car_fw):
   return len({fw.address for fw in car_fw if fw.brand == 'ford' and not fw.logging and
-              fw.bus in (0, 4) and fw.address in FORD_ESSENTIAL_ECU_ADDRESSES})
+              fw.bus in (0, 4) and fw.address in ESSENTIAL_ECU_ADDRESSES})
+
+
+ford_normal_bus_layout_present = normal_bus_layout_present
+ford_essential_ecu_count = essential_ecu_count
 
 
 def normal_bus0_queries():

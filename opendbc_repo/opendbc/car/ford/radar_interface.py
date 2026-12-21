@@ -21,6 +21,12 @@ DELPHI_MRR_MIN_LONG_RANGE_DIST = 30  # meters
 DELPHI_MRR_CLUSTER_THRESHOLD = 5  # meters, lateral distance and relative velocity are weighted
 DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES = 33  # BluePilot: ~1 s hold after Reverse -> Drive un-freeze
 STEER_ASSIST_DATA_ADDR = 0x3D7
+STEER_ASSIST_RATE_HZ = 20
+STEER_ASSIST_MIN_SAMPLES = 4  # distance is in 0.1 m steps, 2 m/s per frame
+STEER_ASSIST_BRIDGE_FRAMES = 20
+STEER_ASSIST_BRIDGE_DIST = 3.
+RAW_VREL_MATCH_DIST, RAW_VREL_MATCH_LATERAL = 1.5, 1.5
+RAW_VREL_MAX_JUMP = 5.  # roadside clutter beside a moving lead reads about -v_ego
 
 RAW_RADAR_MSG_COUNT = 22
 RAW_RADAR_LAST_ADDR = DELPHI_MRR_RADAR_START_ADDR + RAW_RADAR_MSG_COUNT - 1
@@ -29,11 +35,23 @@ RAW_RADAR_HOLD_NS = 500_000_000
 # radarState.lead*.radarTrackId is Int32
 RAW_RADAR_TRACK_ID_BASE = 1 << 30
 RAW_RADAR_TRACK_ID_SPAN = 1 << 30
+# (lateral m, lateral per m of range) of raw detections vs the aligned Ford target, fit on 6 Lightning drives
+RAW_LATERAL_PRIOR = {CAR.FORD_F_150_LIGHTNING_MK1: (-.26, -.0059)}
+RAW_LATERAL_PRIOR_WEIGHT = 50.
+RAW_LATERAL_FORGET = .9995
+RAW_LATERAL_GATE_NEAR, RAW_LATERAL_GATE_FAR, RAW_LATERAL_SETTLE = .8, 2., 300
+RAW_LATERAL_MIN_DIST, RAW_LATERAL_MAX_DIST = 8., 100.
+RAW_LATERAL_MATCH = 2.5
 
 
 def raw_radar_enabled(CP) -> bool:
-  return (CP.carFingerprint == CAR.FORD_F_150_LIGHTNING_MK1 and bool(CP.flags & FordFlags.CANFD) and
+  return (CP.carFingerprint in (CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_MUSTANG_MACH_E_MK1) and bool(CP.flags & FordFlags.CANFD) and
           not CP.radarUnavailable and DBC[CP.carFingerprint].get(Bus.radar) == RADAR.STEER_ASSIST_DATA)
+
+
+# Mach-E keeps raw Doppler for its Ford target only: raw ranging there quadrupled lead source switches for no smoothing gain
+def raw_radar_lead_enabled(CP) -> bool:
+  return raw_radar_enabled(CP) and CP.carFingerprint == CAR.FORD_F_150_LIGHTNING_MK1
 
 
 @dataclass
@@ -108,6 +126,27 @@ def _create_steer_assist_radar_can_parser(CP) -> CANParser:
   return CANParser(RADAR.STEER_ASSIST_DATA, [("Steer_Assist_Data", 20)], CanBus(CP).camera)
 
 
+class LateralOffset:
+  def __init__(self, offset: float, slope: float):
+    self.p = np.diag([RAW_LATERAL_PRIOR_WEIGHT, RAW_LATERAL_PRIOR_WEIGHT * 40. ** 2])
+    self.q = self.p @ np.array([offset, slope])
+    self.samples = 0
+
+  def estimate(self) -> tuple[float, float]:
+    offset, slope = np.linalg.solve(self.p, self.q)
+    return float(offset), float(slope)
+
+  def update(self, distance: float, residual: float) -> None:
+    offset, slope = self.estimate()
+    gate = RAW_LATERAL_GATE_NEAR + (RAW_LATERAL_GATE_FAR - RAW_LATERAL_GATE_NEAR) * np.exp(-self.samples / RAW_LATERAL_SETTLE)
+    if abs(residual - offset - slope * distance) > gate:
+      return
+    x = np.array([1., distance])
+    self.p = RAW_LATERAL_FORGET * self.p + np.outer(x, x)
+    self.q = RAW_LATERAL_FORGET * self.q + x * residual
+    self.samples += 1
+
+
 class RawRadar:
   """Ported from BluePilot 4's DELPHI_MRR_64 parser. Scans 2 and 3 are the +-60 m/s Doppler modes."""
 
@@ -124,6 +163,10 @@ class RawRadar:
     self.track_id = 0
     self.last_good_nanos = 0
     self.pts: list[structs.RadarData.RadarPoint] = []
+    self.lateral = LateralOffset(*RAW_LATERAL_PRIOR.get(CP.carFingerprint, (0., 0.)))
+    self.scan_offset = self.lateral.estimate()
+    self.detections: list[tuple[float, float]] = []
+    self.detections_fresh = False
 
   def update(self, can_strings) -> None:
     self.updated_messages.update(self.rcp.update(can_strings))
@@ -144,6 +187,7 @@ class RawRadar:
     header = int(self.rcp.vl["MRR_Detection_001"]["CAN_SCAN_INDEX_2LSB_01_01"])
     if header not in (2, 3):
       return
+    offset, slope = self.scan_offset
 
     for ii in range(1, RAW_RADAR_MSG_COUNT + 1):
       msg = self.rcp.vl[f"MRR_Detection_{ii:03d}"]
@@ -155,13 +199,27 @@ class RawRadar:
         if header == 3 and dist < DELPHI_MRR_MIN_LONG_RANGE_DIST:
           continue
         azimuth = msg[f"CAN_DET_AZIMUTH_{ii:02d}_{iii:02d}"]
-        y_rel = sin(azimuth) * dist  # left is positive in this format
+        d_rel = cos(azimuth) * dist
+        y_rel = sin(azimuth) * dist - offset - slope * d_rel  # left is positive in this format
         if abs(y_rel) > RAW_RADAR_MAX_LATERAL:
           continue
-        self.points.append([cos(azimuth) * dist, y_rel * 2, msg[f"CAN_DET_RANGE_RATE_{ii:02d}_{iii:02d}"] * 2])
+        self.points.append([d_rel, y_rel * 2, msg[f"CAN_DET_RANGE_RATE_{ii:02d}_{iii:02d}"] * 2])
 
     if header == 3:
+      self.detections = [(p[0], p[1] / 2 + offset + slope * p[0]) for p in self.points]
+      self.detections_fresh = True
       self._cluster()
+      self.scan_offset = self.lateral.estimate()
+
+  def learn_lateral(self, distance: float, y_rel: float) -> None:
+    if not self.detections_fresh or not RAW_LATERAL_MIN_DIST <= distance <= RAW_LATERAL_MAX_DIST:
+      return
+    self.detections_fresh = False
+    offset, slope = self.lateral.estimate()
+    expected = y_rel + offset + slope * distance
+    matched = [y for d, y in self.detections if abs(d - distance) < max(2., .05 * distance) and abs(y - expected) < RAW_LATERAL_MATCH]
+    if matched:
+      self.lateral.update(distance, sum(matched) / len(matched) - y_rel)
 
   def _cluster(self) -> None:
     prev_keys = [[c.dRel, c.yRel * 2, c.vRel * 2] for c in self.clusters]
@@ -200,7 +258,9 @@ class RadarInterface(RadarInterfaceBase):
     self.clusters: list[Cluster] = []
     self.generic_canfd_lead = (CP.carFingerprint in FORD_CANFD_CARS and bool(CP.flags & FordFlags.CANFD) and
                                not CP.flags & ~int(FordFlags.CANFD | FordFlags.HAS_BSM))
-    self.v_rel_history = deque(maxlen=10)
+    self.v_rel_history: deque[float] = deque(maxlen=STEER_ASSIST_RATE_HZ)
+    self.lost_point: structs.RadarData.RadarPoint | None = None
+    self.lost_frames = 0
 
     self.updated_messages = set()
     self.radar = DBC[CP.carFingerprint].get(Bus.radar)
@@ -294,49 +354,58 @@ class RadarInterface(RadarInterfaceBase):
     # Preserve source-owned camera leads with current health, sentinel, and distance gates.
     msg = self.rcp.vl["Steer_Assist_Data"]
     distance = msg["CmbbObjDistLong_L_Actl"]
-    lat_dist = msg["CmbbObjDistLat_L_Actl"]
-    raw_velocity = msg["CmbbObjRelLong_V_Actl"]
+    y_rel = msg["CmbbObjDistLat_L_Actl"]
     if (not self.rcp.can_valid or msg["CmbbObjConfdnc_D_Stat"] <= 0 or
-        distance <= 0 or distance >= 102.15 or lat_dist >= 25.45):
-      self.pts.pop(0, None)
-      self.v_rel_history.clear()
+        distance <= 0 or distance >= 102.15 or y_rel >= 25.45):
+      lost = self.pts.pop(0, None)
+      if lost is not None:
+        self.lost_point, self.lost_frames = lost, 0
+      self.lost_frames += 1
+      if self.lost_frames > STEER_ASSIST_BRIDGE_FRAMES:
+        self.lost_point = None
+        self.v_rel_history.clear()
       return
-    velocity = 0.0 if raw_velocity >= 0.05 else raw_velocity
-    new_track = 0 not in self.pts
-    if new_track:
+    velocity = msg["CmbbObjRelLong_V_Actl"]
+    previous = self.pts.get(0)
+    frames = 1
+    expected = previous.dRel if previous is not None else 0.
+    if previous is None and self.lost_point is not None:
+      frames = self.lost_frames + 1
+      expected = self.lost_point.dRel + self.lost_point.vRel * frames / STEER_ASSIST_RATE_HZ
+      if abs(expected - distance) < STEER_ASSIST_BRIDGE_DIST:
+        previous = self.pts[0] = self.lost_point
+    self.lost_point = None
+    if previous is None:
+      self.v_rel_history.clear()
       self.pts[0] = structs.RadarData.RadarPoint()
       self.pts[0].trackId = self.track_id
       self.track_id += 1
+    elif abs(velocity) < 1e-2:
+      self.v_rel_history.extend([(distance - previous.dRel) / frames] * frames)
+      velocity = sum(self.v_rel_history) * STEER_ASSIST_RATE_HZ / max(len(self.v_rel_history), STEER_ASSIST_MIN_SAMPLES)
+    else:
       self.v_rel_history.clear()
-    elif abs(self.pts[0].dRel - distance) > 5.0:
-      # Distance jump indicates a new object; cut track cleanly before differentiating dRel.
+    if abs(msg["CmbbObjRelLong_V_Actl"]) < 1e-2 and len(self.v_rel_history) < STEER_ASSIST_RATE_HZ:
+      velocity = self._raw_doppler(distance, y_rel, velocity, previous.vRel if previous is not None else None)
+    if previous is not None and (abs(previous.vRel - velocity) > 2.0 or abs(expected - distance) > 5.0):
       self.pts[0].trackId = self.track_id
       self.track_id += 1
       self.v_rel_history.clear()
-    elif abs(velocity) < 1e-2:
-      d_step = distance - self.pts[0].dRel
-      # Filter close stopped-lead 1-LSB brake-dive rebound jitter (distance < 10 m, |d_step| <= 0.15 m
-      # over the first 3 ticks) so post-stop suspension rebound (+0.1 m on tick 1) never injects a
-      # +2.0 m/s phantom lead departure, while immediate larger/mid-range openings keep full 20 Hz response (Issue #27).
-      self.v_rel_history.append(d_step)
-      if distance < 10.0 and len(self.v_rel_history) < 4 and abs(d_step) <= 0.15:
-        velocity = 0.0
-      else:
-        velocity = sum(self.v_rel_history) / (len(self.v_rel_history) * 0.05)
-      # CAN-FD Steer_Assist_Data clamps CmbbObjRelLong_V_Actl <= 0, so positive opening speed is
-      # differentiated from 0.1 m quantized dRel; avoid spurious track cuts on normal launch bursts.
-      if abs(self.pts[0].vRel - velocity) > 3.5:
-        self.pts[0].trackId = self.track_id
-        self.track_id += 1
-        self.v_rel_history.clear()
-    else:
-      self.v_rel_history.clear()
-      if abs(self.pts[0].vRel - velocity) > 2.0:
-        self.pts[0].trackId = self.track_id
-        self.track_id += 1
     self.pts[0].dRel = distance
-    self.pts[0].yRel = lat_dist
+    self.pts[0].yRel = y_rel
     self.pts[0].vRel = velocity
+    if self.raw is not None:
+      self.raw.learn_lateral(distance, y_rel)
+
+  def _raw_doppler(self, distance: float, y_rel: float, fallback: float, last_v_rel: float | None) -> float:
+    if self.raw is None:
+      return fallback
+    matches = [p for p in self.raw.pts if abs(p.dRel - distance) < max(RAW_VREL_MATCH_DIST, .1 * distance) and
+               abs(p.yRel - y_rel) < RAW_VREL_MATCH_LATERAL and
+               (last_v_rel is None or abs(p.vRel - last_v_rel) < RAW_VREL_MAX_JUMP)]
+    if not matches:
+      return fallback
+    return min(matches, key=lambda p: abs(p.dRel - distance)).vRel
 
   def _update_delphi_esr(self):
     for ii in sorted(self.updated_messages):

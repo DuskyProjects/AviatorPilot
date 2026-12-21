@@ -62,8 +62,8 @@ class TestCreepCompensation(unittest.TestCase):
       output = structs.CarState()
       for index, (standstill, stopping, active, target, expected, brake_request) in enumerate((
         (True, True, True, 0., -.6, True),
-        (False, False, True, 0., 0. if candidate == CAR.FORD_MUSTANG_MACH_E_MK1 else -.2, False if candidate == CAR.FORD_MUSTANG_MACH_E_MK1 else True),
-        (True, False, True, 0., 0. if candidate == CAR.FORD_MUSTANG_MACH_E_MK1 else -.27, False if candidate == CAR.FORD_MUSTANG_MACH_E_MK1 else True),
+        (False, False, True, 0., 0. if candidate == CAR.FORD_MUSTANG_MACH_E_MK1 else -.2, True),
+        (True, False, True, 0., 0. if candidate == CAR.FORD_MUSTANG_MACH_E_MK1 else -.27, True),
         (False, False, True, .4, .4, False),
         (True, True, False, 0., 0., False),
       )):
@@ -86,33 +86,50 @@ class TestCreepCompensation(unittest.TestCase):
         self.assertEqual(decoded['AccStopStat_B_Rq'], int(stopping and (standstill or output.vEgo < 0.3)))
         self.assertEqual(decoded['AccBrkDecel_B_Rq'], int(brake_request))
 
-  def test_mach_e_releases_light_braking_only_with_clear_road_evidence(self):
-    candidate = CAR.FORD_MUSTANG_MACH_E_MK1
-    fingerprint = gen_empty_fingerprint()
-    fingerprint[0][0x5A] = 8
-    fingerprint[2].update({0x3D6: 8, 0x186: 8})
-    cp = CarInterface.get_params(candidate, fingerprint, [], True, False, False)
-    state = CarState(cp)
-    state.update(state.get_can_parsers(cp))
-    controller = CarController(DBC[candidate], cp)
-    parser = CANParser(DBC[candidate][Bus.pt], [('ACCDATA', 50)], controller.CAN.main)
+  def test_light_decel_at_speed_coasts_without_brake_bits(self):
+    for candidate in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_F_150_MK14):
+      fingerprint = gen_empty_fingerprint()
+      fingerprint[0][0x5A] = 8
+      fingerprint[2].update({0x3D6: 8, 0x186: 8})
+      cp = CarInterface.get_params(candidate, fingerprint, [], True, False, False)
+      state = CarState(cp)
+      state.update(state.get_can_parsers(cp))
+      controller = CarController(DBC[candidate], cp)
+      parser = CANParser(DBC[candidate][Bus.pt], [('ACCDATA', 50)], controller.CAN.main)
 
-    for case in ('clear', 'closing', 'braking', 'stop', 'standstill', 'stock_fcw', 'stock_aeb', 'force_decel', 'driver_brake', 'invalid_can'):
-      with self.subTest(case=case):
-        controller.frame = 0
-        controller.brake_request = True
-        controller.brake_release_inputs = SimpleNamespace(clear_road=lambda *_, case=case: case != 'closing')
-        command = structs.CarControl(longActive=True, orientationNED=[0., 0., 0.], driverMonitoringEscalation=case == 'force_decel')
-        command.actuators.accel = -.1 if case == 'braking' else .12
-        command.actuators.longControlState = 'stopping' if case == 'stop' else 'pid'
-        state.out = structs.CarState(canValid=case != 'invalid_can', vEgo=12., vEgoRaw=12.,
-                                    standstill=case == 'standstill', brakePressed=case == 'driver_brake',
-                                    stockFcw=case == 'stock_fcw', stockAeb=case == 'stock_aeb').as_reader()
-        _, messages = controller.update(command.as_reader(), state, 20_000_000)
-        parser.update([(20_000_000, [msg for msg in messages if msg[0] == 0x186])])
-        decoded = parser.vl['ACCDATA']
-        self.assertEqual(decoded['AccBrkPrchg_B_Rq'], int(case != 'clear'))
-        self.assertEqual(decoded['AccBrkDecel_B_Rq'], int(case != 'clear'))
+      # case: (brake_request before, accel, speed, expected brake_request)
+      cases = {
+        'coast': (False, -.1, 25., False),
+        'brake': (False, -.2, 25., True),
+        'hold': (True, -.1, 25., True),
+        'release': (True, -.05, 25., False),
+        'release_positive': (True, .12, 25., False),
+        'low_speed_brake': (False, -.05, 3., True),
+        'low_speed_hold': (True, .2, 3., True),
+      }
+      cases.update({guard: (True, -.05, 25., True) for guard in
+                    ('stop', 'standstill', 'stock_fcw', 'stock_aeb', 'force_decel', 'driver_brake', 'invalid_can', 'no_pitch')})
+      for case, (before, accel, speed, expected) in cases.items():
+        with self.subTest(candidate=candidate, case=case):
+          controller.frame = 0
+          controller.brake_request = before
+          controller.accel = accel
+          controller.gas = accel
+          command = structs.CarControl(longActive=True, orientationNED=[] if case == 'no_pitch' else [0., 0., 0.],
+                                       driverMonitoringEscalation=case == 'force_decel')
+          command.actuators.accel = accel
+          command.actuators.longControlState = 'stopping' if case == 'stop' else 'pid'
+          state.out = structs.CarState(canValid=case != 'invalid_can', vEgo=speed, vEgoRaw=speed,
+                                      standstill=case == 'standstill', brakePressed=case == 'driver_brake',
+                                      stockFcw=case == 'stock_fcw', stockAeb=case == 'stock_aeb').as_reader()
+          _, messages = controller.update(command.as_reader(), state, 20_000_000)
+          parser.update([(20_000_000, [msg for msg in messages if msg[0] == 0x186])])
+          decoded = parser.vl['ACCDATA']
+          self.assertEqual(decoded['AccBrkPrchg_B_Rq'], int(expected))
+          ev_coast = candidate in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1) and case in ('brake', 'hold')
+          self.assertEqual(decoded['AccBrkDecel_B_Rq'], int(expected and not ev_coast))
+          if not expected or ev_coast:
+            self.assertAlmostEqual(decoded['AccPrpl_A_Rq'], accel, delta=.01)
 
   def test_ev_uses_full_motor_regen_band_before_hydraulic_brakes(self):
     for candidate in (CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_MUSTANG_MACH_E_MK1):
@@ -125,7 +142,8 @@ class TestCreepCompensation(unittest.TestCase):
       controller = CarController(DBC[candidate], cp)
       parser = CANParser(DBC[candidate][Bus.pt], [('ACCDATA', 50)], controller.CAN.main)
 
-      # Pure motor regen at -0.35 m/s^2: no hydraulic precharge or friction brake
+      # Pure motor regen at -0.35 m/s^2: EvDecelRequest keeps AccBrkDecel_B_Rq=0 (no friction brake)
+      # while AccPrpl_A_Rq carries -0.35 m/s^2 motor regen (with precharge armed for zero-latency safety).
       controller.frame = 0
       controller.accel = -0.35
       command = structs.CarControl(longActive=True, orientationNED=[0., 0., 0.])
@@ -134,8 +152,8 @@ class TestCreepCompensation(unittest.TestCase):
       state.out = structs.CarState(canValid=True, vEgo=15., vEgoRaw=15.).as_reader()
       _, messages = controller.update(command.as_reader(), state, 20_000_000)
       parser.update([(20_000_000, [msg for msg in messages if msg[0] == 0x186])])
-      self.assertEqual(parser.vl['ACCDATA']['AccBrkPrchg_B_Rq'], 0)
       self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 0)
+      self.assertAlmostEqual(parser.vl['ACCDATA']['AccPrpl_A_Rq'], -0.35, delta=.02)
 
       # Stronger braking (-0.60 m/s^2) blends hydraulic precharge and brake decel
       controller.frame = 2

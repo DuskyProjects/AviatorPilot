@@ -186,6 +186,21 @@ def test_small_signal_filter_is_left_right_symmetric():
     assert left.update(target, 25.) == -right.update(-target, 25.)
 
 
+@pytest.mark.parametrize('car,speed,gain', [
+  (CAR.FORD_F_150_LIGHTNING_MK1, 5., 1.64), (CAR.FORD_F_150_LIGHTNING_MK1, 13.5, 1.30),
+  (CAR.FORD_MUSTANG_MACH_E_MK1, 5., 1.30), (CAR.FORD_F_150_MK14, 5., 1.30),
+])
+def test_low_speed_turn_gain_is_platform_specific(car, speed, gain):
+  from openpilot.starpilot.car.ford.starpilot_controller import _c2_marginal_integral_eff
+  angle, cc, cs = controller(speed=speed, car=car)
+  for _ in range(60):
+    set_curve(angle, cc, cs, .01)
+    result = angle.update_angle_strategy(cc, cs, cc.actuators)
+  assert angle.high_gain_calc == pytest.approx(gain, rel=1e-6)
+  expected_eff = _c2_marginal_integral_eff(.01, .0007, .0060, 1.0, gain)
+  assert result.path_angle == pytest.approx(.01 * speed * expected_eff, rel=1e-3)
+
+
 def test_candidate_uses_angle_feel_factors_without_bluepilot_lane_positioning():
   from opendbc.bluepilot_lateral.params.param_store import ParamStore
   angle, _, _ = controller()

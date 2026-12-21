@@ -58,10 +58,10 @@ class TestDeepAuditBatchA(unittest.TestCase):
                                                   lead_two=(3.0, 0.0, 0.0))
     self.assertAlmostEqual(g_l2, 0.6, places=4)
 
-    # Clear path with fresh radar launches gas to gentle breakaway (0.75-1.10) without lunging or poisoning self.accel!
+    # Clear path with fresh radar launches gas to gentle breakaway (0.55-0.85) without lunging or poisoning self.accel!
     g_ok, a_ok = apply_ford_standstill_breakaway_gas(**common, radar_valid=True, lead_one=None)
-    self.assertGreaterEqual(g_ok, 0.80)
-    self.assertLessEqual(g_ok, 1.10)
+    self.assertGreaterEqual(g_ok, 0.62)
+    self.assertLessEqual(g_ok, 0.85)
     self.assertAlmostEqual(a_ok, 0.6, places=4)  # max(0.6, 0.05) = 0.6, NOT breakaway!
 
   def test_ford_ice_launch_slew_and_chill_curve_coast_brake(self):
@@ -69,17 +69,17 @@ class TestDeepAuditBatchA(unittest.TestCase):
     from opendbc.car.ford.values import CAR
     from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
 
-    # 1. Ford 10-speed ICE launch slew: standstill seeds <= 0.85, then ramps smoothly at 2.2-2.8 m/s^3 (zero +2.0 slam!)
+    # 1. Ford 10-speed ICE launch slew: standstill seeds <= 0.60, then ramps smoothly at 1.8-2.4 m/s^3 (zero +2.0 slam!)
     _, last = apply_ford_ice_launch_slew(
       1.1, 0.0, 0.0, CAR.LINCOLN_AVIATOR_MK2,
       long_active=True, stopping=False, standstill=True, gas_pressed=False, brake_pressed=False,
     )
-    self.assertAlmostEqual(last, 0.85, places=4)
+    self.assertAlmostEqual(last, 0.60, places=4)
     g1, last = apply_ford_ice_launch_slew(
       2.0, last, 0.5, CAR.LINCOLN_AVIATOR_MK2,
       long_active=True, stopping=False, standstill=False, gas_pressed=False, brake_pressed=False, dt=0.02,
     )
-    self.assertLess(g1, 0.92)
+    self.assertLess(g1, 0.66)
     # Braking passes through immediately with zero lag and resets launch baseline
     gb, last_b = apply_ford_ice_launch_slew(
       -1.5, last, 1.5, CAR.LINCOLN_AVIATOR_MK2,
@@ -894,8 +894,10 @@ class TestDeepAuditBatchD(unittest.TestCase):
     kw = dict(long_active=True, stopping=False, gas_pressed=False, brake_pressed=False, dt=0.02)
     rg = FordIceRpmShiftGuard()
     # WOT cap stays active past 18.3 mph (up to 14.5 m/s ~ 32 mph) so 1st/2nd gear never snaps to +2.00 m/s^2
-    self.assertAlmostEqual(rg.update(2.0, 3100.0, 9.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.85, places=4)
-    self.assertAlmostEqual(rg.update(2.0, 2900.0, 12.5, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.85, places=4)
+    self.assertAlmostEqual(rg.update(2.0, 3100.0, 9.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.75, places=4)
+    self.assertAlmostEqual(rg.update(2.0, 2900.0, 12.5, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.75, places=4)
+    # 1st gear (< 8 m/s) preventative WOT cap fires even below 2,450 RPM (Route 4b Seg 1 fix)
+    self.assertAlmostEqual(rg.update(2.0, 1800.0, 4.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.5667, places=3)
     # Extended 1.25 s max lift window covers full EcoBoost boost decay + TCM swap, still exiting immediately on shift
     rg.reset()
     lift_ticks = 0
@@ -994,13 +996,13 @@ class TestDeepAuditBatchD(unittest.TestCase):
     from openpilot.selfdrive.modeld.constants import ModelConstants
     from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
 
-    # 1. Standstill launch cap: raw +2.0 m/s^2 at standstill is capped at 1.10 m/s^2 (seed <= 0.85)
+    # 1. Standstill launch cap: raw +2.0 m/s^2 at standstill is capped at 0.95 m/s^2 (seed <= 0.60)
     g_stand, seed = apply_ford_ice_launch_slew(
       2.0, 0.0, 0.0, CAR.LINCOLN_AVIATOR_MK2,
       long_active=True, stopping=False, standstill=True, gas_pressed=False, brake_pressed=False,
     )
-    self.assertAlmostEqual(g_stand, 1.10, places=4)
-    self.assertAlmostEqual(seed, 0.85, places=4)
+    self.assertAlmostEqual(g_stand, 0.95, places=4)
+    self.assertAlmostEqual(seed, 0.60, places=4)
 
     # 2. Creep compensation rolling brake fade: firm braking (-0.80 @ 0.15 m/s) tapers extra +0.25 pre-stop spike,
     #    while full -0.60 uphill hold at standstill=True and stopping=True stays intact.

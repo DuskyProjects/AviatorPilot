@@ -154,6 +154,12 @@ def _apply_angle_limits_scalar(apply_angle: float, apply_angle_last: float, v_eg
     hi = angle_up
   return _clip(_clip(apply_angle, lo, hi), -limits.STEER_ANGLE_MAX, limits.STEER_ANGLE_MAX)
 
+# High-curvature path-angle gain below 13.5 m/s as (speeds, gains). The Lightning PSCM reached only
+# 78-94% of the requested curvature at 1.30 (hands-off steady curves, routes 0000013b/00000140); these
+# match 1 / (K2(d) * v) from BluePilot's RL38-14D003-AA preview table (bluepilot-lateral 209d098 core/module_tables.py).
+DEFAULT_LOW_SPEED_GAIN = ((13.5,), (1.30,))
+LIGHTNING_LOW_SPEED_GAIN = ((3., 5., 7.5, 10.5, 13.5), (1.65, 1.64, 1.54, 1.38, 1.30))
+
 
 # the settings angle mode reads (params/manifest.py): (attribute, key)
 ANGLE_SETTINGS = (
@@ -327,6 +333,7 @@ class StarPilotFordController:
     # High-speed gain factors: set per-platform via carFingerprint in update_angle_params.
     self.path_angle_gain_lowC_highV = 1.0   # dampening at high speed, low curvature
     self.path_angle_gain_highC_highV = 1.0  # gain at high speed, high curvature
+    self.low_speed_gain = DEFAULT_LOW_SPEED_GAIN
     self.bp_path_angle_gain_lowC_highV = 1.0
     self.bp_path_angle_gain_highC_highV = 1.0
     # Telemetry copies of the user "feel" multipliers (ANGLE_SETTINGS)
@@ -391,6 +398,7 @@ class StarPilotFordController:
     self.path_angle_gain_highC_highV = high
     supports_autotune = fp in FORD_ANGLE_CARS
     saved_feel: dict[str, float] = {}
+    self.low_speed_gain = LIGHTNING_LOW_SPEED_GAIN if fp == "FORD_F_150_LIGHTNING_MK1" else DEFAULT_LOW_SPEED_GAIN
     for attr, key in ANGLE_SETTINGS:
       if supports_autotune and params is not None and key in _AVIATOR_FEEL_KEYS:
         val = float(value(params, key))
@@ -739,10 +747,11 @@ class StarPilotFordController:
     elif self.use_nextgen_control:
       # Exact C2 smoothstep marginal-gain integral across all 20 Hz Next-Gen Fords
       # (CAN-FD BOF, Mach-E, Escape MK4.5, and C2/CD4 Classic CAN): zero +k*dM/dk mid-curve cliff.
+      low_speeds, low_gains = self.low_speed_gain
       hwy_high = self.path_angle_gain_highC_highV * self.high_speed_curv_factor
       self.high_gain_calc = _interp_1d(
-        v_ego, _GAIN_SPEED_BP,
-        ((1.30 * self.low_speed_curv_factor), hwy_high)
+        v_ego, (*low_speeds, 26.82),
+        (*(gain * self.low_speed_curv_factor for gain in low_gains), hwy_high),
       )
       self.mid_gain_calc = 0.5 * (self.low_gain_calc + self.high_gain_calc)
       ng_lo_bp = _interp_1d(v_ego, _GAIN_SPEED_BP, _NEXTGEN_LOW_CURV_BP)
@@ -751,9 +760,10 @@ class StarPilotFordController:
         _kappa_for_gain, ng_lo_bp, ng_hi_bp, self.low_gain_calc, self.high_gain_calc,
       )
     else:
+      low_speeds, low_gains = self.low_speed_gain
       self.high_gain_calc = _interp_1d(
-        v_ego, _GAIN_SPEED_BP,
-        ((1.30 * self.low_speed_curv_factor), (self.path_angle_gain_highC_highV * self.high_speed_curv_factor))
+        v_ego, (*low_speeds, 26.82),
+        (*(gain * self.low_speed_curv_factor for gain in low_gains), self.path_angle_gain_highC_highV * self.high_speed_curv_factor),
       )
       # Exact C2 smoothstep marginal-gain integral (mirrors LateralAngleExt bit-for-bit)
       self.curvature_factor = _c2_marginal_integral_eff(

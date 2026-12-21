@@ -95,11 +95,12 @@ def _interval_body_bounds(curvature: float, measured: float, speed: float, delay
   """
   assert body.height is not None
   x, y, heading = _center_motion(curvature, measured, speed, delay)
-  x0, y0, h0 = np.r_[0., x[:-1]], np.r_[0., y[:-1]], np.r_[0., heading[:-1]]
+  x0, y0, h0 = (np.concatenate(([0.], values[:-1])) for values in (x, y, heading))
   low, high = np.minimum(h0, heading), np.maximum(h0, heading)
   sin_abs = np.maximum(np.abs(np.sin(low)), np.abs(np.sin(high)))
-  cos_low = np.minimum(np.cos(low), np.cos(high))
-  cos_abs = np.maximum(np.abs(np.cos(low)), np.abs(np.cos(high)))
+  cos_start, cos_end = np.cos(low), np.cos(high)
+  cos_low = np.minimum(cos_start, cos_end)
+  cos_abs = np.maximum(np.abs(cos_start), np.abs(cos_end))
   sin_abs = np.where(np.ceil((low - math.pi / 2) / math.pi) <= np.floor((high - math.pi / 2) / math.pi), 1., sin_abs)
   cos_abs = np.where(np.ceil(low / math.pi) <= np.floor(high / math.pi), 1., cos_abs)
   cos_low = np.where(np.ceil((low - math.pi) / (2 * math.pi)) <= np.floor((high - math.pi) / (2 * math.pi)), -1., cos_low)
