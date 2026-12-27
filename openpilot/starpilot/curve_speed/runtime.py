@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import math
 
-from openpilot.starpilot.curve_speed.learning import LearnedCurve, finite_number
+from openpilot.starpilot.curve_speed.learning import CURVATURES, LearnedCurve, bucket_index, finite_number
 from openpilot.starpilot.curve_speed.target import CurveProfile, Envelope, MIN_SPEED, TargetFilter, evaluate, MAX_STEP_SECONDS
 
 MODEL_MAX_AGE_NS = 150_000_000
@@ -411,7 +411,13 @@ class Runtime:
       if not self.last_training_ns:
         self.last_training_ns = now
       if now - self.last_training_ns >= TRAINING_SETTLE_NS and in_curve:
-        self.curve.observe(abs(frame.measured_curvature), measured_accel)
+        # Passive manual traversal without braking is a censored lower bound on driver comfort:
+        # speed-limit cruising at 1.3-1.6 m/s^2 must never poison a higher comfort curve downward
+        # (only active braking or brake/disengage nudges reduce comfort below existing capability).
+        curv = abs(frame.measured_curvature)
+        bucket_comfort = self.curve.comfort(CURVATURES[bucket_index(curv)])
+        sample = max(measured_accel, bucket_comfort) if not frame.brake_pressed else measured_accel
+        self.curve.observe(curv, sample)
         learned = True
     else:
       self.last_training_ns = 0

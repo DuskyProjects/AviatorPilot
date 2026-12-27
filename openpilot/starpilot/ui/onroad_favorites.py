@@ -418,12 +418,12 @@ class OnroadFavorites:
     panel = rl.Rectangle(self.rect[0] + self.feedback * width + 12, self.rect[1] + self.rect[3] / 4,
                          max(96, width - 24), min(132, self.rect[3] / 2))
     progress = 1 - (1 - min(1, elapsed / 0.65)) ** 3
-    accent = rl.Color(round(188 + 67 * progress), round(132 + 123 * progress), 255, round(255 * alpha))
+    accent = rl.Color(round(56 + 199 * progress), round(189 + 66 * progress), round(248 + 7 * progress), round(255 * alpha))
     for expansion, opacity in ((8, 22), (4, 44)):
       glow = rl.Rectangle(panel.x - expansion, panel.y - expansion,
                           panel.width + 2 * expansion, panel.height + 2 * expansion)
       rl.draw_rectangle_rounded_lines_ex(glow, 0.16, 12, 2,
-                                         rl.Color(188, 132, 255, round(opacity * (1 - progress) * alpha)))
+                                         rl.Color(56, 189, 248, round(opacity * (1 - progress) * alpha)))
     rl.draw_rectangle_rounded(panel, 0.16, 12, rl.Color(0, 0, 0, round(178 * alpha)))
     rl.draw_rectangle_rounded_lines_ex(panel, 0.16, 12, 3, accent)
     label, value = self.feedback_text
@@ -523,8 +523,8 @@ class OnroadFavorites:
     panel, close, cells, prev, nxt = self.picker_geometry()
     rl.draw_rectangle_rec(rl.Rectangle(*self.rect), rl.Color(4, 4, 10, 188))
     rect = rl.Rectangle(*panel)
-    rl.draw_rectangle_rounded(rect, min(1, 68 * s / min(rect.width, rect.height)), 16, rl.Color(13, 11, 23, 236))
-    rl.draw_rectangle_rounded_lines_ex(rect, 0.08, 16, 2 * s, rl.Color(214, 192, 255, 166))
+    rl.draw_rectangle_rounded(rect, min(1, 68 * s / min(rect.width, rect.height)), 16, rl.Color(8, 16, 32, 236))
+    rl.draw_rectangle_rounded_lines_ex(rect, 0.08, 16, 2 * s, rl.Color(125, 211, 252, 170))
     self._text(f"Assign Favorite {self.selected + 1}", 50 * s, panel[0] + 36 * s, panel[1] + 26 * s, rl.WHITE)
     self._text("×", 50 * s, close[0] + 50 * s, close[1] + 38 * s, rl.WHITE)
     options = self.data.get("options", [])
@@ -533,9 +533,9 @@ class OnroadFavorites:
       if option >= len(options):
         break
       r = rl.Rectangle(*cell)
-      rl.draw_rectangle_rounded(r, 0.1, 16, rl.Color(24, 18, 40, 255))
-      rl.draw_rectangle_rounded_lines_ex(r, 0.1, 16, 2 * s, rl.Color(161, 112, 255, 100))
+      rl.draw_rectangle_rounded(r, 0.1, 16, rl.Color(14, 28, 54, 255))
+      rl.draw_rectangle_rounded_lines_ex(r, 0.1, 16, 2 * s, rl.Color(56, 189, 248, 115))
       self._text(self._fit(options[option]["label"], 32 * s, r.width - 32 * s), 32 * s, r.x + 16 * s, r.y + 24 * s, rl.WHITE)
     for label, rect in (("Previous", prev), ("Next", nxt)):
-      rl.draw_rectangle_rounded(rl.Rectangle(*rect), 0.18, 16, rl.Color(42, 28, 64, 255))
+      rl.draw_rectangle_rounded(rl.Rectangle(*rect), 0.18, 16, rl.Color(22, 42, 76, 255))
       self._text(label, 28 * s, rect[0] + 20 * s, rect[1] + 28 * s, rl.WHITE)

@@ -208,4 +208,4 @@ class UpdateProgress(NavWidget):
     phase = (1 - cos(tau * (monotonic() - self.start) / 2.2)) / 2 if moving else 0
     progress_bar(track, pc if moving or pc is not None else 0, phase)
     if moving and pc is not None:
-      rl.draw_circle(int(x + 268), int(y + 196), 4, rl.Color(77, 232, 232, int(70 + 185 * phase)))
+      rl.draw_circle(int(x + 268), int(y + 196), 4, rl.Color(56, 189, 248, int(70 + 185 * phase)))

@@ -7,23 +7,25 @@ from openpilot.starpilot.curve_speed.target import CurveProfile, Envelope, Targe
 
 class TestTarget(unittest.TestCase):
   def test_full_profile_selects_binding_apex_and_distance(self):
+    from openpilot.starpilot.curve_speed.target import APPROACH_DECEL
     result = evaluate(CurveProfile((0.0, 0.02, 0.01), (0.0, 150.0, 200.0), 100), LearnedCurve(), 30.0)
     assert result.binding_distance_m == 150
-    self.assertAlmostEqual(result.speed_mps, math.sqrt((25 * 0.44704) ** 2 + 0.6 * 150))
+    apex = max(25 * 0.44704, math.sqrt(LearnedCurve().comfort(0.02) / 0.02))
+    self.assertAlmostEqual(result.speed_mps, math.sqrt(apex ** 2 + (2 * APPROACH_DECEL) * 150))
     assert evaluate(CurveProfile((0.02,), (2000.0,), 100), LearnedCurve(), 30.0) == Envelope(30.0, 0.0)
 
   def test_farfield_correction_and_weather_only_lower_envelope(self):
-    from openpilot.starpilot.curve_speed.target import FARFIELD_CURVATURE_MIN, FARFIELD_CURVATURE_SCALE
+    from openpilot.starpilot.curve_speed.target import APPROACH_DECEL, FARFIELD_CURVATURE_MIN, FARFIELD_CURVATURE_SCALE
     curve = LearnedCurve()
     # Moderate banked freeway ramp (4 /km @ 30 m) is NOT artificially inflated by farfield multiplier
     ramp = CurveProfile((0.004,), (30.0,), 100)
     ramp_env = evaluate(ramp, curve, 35.0)
-    self.assertAlmostEqual(ramp_env.speed_mps, math.sqrt(curve.comfort(0.004) / 0.004 + 0.6 * 30))
-    # Tighter far curve (>= 6 /km @ 30 m) applies bounded 1.10x farfield correction
+    self.assertAlmostEqual(ramp_env.speed_mps, math.sqrt(curve.comfort(0.004) / 0.004 + (2 * APPROACH_DECEL) * 30))
+    # Tighter far curve (>= 6 /km @ 30 m) applies bounded 1.02x farfield correction
     profile = CurveProfile((FARFIELD_CURVATURE_MIN,), (30.0,), 100)
     corrected = evaluate(profile, curve, 35.0)
     k_eff = FARFIELD_CURVATURE_MIN * FARFIELD_CURVATURE_SCALE
-    expected = math.sqrt(curve.comfort(k_eff) / k_eff + 0.6 * 30)
+    expected = math.sqrt(curve.comfort(k_eff) / k_eff + (2 * APPROACH_DECEL) * 30)
     self.assertAlmostEqual(corrected.speed_mps, expected)
     assert evaluate(profile, curve, 35.0, weather_reduction=0.3).speed_mps < corrected.speed_mps
     assert evaluate(CurveProfile((-FARFIELD_CURVATURE_MIN,), (30.0,), 100), curve, 35.0) == corrected

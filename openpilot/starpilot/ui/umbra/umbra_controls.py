@@ -102,7 +102,7 @@ def install():
       color = SECONDARY if isinstance(self, IconKey) else ICON_PURPLE
       alpha = max(0, min(255, round(255 * self._alpha_filter.x)))
       rl.draw_texture(keycap(round(size)), round(cx - size / 2), round(cy - size / 2), rl.WHITE if alpha == 255 else rl.Color(255, 255, 255, alpha))
-      self._color = rl.Color(color.r, color.g, color.b, alpha) if isinstance(self, IconKey) else rl.Color(246, 243, 251, alpha)
+      self._color = rl.Color(color.r, color.g, color.b, alpha) if isinstance(self, IconKey) else rl.Color(240, 246, 255, alpha)
       paint(self, rect)
 
     cls._render = key

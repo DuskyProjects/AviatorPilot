@@ -111,41 +111,36 @@ class TestDeepAuditBatchA(unittest.TestCase):
     self.assertIsNone(cs.cruise_accel_cap(make_m(17.0, +0.0033), 0.055, 17.0, 1.05))
     # Low-speed 10 mph street/parking turn (below CRUISE_MIN_SPEED = 5.5 m/s): None (zero panic brake!)
     self.assertIsNone(cs.cruise_accel_cap(make_m(4.5, 0.080), 0.0, 4.5, 0.2))
-    # Route 25 Seg 6 / Route 27 midpoint moderate 35 mph bend (5.9 /km -> 1.44 m/s^2): gentle lift/coast cap
-    cap_mod = None
-    for _ in range(20):
-      cap_mod = cs.cruise_accel_cap(make_m(15.6, 0.0059), 0.0, 15.6, 0.3)
-    assert cap_mod is not None
-    self.assertGreaterEqual(cap_mod, -0.51)
-    self.assertLessEqual(cap_mod, 0.15)
-    # Moderate 43 mph curve (4.5 /km -> 1.68 m/s^2): lifts throttle cleanly; harsher 46 mph (1.92 m/s^2) coasts (-0.50..-0.10)
+    # Moderate 45 mph curve (4.5 /km -> 1.86 m/s^2, Dec 27 Bookmark 74--63): untouched (None, zero false braking!)
+    self.assertIsNone(cs.cruise_accel_cap(make_m(20.3, 0.0045), 0.0, 20.3, 0.4))
+    # Brisk 49 mph curve (4.5 /km -> 2.16 m/s^2): lifts throttle gently; harsh 53 mph (2.52 m/s^2) coasts (-0.50..-0.10)
     cs.reset()
     cap_lift = None
     for _ in range(25):
-      cap_lift = cs.cruise_accel_cap(make_m(19.3, 0.0045), 0.0, 19.3, 0.4)
+      cap_lift = cs.cruise_accel_cap(make_m(21.9, 0.0045), 0.0, 21.9, 0.4)
     assert cap_lift is not None
-    self.assertLessEqual(cap_lift, 0.15)
+    self.assertLessEqual(cap_lift, 0.25)
     self.assertGreaterEqual(cap_lift, -0.20)
     cs.reset()
     cap_harsh = None
     for _ in range(25):
-      cap_harsh = cs.cruise_accel_cap(make_m(20.8, 0.0045), 0.0, 20.8, 0.4)
+      cap_harsh = cs.cruise_accel_cap(make_m(23.7, 0.0045), 0.0, 23.7, 0.4)
     assert cap_harsh is not None
     self.assertLessEqual(cap_harsh, -0.10)
     self.assertGreaterEqual(cap_harsh, -0.52)
     # Route 2a Seg 4/9/13 smooth entry from high accel (+1.10 m/s^2): NO one-frame cliff to 0.35 or -0.17!
     cs.reset()
-    first_cap = cs.cruise_accel_cap(make_m(13.5, 0.014), 0.0, 13.5, 1.10)
+    first_cap = cs.cruise_accel_cap(make_m(13.5, 0.018), 0.0, 13.5, 1.10)
     assert first_cap is not None
     self.assertGreater(first_cap, 0.95)  # ramped smoothly at <= 1.6 m/s^3 (0.08 m/s^2 per 50 ms)
-    # Extreme sharp curve (14.0 /km @ 30 mph -> 2.55 m/s^2): smooth bounded braking (-1.45..-0.75, never -1.8!)
+    # Extreme sharp curve (18.0 /km @ 30 mph -> 3.28 m/s^2): smooth bounded braking (-1.15..-0.65, never -1.8!)
     cs.reset()
     cap_ext = None
     for _ in range(45):
-      cap_ext = cs.cruise_accel_cap(make_m(13.5, 0.014), 0.0, 13.5, 0.2)
+      cap_ext = cs.cruise_accel_cap(make_m(13.5, 0.018), 0.0, 13.5, 0.2)
     assert cap_ext is not None
-    self.assertLess(cap_ext, -0.75)
-    self.assertGreaterEqual(cap_ext, -1.46)
+    self.assertLess(cap_ext, -0.65)
+    self.assertGreaterEqual(cap_ext, -1.16)
     # Low-speed turn fade right above CRUISE_MIN_SPEED (5.7 m/s = 12.8 mph): no abrupt negative brake step!
     cs.reset()
     cap_lowv = cs.cruise_accel_cap(make_m(5.7, 0.045), 0.0, 5.7, 0.0)
@@ -171,8 +166,8 @@ class TestDeepAuditBatchA(unittest.TestCase):
     assert cap_rough_str is not None
     self.assertLess(cap_rough_str, -0.04)
     self.assertGreaterEqual(cap_rough_str, -0.23)
-    # E2E CurveSpeed.update() also responds earlier to rough curves (2.01 m/s^2 < 2.15 smooth, > 1.94 rough)
-    self.assertLess(cs_r.update(make_m(18.0, 0.0062), 0.0), 0.0)
+    # E2E CurveSpeed.update() also responds earlier to rough curves (2.30 m/s^2 < 2.45 smooth, > 2.21 rough)
+    self.assertLess(cs_r.update(make_m(18.0, 0.0071), 0.0), 0.0)
     # Low speed (< 11 m/s) straight rough road never coasts/stalls
     cs_r_lo = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
     for i in range(200):
@@ -973,15 +968,15 @@ class TestDeepAuditBatchD(unittest.TestCase):
     assert cap_crawl is not None
     self.assertGreaterEqual(cap_crawl, -0.20)
 
-    # 4. Route 2f 45 mph suburban curve (6.4 /km at 33.5 mph = 15.0 m/s, lat=1.44 m/s^2): holds steady speed (>= +0.05),
-    #    never drags down to 20-30 mph while STILL cutting hard mid-turn blasts.
+    # 4. Route 2f 45 mph suburban curve (7.6 /km at 36 mph = 16.1 m/s, lat=1.97 m/s^2, Dec 27 Bookmark 70--29):
+    #    holds steady speed (>= +0.10), never drags down to 20-30 mph while STILL cutting hard mid-turn blasts.
     cs.reset()
     cap_sub = None
     for _ in range(30):
-      cap_sub = cs.cruise_accel_cap(make_m(15.0, 0.0064), 0.0, 15.0, 1.0)
+      cap_sub = cs.cruise_accel_cap(make_m(16.1, 0.0076), 0.0, 16.1, 1.0)
     assert cap_sub is not None
-    self.assertGreaterEqual(cap_sub, 0.05)
-    self.assertLessEqual(cap_sub, 0.25)
+    self.assertGreaterEqual(cap_sub, 0.10)
+    self.assertLessEqual(cap_sub, 0.30)
 
   def test_cycle7_stop_smoothness_ev_turn_coast_and_e2e_full_stop_preview(self):
     from opendbc.car import gen_empty_fingerprint

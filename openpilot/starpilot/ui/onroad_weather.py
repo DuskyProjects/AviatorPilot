@@ -14,7 +14,7 @@ def draw_weather_icon(x, y, size, code, is_day):
     return rl.Vector2(x + a * size, y + b * size)
   def line(a, b, c, d, color, thickness=.045):
     rl.draw_line_ex(point(a, b), point(c, d), max(1, size * thickness), color)
-  lavender, blue, white = rl.Color(199, 174, 247, 255), rl.Color(125, 202, 255, 255), rl.Color(237, 240, 255, 255)
+  lavender, blue, white = rl.Color(125, 211, 252, 255), rl.Color(56, 189, 248, 255), rl.Color(240, 246, 255, 255)
   if code is None:
     white = rl.Color(145, 151, 166, 200)
   if code in (0, 1, 2):
@@ -71,4 +71,4 @@ def render_weather(fonts, state, client, center_shift=0):
   color = rl.Color(*rgba(state.customization, 'text', profile, 'weather'))
   fonts.draw(text, FontRole.SEMI_BOLD, size if reading else size * .65, x + height, y + height * .09, color)
   fonts.draw('Open-Meteo' if reading else 'Weather', FontRole.NORMAL, 16 if large else 8,
-             x + height, y + height * .69, rl.Color(199, 174, 247, min(color.a, 220)))
+             x + height, y + height * .69, rl.Color(125, 211, 252, min(color.a, 220)))

@@ -80,11 +80,11 @@ class SettingsView:
     """Draw the shared large navigation rail for a supplied selected panel."""
     width = 500 if state.sidebar_expanded else 0
     rl.draw_rectangle_rec(rl.Rectangle(0, 0, width, 1080), rl.BLACK)
-    rl.draw_rectangle_rec(rl.Rectangle(0, 0, 2, 1080), rl.Color(139, 92, 246, 55))
-    rl.draw_rectangle_rounded(rl.Rectangle(-40, 501, 90, 160), 0.5, 30, rl.Color(139, 92, 246, 30))
+    rl.draw_rectangle_rec(rl.Rectangle(0, 0, 2, 1080), rl.Color(56, 189, 248, 60))
+    rl.draw_rectangle_rounded(rl.Rectangle(-40, 501, 90, 160), 0.5, 30, rl.Color(56, 189, 248, 32))
     tab = rl.Rectangle(-30, 511, 70, 140)
-    rl.draw_rectangle_rounded(tab, 0.5, 30, rl.Color(139, 92, 246, 60))
-    outside_rounded_border(tab, 0.5, 30, 2, rl.Color(139, 92, 246, 160))
+    rl.draw_rectangle_rounded(tab, 0.5, 30, rl.Color(56, 189, 248, 64))
+    outside_rounded_border(tab, 0.5, 30, 2, rl.Color(56, 189, 248, 170))
     sign = 1 if state.sidebar_expanded else -1
     points = (rl.Vector2(20 + sign * 12, 557), rl.Vector2(20 - sign * 12, 581), rl.Vector2(20 + sign * 12, 605))
     for color, thickness in ((rl.Color(255, 255, 255, 35), 7), (rl.WHITE, 2.8)):

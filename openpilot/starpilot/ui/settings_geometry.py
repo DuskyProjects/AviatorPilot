@@ -14,24 +14,24 @@ from openpilot.starpilot.ui.feature_settings_state import FEATURE_HEADER_HEIGHT,
 
 TILE_RADIUS_PX = 18.0
 
-ACCENT = rl.Color(139, 92, 246, 255)
-PANEL_BG = rl.Color(8, 8, 10, 255)
-PANEL_BORDER = rl.Color(255, 255, 255, 22)
-PANEL_INNER_BORDER = rl.Color(92, 116, 151, 14)
-TEXT_PRIMARY = rl.Color(236, 242, 250, 255)
-TEXT_SECONDARY = rl.Color(200, 210, 225, 255)
-TEXT_MUTED = rl.Color(160, 170, 185, 255)
-ROW_SEPARATOR = rl.Color(255, 255, 255, 16)
-ACTIVE_ROW_BG = rl.Color(139, 92, 246, 18)
-ACTIVE_ROW_BORDER = rl.Color(139, 92, 246, 44)
-CONTROL_BG = rl.Color(255, 255, 255, 10)
-CONTROL_BORDER = rl.Color(255, 255, 255, 22)
+ACCENT = rl.Color(56, 189, 248, 255)
+PANEL_BG = rl.Color(6, 11, 22, 255)
+PANEL_BORDER = rl.Color(148, 197, 255, 28)
+PANEL_INNER_BORDER = rl.Color(92, 148, 210, 18)
+TEXT_PRIMARY = rl.Color(240, 246, 255, 255)
+TEXT_SECONDARY = rl.Color(196, 214, 236, 255)
+TEXT_MUTED = rl.Color(152, 176, 207, 255)
+ROW_SEPARATOR = rl.Color(148, 197, 255, 18)
+ACTIVE_ROW_BG = rl.Color(56, 189, 248, 20)
+ACTIVE_ROW_BORDER = rl.Color(56, 189, 248, 56)
+CONTROL_BG = rl.Color(148, 197, 255, 12)
+CONTROL_BORDER = rl.Color(148, 197, 255, 26)
 CONTROL_PRESSED_BG = rl.color_lerp(PANEL_BG, ACCENT, 0.3)
 DANGER = rl.Color(220, 125, 138, 255)
 
-_HUD_BG_ON = rl.Color(12, 10, 18, 230)
+_HUD_BG_ON = rl.Color(10, 18, 34, 230)
 
-_HUD_BORDER_OFF = rl.Color(28, 27, 34, 255)
+_HUD_BORDER_OFF = rl.Color(24, 38, 64, 255)
 
 _CONST_PRIMARY = rl.Color(235, 240, 255, 255)
 

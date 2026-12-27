@@ -13,19 +13,19 @@ from openpilot.starpilot.ui.temperature import format_temperature
 if TYPE_CHECKING:
   from openpilot.starpilot.ui.home import HomeView
 
-INK = rl.Color(245, 241, 255, 255)
-MUTED = rl.Color(180, 173, 194, 255)
-LILAC = rl.Color(201, 174, 255, 255)
-TEAL = rl.Color(117, 225, 204, 255)
-LINE = rl.Color(73, 54, 90, 255)
+INK = rl.Color(240, 246, 255, 255)
+MUTED = rl.Color(152, 176, 207, 255)
+LILAC = rl.Color(125, 211, 252, 255)
+TEAL = rl.Color(52, 211, 153, 255)
+LINE = rl.Color(34, 58, 99, 255)
 ALERT = rl.Color(255, 115, 125, 255)
-AMBER = rl.Color(255, 190, 109, 255)
-PANEL = rl.Color(17, 13, 22, 255)
+AMBER = rl.Color(251, 191, 36, 255)
+PANEL = rl.Color(11, 20, 38, 255)
 
 
 def _panel(rect, primary=False):
-  rl.draw_rectangle_rounded(rect, 0.42, 12, rl.Color(28, 19, 40, 255) if primary else PANEL)
-  outside_rounded_border(rect, 0.42, 12, 2, rl.Color(115, 82, 160, 255) if primary else LINE)
+  rl.draw_rectangle_rounded(rect, 0.42, 12, rl.Color(18, 34, 64, 255) if primary else PANEL)
+  outside_rounded_border(rect, 0.42, 12, 2, rl.Color(56, 189, 248, 255) if primary else LINE)
 
 
 def _rect(action):
@@ -65,10 +65,9 @@ def _eclipse():
   from openpilot.starpilot.ui.umbra.menu_theme import skin
 
   tex = skin("flash-eclipse")
-  # The compact UI uses the same artwork; crop its transparent padding for the larger hero.
-  source = rl.Rectangle(tex.width * .24, tex.height * .07, tex.width * .52, tex.height * .90)
-  rl.draw_texture_pro(tex, source, rl.Rectangle(1356, -280, 1000, 860), rl.Vector2(0, 0), 0,
-                      rl.WHITE)
+  # Render the full 2:1 Stratosphere winged-comma emblem cleanly in the top-right hero area.
+  source = rl.Rectangle(0, 0, tex.width, tex.height)
+  rl.draw_texture_pro(tex, source, rl.Rectangle(1244, 78, 840, 420), rl.Vector2(0, 0), 0, rl.WHITE)
 
 
 def _action(view, action, label, icon=None, primary=False):
@@ -166,7 +165,7 @@ def render_nightfall(view: HomeView, state: HomeState) -> None:
     return
 
   _eclipse()
-  _text(view, "AviatorPilot", FontRole.BRAND, 58, 84, 54, LILAC, width=360)
+  _text(view, "AviatorPilot", FontRole.BOLD, 56, 84, 54, LILAC, width=420)
   # Native alert and update pills own the top row to the right of the wordmark.
   branch = "Stable" if state.branch in ("StarPilot", "stable") else state.branch
   revision = "  /  ".join(part for part in (state.version, branch, state.commit_date) if part)

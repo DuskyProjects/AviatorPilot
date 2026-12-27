@@ -16,10 +16,10 @@ from openpilot.starpilot.ui.presentation import FontRole
 
 GREEN = rl.Color(70, 200, 110, 255)
 ORANGE = rl.Color(255, 150, 60, 255)
-ACCENT = rl.Color(199, 174, 247, 255)
-GRAY = rl.Color(140, 136, 152, 255)
-TEXT = rl.Color(245, 242, 252, 255)
-MUTED = rl.Color(214, 210, 224, 255)
+ACCENT = rl.Color(125, 211, 252, 255)
+GRAY = rl.Color(136, 152, 172, 255)
+TEXT = rl.Color(240, 246, 255, 255)
+MUTED = rl.Color(196, 214, 236, 255)
 BIG, SMALL = 'Big model', 'Small model'
 # 20 Hz frames: a host this close to 50 ms is about to fall behind
 SLOW_MS = 40.

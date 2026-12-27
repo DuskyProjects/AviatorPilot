@@ -18,18 +18,18 @@ from openpilot.starpilot.system.starport.projection_layout import NOW_PLAYING_WI
 from openpilot.starpilot.ui import clip
 from openpilot.starpilot.ui.presentation import FontRole, TextSize
 
-PRIMARY = rl.Color(157, 114, 255, 255)
+PRIMARY = rl.Color(56, 189, 248, 255)
 BT_BLUE = rl.Color(96, 165, 250, 255)
-ACCENT = rl.Color(199, 174, 247, 255)
-INK = rl.Color(15, 13, 23, 255)
-TEXT = rl.Color(245, 242, 252, 255)
-MUTED = rl.Color(214, 210, 224, 255)
-TIMES = rl.Color(184, 178, 200, 255)
-DIM = rl.Color(214, 210, 224, 77)
+ACCENT = rl.Color(125, 211, 252, 255)
+INK = rl.Color(10, 18, 34, 255)
+TEXT = rl.Color(240, 246, 255, 255)
+MUTED = rl.Color(196, 214, 236, 255)
+TIMES = rl.Color(152, 176, 207, 255)
+DIM = rl.Color(196, 214, 236, 77)
 DISC = rl.Color(255, 255, 255, 36)
 CHIP = rl.Color(0, 0, 0, 89)
-BORDER = rl.Color(255, 255, 255, 31)
-WASH = (27, 20, 56)
+BORDER = rl.Color(148, 197, 255, 36)
+WASH = (14, 28, 54)
 COVER_TINT = (80, 78, 92)
 
 CONTROLS = ('shuffle', 'previous', 'play_pause', 'next', 'repeat')

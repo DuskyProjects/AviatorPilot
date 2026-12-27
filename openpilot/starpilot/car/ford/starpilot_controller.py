@@ -72,12 +72,12 @@ _AVIATOR_RECOVERY_RAMP_FRAMES = 10  # 0.5 s @ 20 Hz using ramp_type=3 (Immediate
 #   loaded tire slip gradient in curves). Setting M_lo to ~0.94-0.95x of true small-signal M_plant
 #   eliminates Drive 19's +12-16% straightaway ping-pong over-gain while preserving dead-center DC
 #   tracking (+0.4 cm) and keeping steady-curve M_hi (1.085*v) at 0.99-1.01x perfection.
-_CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 17.5, 20.0, 24.5, 29.0, 32.0)
-_CD6_LOOKAHEAD_LO_M = (0.0, 6.0, 12.5, 17.2, 17.8, 18.2, 18.2, 19.4, 24.8, 26.2, 27.52)
-_CD6_LOOKAHEAD_HI_M = (0.0, 6.0, 13.0, 18.5, 20.6, 21.1, 21.1, 22.8, 26.6, 31.8, 34.72)
-_CD6_LOOKAHEAD_HI_V_MAX = 32.0
-_CD6_LOOKAHEAD_LO_T_S = 0.86
-_CD6_LOOKAHEAD_HI_T_S = 1.085
+_CD6_LOOKAHEAD_V_BP = (0.0, 2.0, 4.0, 6.0, 9.0, 12.0, 15.0, 17.5, 20.5, 24.5, 27.5, 32.0, 36.0, 45.0)
+_CD6_LOOKAHEAD_LO_M = (0.0, 11.0, 19.5, 20.5, 20.0, 19.2, 18.2, 18.6, 21.6, 23.6, 26.8, 29.8, 30.5, 32.2)
+_CD6_LOOKAHEAD_HI_M = (0.0, 11.0, 20.0, 25.0, 24.4, 23.4, 21.6, 21.8, 25.6, 28.6, 32.4, 33.0, 34.0, 36.4)
+_CD6_LOOKAHEAD_HI_V_MAX = 45.0
+_CD6_LOOKAHEAD_LO_T_S = 0.715
+_CD6_LOOKAHEAD_HI_T_S = 0.809
 _CD6_LOOKAHEAD_CURV_LO = 0.00038
 _CD6_LOOKAHEAD_CURV_HI = 0.00110
 _CD6_LOOKAHEAD_CURV_SPEED_BP = (20.0, 25.0)

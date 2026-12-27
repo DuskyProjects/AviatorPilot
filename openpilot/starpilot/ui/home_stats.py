@@ -7,13 +7,13 @@ from openpilot.starpilot.ui.home_state import DriveStatsData, DriveSummary
 from openpilot.starpilot.ui.home_geometry import outside_rounded_border
 from openpilot.starpilot.ui.presentation import BitmapFonts, FontRole
 
-CARD_COLOR = rl.Color(18, 20, 29, 255)
-CARD_BORDER = rl.Color(67, 57, 86, 255)
-TEXT_COLOR = rl.Color(250, 248, 255, 255)
-MUTED_COLOR = rl.Color(190, 186, 207, 255)
-TRACK_COLOR = rl.Color(49, 51, 65, 255)
-PURPLE = rl.Color(139, 108, 197, 255)
-TEAL = rl.Color(94, 200, 200, 255)
+CARD_COLOR = rl.Color(11, 20, 38, 255)
+CARD_BORDER = rl.Color(34, 58, 99, 255)
+TEXT_COLOR = rl.Color(240, 246, 255, 255)
+MUTED_COLOR = rl.Color(152, 176, 207, 255)
+TRACK_COLOR = rl.Color(26, 44, 76, 255)
+PURPLE = rl.Color(56, 189, 248, 255)
+TEAL = rl.Color(129, 140, 248, 255)
 
 
 def _format_count(value: int) -> str:
@@ -75,7 +75,7 @@ class DriveStatsDashboard:
 
   @staticmethod
   def _draw_record_icon(index: int, rect: rl.Rectangle) -> None:
-    rl.draw_rectangle_rounded(rect, 0.18, 8, rl.Color(40, 33, 68, 255))
+    rl.draw_rectangle_rounded(rect, 0.18, 8, rl.Color(18, 34, 64, 255))
     cx = rect.x + rect.width / 2
     cy = rect.y + rect.height / 2
     color = PURPLE

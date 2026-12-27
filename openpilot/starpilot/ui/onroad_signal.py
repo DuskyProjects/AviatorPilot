@@ -5,15 +5,15 @@ from openpilot.starpilot.ui.network_signal import Signal, SignalFeed
 from openpilot.starpilot.ui.onroad_customization import SIGNAL_GRIDS, SIGNAL_SCALE, SIGNAL_WIDGET, SIGNAL_WIFI_NAME_GRID, signal_scale
 from openpilot.starpilot.ui.presentation import FontRole
 
-ACCENT = rl.Color(164, 128, 242, 255)
-BT_BLUE = rl.Color(110, 175, 255, 255)
+ACCENT = rl.Color(56, 189, 248, 255)
+BT_BLUE = rl.Color(125, 211, 252, 255)
 ORANGE = rl.Color(255, 150, 60, 255)
-GRAY = rl.Color(140, 136, 152, 255)
-TEXT = rl.Color(245, 242, 252, 255)
-MUTED = rl.Color(184, 178, 200, 255)
+GRAY = rl.Color(136, 152, 172, 255)
+TEXT = rl.Color(240, 246, 255, 255)
+MUTED = rl.Color(152, 176, 207, 255)
 DIM = rl.Color(255, 255, 255, 43)
-DIM_BACK = rl.Color(15, 13, 23, 130)
-SHADOW = rl.Color(8, 6, 14, 175)
+DIM_BACK = rl.Color(10, 18, 34, 130)
+SHADOW = rl.Color(5, 10, 21, 175)
 
 
 def lit(signal: Signal, radio: str) -> rl.Color:

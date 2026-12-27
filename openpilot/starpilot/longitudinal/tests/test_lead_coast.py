@@ -216,8 +216,8 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
       lkas_status_stock_values=defaultdict(int),
     )
 
-    # 1. Mild EV regen (-0.24 m/s^2) on Mach-E stays on smooth motor regen (EvDecelRequest keeps
-    # AccBrkDecel_B_Rq=0 while AccPrpl_A_Rq carries -0.24 m/s^2 motor regen, no friction bite)
+    # 1. Mild EV regen (-0.24 m/s^2) on Mach-E stays on stock-safe motor regen (no EvDecelRequest split bits,
+    # Precharge=False, Brake=False, AccPrpl_A_Rq carries -0.24 m/s^2 motor regen; Issue #41).
     cc_ctrl.accel = -0.24
     cc_ctrl.bp_accel_last = -0.24
     cc_regen = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False, orientationNED=[0., 0., 0.])
@@ -226,10 +226,12 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     cc_ctrl.frame = 0
     cc_ctrl.update(cc_regen.as_reader(), cs, 0)
     self.assertTrue(cc_ctrl.bp_speed_allow)
-    self.assertFalse(cc_ctrl.decel_request.active)
+    self.assertIsNone(cc_ctrl.decel_request)
+    self.assertFalse(cc_ctrl.precharge_request)
+    self.assertFalse(cc_ctrl.brake_request)
     self.assertAlmostEqual(cc_ctrl.gas, -0.24, places=2)
 
-    # 2. Stronger braking (-0.52 m/s^2, past -0.45 EV regen band) engages hydraulic brake decel cleanly
+    # 2. Stronger braking (-0.52 m/s^2, past -0.50 EV regen band) engages hydraulic brake decel cleanly
     cc_ctrl.accel = -0.50
     cc_ctrl.bp_accel_last = -0.50
     cc_brake = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False, orientationNED=[0., 0., 0.])
@@ -239,7 +241,6 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     cc_ctrl.update(cc_brake.as_reader(), cs, 20_000_000)
     self.assertTrue(cc_ctrl.precharge_request)
     self.assertTrue(cc_ctrl.brake_request)
-    self.assertTrue(cc_ctrl.decel_request.active)
 
     # 3. Mild step into EV regen (-0.40 from 0.0) feathers BOTH accel AND gas (AccPrpl_A_Rq regen)
     # smoothly at -0.8 m/s^3 instead of stepping gas instantaneously to -0.40.
@@ -247,7 +248,6 @@ class TestAggressiveFactoryFollowAndLeadCoast(unittest.TestCase):
     cc_ctrl.bp_accel_last = 0.0
     cc_ctrl.precharge_request = False
     cc_ctrl.brake_request = False
-    cc_ctrl.decel_request.active = False
     cc_step = structs.CarControl.new_message(enabled=True, longActive=True, latActive=False, orientationNED=[0., 0., 0.])
     cc_step.actuators.accel = -0.40
     cc_step.actuators.longControlState = 'pid'

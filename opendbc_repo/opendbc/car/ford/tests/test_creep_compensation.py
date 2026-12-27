@@ -125,11 +125,18 @@ class TestCreepCompensation(unittest.TestCase):
           _, messages = controller.update(command.as_reader(), state, 20_000_000)
           parser.update([(20_000_000, [msg for msg in messages if msg[0] == 0x186])])
           decoded = parser.vl['ACCDATA']
-          self.assertEqual(decoded['AccBrkPrchg_B_Rq'], int(expected))
-          ev_coast = candidate in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1) and case in ('brake', 'hold')
-          self.assertEqual(decoded['AccBrkDecel_B_Rq'], int(expected and not ev_coast))
-          if not expected or ev_coast:
+          if candidate == CAR.FORD_MUSTANG_MACH_E_MK1 and case in ('brake', 'hold'):
+            # Issue #41: Mach-E stays in smooth motor regen (Precharge=0, Decel=0, AccPrpl >= -0.50)
+            # above -0.42/-0.50 m/s^2 (and releases hold above -0.15) instead of split Precharge=1/Decel=0 bits.
+            self.assertEqual(decoded['AccBrkPrchg_B_Rq'], 0)
+            self.assertEqual(decoded['AccBrkDecel_B_Rq'], 0)
             self.assertAlmostEqual(decoded['AccPrpl_A_Rq'], accel, delta=.01)
+          else:
+            self.assertEqual(decoded['AccBrkPrchg_B_Rq'], int(expected))
+            ev_coast = candidate == CAR.FORD_F_150_LIGHTNING_MK1 and case in ('brake', 'hold')
+            self.assertEqual(decoded['AccBrkDecel_B_Rq'], int(expected and not ev_coast))
+            if not expected or ev_coast:
+              self.assertAlmostEqual(decoded['AccPrpl_A_Rq'], accel, delta=.01)
 
   def test_ev_uses_full_motor_regen_band_before_hydraulic_brakes(self):
     for candidate in (CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_MUSTANG_MACH_E_MK1):
@@ -142,8 +149,9 @@ class TestCreepCompensation(unittest.TestCase):
       controller = CarController(DBC[candidate], cp)
       parser = CANParser(DBC[candidate][Bus.pt], [('ACCDATA', 50)], controller.CAN.main)
 
-      # Pure motor regen at -0.35 m/s^2: EvDecelRequest keeps AccBrkDecel_B_Rq=0 (no friction brake)
-      # while AccPrpl_A_Rq carries -0.35 m/s^2 motor regen (with precharge armed for zero-latency safety).
+      # Pure motor regen at -0.35 m/s^2: keeps AccBrkDecel_B_Rq=0 (no friction brake) while
+      # AccPrpl_A_Rq carries -0.35 m/s^2 motor regen (Lightning uses EvDecelRequest with precharge;
+      # Mach-E keeps stock-safe precharge=0/decel=0 down to -0.42/-0.50 to avoid Issue #41 ABS fault).
       controller.frame = 0
       controller.accel = -0.35
       command = structs.CarControl(longActive=True, orientationNED=[0., 0., 0.])
@@ -155,7 +163,7 @@ class TestCreepCompensation(unittest.TestCase):
       self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 0)
       self.assertAlmostEqual(parser.vl['ACCDATA']['AccPrpl_A_Rq'], -0.35, delta=.02)
 
-      # Stronger braking (-0.60 m/s^2) blends hydraulic precharge and brake decel
+      # Stronger braking (-0.60 m/s^2) blends hydraulic precharge and brake decel cleanly
       controller.frame = 2
       controller.accel = -0.60
       command.actuators.accel = -0.60
@@ -163,6 +171,25 @@ class TestCreepCompensation(unittest.TestCase):
       parser.update([(40_000_000, [msg for msg in messages if msg[0] == 0x186])])
       self.assertEqual(parser.vl['ACCDATA']['AccBrkPrchg_B_Rq'], 1)
       self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 1)
+
+      # Issue #41 uphill stop guard: coming to a stop at 15 mph (6.7 m/s) on a +6% uphill (pitch=+0.06 rad,
+      # accel=-0.85 -> pitch-compensated=-0.26) MUST assert AccBrkDecel_B_Rq=1 and INACTIVE_GAS,
+      # never leaving decel=0 while commanding -0.85 m/s^2 on AccPrpl_A_Rq!
+      controller.frame = 4
+      controller.accel = -0.85
+      controller.brake_request = False
+      controller.precharge_request = False
+      if controller.decel_request is not None:
+        controller.decel_request.active = False
+      cmd_uphill = structs.CarControl(longActive=True, orientationNED=[0., 0.06, 0.])
+      cmd_uphill.actuators.accel = -0.85
+      cmd_uphill.actuators.longControlState = 'pid'
+      state.out = structs.CarState(canValid=True, vEgo=6.7, vEgoRaw=6.7).as_reader()
+      _, messages = controller.update(cmd_uphill.as_reader(), state, 60_000_000)
+      parser.update([(60_000_000, [msg for msg in messages if msg[0] == 0x186])])
+      self.assertEqual(parser.vl['ACCDATA']['AccBrkPrchg_B_Rq'], 1)
+      self.assertEqual(parser.vl['ACCDATA']['AccBrkDecel_B_Rq'], 1)
+      self.assertLessEqual(parser.vl['ACCDATA']['AccPrpl_A_Rq'], -4.9)
 
   def test_mach_e_releases_hydraulic_brakes_on_standstill_launch_and_downhill(self):
     """Issue #33 regression: Mach-E guarded_brake_hold must never clamp hydraulic brakes at standstill

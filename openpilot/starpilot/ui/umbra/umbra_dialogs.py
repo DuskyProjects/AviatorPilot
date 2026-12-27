@@ -50,7 +50,7 @@ def render_form(self, _):
   self._backspace_img_alpha.x = 255 if self._keyboard.text() else 0
   self._top_left_button_rect = rl.Rectangle(r.x, r.y, 80, header_h)
   self._top_right_button_rect = rl.Rectangle(erase.x - 4, r.y, r.width + r.x - erase.x + 4, header_h)
-  corner(submit, 12, SURFACE if not active else rl.Color(37, 77, 77, 255))
+  corner(submit, 12, SURFACE if not active else rl.Color(20, 56, 88, 255))
   color = SECONDARY if active else MUTED
   ax, ay = submit.x + 34, submit.y + submit.height / 2
   for a, b in (((-12, 0), (11, 0)), ((2, -9), (11, 0)), ((11, 0), (2, 9))):
@@ -73,7 +73,7 @@ def render_form(self, _):
     text(preview, x + width(shown, size), viewport.y + 1, size, MUTED)
   a = round(120 + 115 * math.sin(rl.get_time() * 6))
   if occupied:
-    rl.draw_rectangle(round(x + total + 2), round(viewport.y + 3), 2, 22, rl.Color(77, 232, 232, a))
+    rl.draw_rectangle(round(x + total + 2), round(viewport.y + 3), 2, 22, rl.Color(56, 189, 248, a))
   rl.end_scissor_mode()
   corner(erase, 12, LOW)
   mark(self._backspace_img, erase.x + 18, erase.y + (erase.height - 30) / 2, 30, INK if shown else MUTED)
@@ -119,7 +119,7 @@ def draw_slide(slider, rect, danger):
   alpha = max(0, round(255 * (1 - min(1, fraction * 2))))
   if alpha:
     text(label, track.x + 23, track.y + track.height / 2 - 14, 24, rl.Color(MUTED.r, MUTED.g, MUTED.b, alpha))
-  corner(thumb, 13, rl.Color(100, 36, 54, 255) if danger else rl.Color(36, 68, 78, 255))
+  corner(thumb, 13, rl.Color(100, 36, 54, 255) if danger else rl.Color(24, 58, 92, 255))
   cx = thumb.x + thumb.width / 2
   cy = thumb.y + thumb.height / 2
   rl.draw_line_ex(rl.Vector2(cx - 19, cy), rl.Vector2(cx + 18, cy), 3, accent)

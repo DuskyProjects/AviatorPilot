@@ -144,14 +144,25 @@ class EvDecelRequest:
   def __init__(self):
     self.active = False
 
-  def update(self, accel_pitch_compensated: float, *, coast_allowed: bool, brake_request: bool, long_active: bool) -> bool:
+  def update(
+    self,
+    accel_pitch_compensated: float,
+    *,
+    coast_allowed: bool,
+    brake_request: bool,
+    long_active: bool,
+    accel: float | None = None,
+  ) -> bool:
+    # Include raw accel when provided so an uphill stop commanding strong braking (accel < EV_DECEL_ON)
+    # still asserts AccBrkDecel_B_Rq instead of leaving decel=0 while driving deep negative AccPrpl_A_Rq.
+    effective = min(accel_pitch_compensated, accel) if accel is not None else accel_pitch_compensated
     if not long_active:
       self.active = False
     elif not coast_allowed:
       self.active = brake_request
-    elif accel_pitch_compensated > EV_DECEL_OFF:
+    elif effective > EV_DECEL_OFF:
       self.active = False
-    elif accel_pitch_compensated < EV_DECEL_ON:
+    elif effective < EV_DECEL_ON:
       self.active = True
     return self.active
 
@@ -740,7 +751,10 @@ class CarController(CarControllerBase):
     self.apply_lka_angle_last = 0.
     self.apply_lka_curvature_last = 0.
     self.stop_profile = LightningStopProfile() if CP.carFingerprint == CAR.FORD_F_150_LIGHTNING_MK1 else None
-    self.decel_request = EvDecelRequest() if CP.carFingerprint in FORD_EV_CARS else None
+    # Restrict split EvDecelRequest (AccBrkPrchg_B_Rq=1 / AccBrkDecel_B_Rq=0 + deep negative AccPrpl_A_Rq)
+    # strictly to F-150 Lightning where it was validated; 2021 Mustang Mach-E ABS/IPMA triggers yellow
+    # Pre-Collision Assist Not Available when coming to a stop under split bits (Issue #41).
+    self.decel_request = EvDecelRequest() if CP.carFingerprint == CAR.FORD_F_150_LIGHTNING_MK1 else None
     self.stop_bit = StopBit()
 
   def update(self, CC, CS, now_nanos):
@@ -1048,7 +1062,7 @@ class CarController(CarControllerBase):
           self.brake_request = True
         decel_request = self.decel_request.update(
           accel_pitch_compensated, coast_allowed=coast_allowed,
-          brake_request=self.brake_request, long_active=CC.longActive,
+          brake_request=self.brake_request, long_active=CC.longActive, accel=accel,
         )
         if manual_turn_coast_release or downhill_launch_release:
           decel_request = False
@@ -1059,17 +1073,26 @@ class CarController(CarControllerBase):
         self.precharge_request = self.brake_request
         acc_stopping = standstill_hold
       elif self.CP.carFingerprint in FORD_ANGLE_CARS:
-        # ICE / Hybrid angle-steering Ford/Lincoln platforms: gate coast hysteresis strictly on
-        # coast_allowed so low-speed/FCW/AEB/invalid-CAN/no-pitch always retain full brake hold,
-        # while high-speed coasting uses split precharge/decel hysteresis with clean release.
+        # ICE / Hybrid / Mustang Mach-E angle-steering Ford/Lincoln platforms: gate coast hysteresis
+        # strictly on coast_allowed so low-speed/FCW/AEB/invalid-CAN/no-pitch always retain full brake hold.
+        # Mustang Mach-E uses the stock-safe -0.50 m/s^2 AccPrpl_A_Rq motor-regen band before asserting
+        # hydraulic precharge (-0.42) and brake decel (-0.50) without split EvDecelRequest / -2.0 m/s^2
+        # AccPrpl_A_Rq requests that trigger yellow Pre-Collision Assist faults on 2021 ABS/SOBDMC (Issue #41).
+        is_mache = self.CP.carFingerprint == CAR.FORD_MUSTANG_MACH_E_MK1
         if coast_allowed:
           is_cd6 = self.CP.carFingerprint in FORD_CD6_CARS
-          precharge_on = -0.18 if is_cd6 else BRAKE_ACTUATE_ON
-          brake_on = -0.22 if is_cd6 else -0.18
-          brake_off = -0.08 if is_cd6 else BRAKE_ACTUATE_OFF
+          if is_mache:
+            precharge_on = -0.42
+            brake_on = -0.50
+            brake_off = -0.15
+          else:
+            precharge_on = -0.18 if is_cd6 else BRAKE_ACTUATE_ON
+            brake_on = -0.22 if is_cd6 else -0.18
+            brake_off = -0.08 if is_cd6 else BRAKE_ACTUATE_OFF
         else:
           precharge_on = brake_on = BRAKE_HOLD_ON
           brake_off = BRAKE_HOLD_OFF
+        eff_brake_accel = min(accel, accel_pitch_compensated) if is_mache else accel_pitch_compensated
         if self.brake_request:
           self.precharge_request = True
         if not CC.longActive or manual_turn_coast_release or downhill_launch_release or clear_road_release:
@@ -1078,13 +1101,13 @@ class CarController(CarControllerBase):
         elif standstill_hold:
           self.precharge_request = True
           self.brake_request = True
-        elif accel_pitch_compensated > brake_off:
+        elif accel_pitch_compensated > brake_off and (not is_mache or accel > brake_off):
           self.precharge_request = False
           self.brake_request = False
         else:
-          if accel_pitch_compensated < precharge_on:
+          if eff_brake_accel < precharge_on:
             self.precharge_request = True
-          if accel_pitch_compensated < brake_on:
+          if eff_brake_accel < brake_on:
             self.brake_request = True
         if standstill_hold:
           gas = CarControllerParams.INACTIVE_GAS

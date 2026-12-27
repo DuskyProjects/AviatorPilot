@@ -213,6 +213,7 @@ def enroll_aviator_defaults(params, storage, *, model_root: Path | None = None) 
     lc_aol_marker = storage / "aviator-lc-aol-defaults-once" / f"{digest(str(namespace).encode())}.json"
     c13_reset_marker = storage / "aviator-c13-autotune-reset-once" / f"{digest(str(namespace).encode())}.json"
     c23_damp_reset_marker = storage / "aviator-c23-damp-reset-once" / f"{digest(str(namespace).encode())}.json"
+    dec27_reset_marker = storage / "aviator-dec27-cd6-curve-reset-once" / f"{digest(str(namespace).encode())}.json"
     chronos_model_marker = storage / "aviator-default-model-chronos-once" / f"{digest(str(namespace).encode())}.json"
     already_enrolled = _marker_complete(marker, identity)
     changed = False
@@ -360,6 +361,54 @@ def enroll_aviator_defaults(params, storage, *, model_root: Path | None = None) 
               _append_autotune_reset_history(storage, [(damp_key, val, 1.0)], reason="cycle23_hwy_damp_reset")
               changed = True
       _write_complete_marker(storage, "aviator-c23-damp-reset-once", namespace, identity)
+
+    if not _marker_complete(dec27_reset_marker, identity):
+      # One-time Dec-27 recalibration reset (874-mile road-trip findings):
+      # 1. Resets auto-learned Ford feel sliders & LaneCenteringStrength onto the newly calibrated
+      #    CD6 M_plant saturation curve (preserving explicit source=="manual" Galaxy edits).
+      # 2. Clears poisoned low-comfort (< 1.95 m/s^2) CurveComfortData buckets dragged down by
+      #    pre-Dec-27 passive speed-limit cruising while preserving learned high-comfort buckets.
+      latest_hist = _read_latest_autotune_history(storage)
+      dec27_reset_records: list[tuple[str, float, float]] = []
+      for key, default_bytes, auto_min, auto_max in CYCLE13_AUTOTUNE_RESET_SPECS:
+        raw, readable = _read_optional(namespace / key)
+        if not readable or raw is None:
+          continue
+        try:
+          val = float(raw.decode("utf-8").strip())
+        except (UnicodeDecodeError, ValueError):
+          continue
+        default_val = float(default_bytes.decode("utf-8"))
+        if not math.isfinite(val) or abs(val - default_val) <= 1e-6:
+          continue
+        hist_entry = latest_hist.get(key)
+        if hist_entry is not None and hist_entry[0] == "manual":
+          continue
+        proven_auto = hist_entry is not None and hist_entry[0] == "auto" and abs(hist_entry[1] - val) <= 0.02
+        in_auto_range = (auto_min - 1e-6) <= val <= (auto_max + 1e-6)
+        if proven_auto or ((already_enrolled or bool(latest_hist)) and in_auto_range):
+          _write_param(namespace, key, default_bytes)
+          dec27_reset_records.append((key, val, default_val))
+          changed = True
+      if dec27_reset_records:
+        _append_autotune_reset_history(storage, dec27_reset_records, reason="dec27_cd6_recal_reset")
+
+      csc_raw, csc_readable = _read_optional(namespace / "CurveComfortData")
+      if csc_readable and csc_raw is not None:
+        try:
+          doc = json.loads(csc_raw.decode("utf-8"))
+          if isinstance(doc, dict) and doc.get("version") == 1 and isinstance(doc.get("buckets"), dict):
+            cleaned_buckets = {
+              k: v for k, v in doc["buckets"].items()
+              if isinstance(v, dict) and isinstance(v.get("average"), (int, float))
+              and math.isfinite(v["average"]) and float(v["average"]) >= 1.95
+            }
+            if len(cleaned_buckets) < len(doc["buckets"]):
+              _write_param(namespace, "CurveComfortData", canonical_json({"version": 1, "buckets": cleaned_buckets}))
+              changed = True
+        except (UnicodeDecodeError, ValueError, TypeError):
+          pass
+      _write_complete_marker(storage, "aviator-dec27-cd6-curve-reset-once", namespace, identity)
 
     if not _marker_complete(chronos_model_marker, identity):
       try:

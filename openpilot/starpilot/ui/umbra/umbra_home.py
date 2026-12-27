@@ -7,9 +7,9 @@ from openpilot.system.ui.lib.application import gui_app
 from .umbra_motion import layers, END
 from .menu_theme import skin, SECONDARY, INK
 
-ICON_PURPLE = rl.Color(201, 174, 255, 255)
-BUILD_INK = rl.Color(185, 172, 207, 255)
-DIVIDER = rl.Color(76, 61, 94, 255)
+ICON_PURPLE = rl.Color(125, 211, 252, 255)
+BUILD_INK = rl.Color(152, 176, 207, 255)
+DIVIDER = rl.Color(34, 58, 99, 255)
 
 
 def drive_label(started, parked, effective):
@@ -49,7 +49,7 @@ def install_home():
       rl.draw_rectangle(0, 0, 536, 240, rl.BLACK)
       if logo:
         drift = 12 * (1 - logo / 255)
-        image(skin('flash-eclipse'), 267.5 + drift, -87.5, 455, 227.5, rl.Color(255, 255, 255, logo))
+        image(skin('flash-eclipse'), 354 + drift, 20, 176, 88, rl.Color(255, 255, 255, logo))
 
     def fit_size(text, size, width, role=FontRole.MEDIUM):
       while size > 15 and self._measure(text, role, size).width > width:
@@ -66,14 +66,16 @@ def install_home():
       return self._measure(text, role, size).width
 
     brand_y = 7
-    self._text('StarPilot', FontRole.BRAND, 26, 22, brand_y, ICON_PURPLE)
+    self._text('AviatorPilot', FontRole.BOLD, 25, 22, brand_y, ICON_PURPLE)
+    brand_w = self._measure('AviatorPilot', FontRole.BOLD, 25).width
     branch = state.branch.lower() if state.branch.lower() in ('testing', 'stable') else state.branch
     version = ' · '.join(value for value in (state.version, branch) if value)
     if version:
-      version, size = fit_size(version, 23, 205)
-      baseline = brand_y + self.fonts.vertical_ink('SP', FontRole.BRAND, 26)[1]
+      version_x = max(180, round(22 + brand_w + 12))
+      version, size = fit_size(version, 22, max(80, 354 - version_x))
+      baseline = brand_y + self.fonts.vertical_ink('AP', FontRole.BOLD, 25)[1]
       version_y = baseline - self.fonts.vertical_ink('17', FontRole.MEDIUM, size)[1]
-      self._text(version, FontRole.MEDIUM, size, 180, version_y, INK)
+      self._text(version, FontRole.MEDIUM, size, version_x, version_y, INK)
 
     def chevron(x, y):
       tip = rl.Vector2(x + 5, y)

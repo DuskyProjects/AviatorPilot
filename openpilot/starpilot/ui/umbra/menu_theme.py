@@ -1,15 +1,15 @@
-"""Galaxy dark-theme colors, rendered as opaque surfaces on the C4 OLED."""
+"""Stratosphere dark-theme colors, rendered as opaque surfaces on the C4 OLED."""
 
 from openpilot.starpilot.ui.raylib import rl
 
-ICON_PURPLE = rl.Color(201, 174, 255, 255)
-PRIMARY = rl.Color(157, 114, 255, 255)
-SECONDARY = rl.Color(77, 232, 232, 255)
-INK = rl.Color(243, 242, 248, 255)
-MUTED = rl.Color(157, 155, 184, 255)
-SURFACE = rl.Color(26, 21, 46, 255)
-LOW = rl.Color(18, 15, 32, 255)
-PRESSED = rl.Color(36, 30, 62, 255)
+ICON_PURPLE = rl.Color(125, 211, 252, 255)
+PRIMARY = rl.Color(56, 189, 248, 255)
+SECONDARY = rl.Color(147, 165, 255, 255)
+INK = rl.Color(240, 246, 255, 255)
+MUTED = rl.Color(152, 176, 207, 255)
+SURFACE = rl.Color(14, 26, 48, 255)
+LOW = rl.Color(9, 17, 34, 255)
+PRESSED = rl.Color(24, 44, 78, 255)
 
 from functools import lru_cache
 from collections import OrderedDict
@@ -58,8 +58,8 @@ def card(rect, secondary=False, pressed=False, *, resizing=False):
   rl.draw_texture_pro(tex, rl.Rectangle(0, 0, tex.width, tex.height), rect, rl.Vector2(0, 0), 0, rl.WHITE)
 
 
-PAGE_IDLE = rl.Color(99, 106, 118, 255)
-PAGE_ACTIVE = rl.Color(221, 255, 255, 255)
+PAGE_IDLE = rl.Color(74, 96, 128, 255)
+PAGE_ACTIVE = rl.Color(186, 230, 253, 255)
 
 
 def page_lines(rect, count, offset):
@@ -76,7 +76,7 @@ def page_lines(rect, count, offset):
 
 
 def progress_bar(track, percent, phase):
-  rl.draw_rectangle_rounded(track, 1, 8, rl.Color(65, 56, 83, 255))
+  rl.draw_rectangle_rounded(track, 1, 8, rl.Color(28, 46, 78, 255))
   width = track.width * (0.35 if percent is None else max(0, min(100, percent)) / 100)
   if width < 1:
     return

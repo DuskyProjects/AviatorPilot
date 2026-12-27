@@ -10,9 +10,9 @@ from openpilot.starpilot.ui.raylib import rl
 def _aether_color(t: float, alpha: int) -> rl.Color:
   if t <= 0.5:
     w = t * 2.0
-    return rl.Color(int(196 - 24 * w), int(158 - 33 * w), 255, alpha)
+    return rl.Color(int(125 - 69 * w), int(211 - 22 * w), int(252 - 4 * w), alpha)
   w = (t - 0.5) * 2.0
-  return rl.Color(int(172 - 84 * w), int(125 - 75 * w), int(255 - 97 * w), alpha)
+  return rl.Color(int(56 - 26 * w), int(189 - 115 * w), int(248 - 76 * w), alpha)
 
 
 @lru_cache(maxsize=4)
@@ -30,7 +30,7 @@ def _commands(x: float, y: float, width: float, height: float) -> tuple:
     t = (index + 0.5) * inverse
     base_alpha = int(160 * (1 - t) ** 1.40)
     purple_alpha = int(105 * (1 - t) ** 1.75)
-    for color in (rl.Color(8, 6, 18, base_alpha) if base_alpha > 0 else None,
+    for color in (rl.Color(5, 10, 22, base_alpha) if base_alpha > 0 else None,
                   _aether_color(t, purple_alpha) if purple_alpha > 0 else None):
       if color is None:
         continue
@@ -50,8 +50,8 @@ def _commands(x: float, y: float, width: float, height: float) -> tuple:
   line_width = 4.6 * scale
   offset = 1.6 * scale
   shifted = tuple(rl.Vector2(point.x + offset, point.y + offset) for point in (tail, tip, wing1, wing2))
-  layers = ((shifted[0], shifted[1], shifted[2], shifted[3], line_width + 2 * scale, rl.Color(8, 6, 16, 105)),
-            (tail, tip, wing1, wing2, line_width + 3.2 * scale, rl.Color(185, 145, 255, 55)),
+  layers = ((shifted[0], shifted[1], shifted[2], shifted[3], line_width + 2 * scale, rl.Color(5, 10, 22, 105)),
+            (tail, tip, wing1, wing2, line_width + 3.2 * scale, rl.Color(56, 189, 248, 65)),
             (tail, tip, wing1, wing2, line_width, rl.Color(255, 255, 255, 225)),
             (tail, tip, wing1, wing2, 2.0 * scale, rl.Color(255, 255, 255, 240)))
   for start, end, first_wing, second_wing, stroke_width, color in layers:

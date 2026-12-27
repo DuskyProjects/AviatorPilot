@@ -36,11 +36,11 @@ class NavigationFavorites:
     opacity = placed.get('opacity', 100) / 100
     alpha = round(255 * opacity)
     background = placed.get('background', True)
-    tint = rl.Color(240, 150, 150, alpha) if active else rl.Color(199, 174, 247, alpha)
+    tint = rl.Color(240, 150, 150, alpha) if active else rl.Color(125, 211, 252, alpha)
     if background:
-      rl.draw_rectangle_rounded(rect, .3, 8, rl.Color(15, 13, 23, round(245 * opacity)))
-      rl.draw_rectangle_rounded_lines_ex(rect, .3, 8, 3, tint if available else rl.Color(140, 140, 150, round(170 * opacity)))
-    ink = tint if available else rl.Color(160, 157, 167, alpha)
+      rl.draw_rectangle_rounded(rect, .3, 8, rl.Color(10, 18, 34, round(245 * opacity)))
+      rl.draw_rectangle_rounded_lines_ex(rect, .3, 8, 3, tint if available else rl.Color(120, 138, 160, round(170 * opacity)))
+    ink = tint if available else rl.Color(148, 164, 184, alpha)
     if icons:
       if active:
         for start, end in (((35, 35), (75, 75)), ((35, 75), (75, 35))):
@@ -51,7 +51,7 @@ class NavigationFavorites:
       badge = '' if bookmark else '!' if self.error else '' if active else '+' if place is None else '!' if not available else ''
       if badge:
         if background:
-          rl.draw_circle(int(rect.x + 91), int(rect.y + 19), 14, rl.Color(15, 13, 23, alpha))
+          rl.draw_circle(int(rect.x + 91), int(rect.y + 19), 14, rl.Color(10, 18, 34, alpha))
         measured = self.fonts.measure(badge, FontRole.SEMI_BOLD, 23)
         self.fonts.draw(badge, FontRole.SEMI_BOLD, 23, rect.x + 91 - measured.width / 2, rect.y + 4, ink)
       return
@@ -68,7 +68,7 @@ class NavigationFavorites:
     x, y, size = map_end_rect(map_x, map_y, map_width, map_height)
     center, radius, arm = rl.Vector2(x + size / 2, y + size / 2), size / 2, size * 0.18
     tint = rl.Color(240, 150, 150, 255)
-    rl.draw_circle_v(center, radius, rl.Color(15, 13, 23, 235))
+    rl.draw_circle_v(center, radius, rl.Color(10, 18, 34, 235))
     rl.draw_ring(center, radius - 2.5, radius, 0, 360, 48, tint)
     for dx, dy in ((1, 1), (1, -1)):
       rl.draw_line_ex(rl.Vector2(center.x - arm * dx, center.y - arm * dy),

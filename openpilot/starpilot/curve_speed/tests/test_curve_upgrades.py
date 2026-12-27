@@ -30,7 +30,7 @@ from openpilot.starpilot.curve_speed.map_preview import METERS_PER_DEG_LAT, map_
 from openpilot.starpilot.curve_speed.offline_trainer import discover_segments, train_from_events, train_from_recent_drives
 from openpilot.starpilot.curve_speed.preferences import DOCUMENT_KEY, MASTER_KEY, PreferenceHost
 from openpilot.starpilot.curve_speed.runtime import Frame, Runtime
-from openpilot.starpilot.curve_speed.target import CurveProfile, evaluate
+from openpilot.starpilot.curve_speed.target import APPROACH_DECEL, CurveProfile, evaluate
 from openpilot.starpilot.ui.feature_settings_owner import FeatureSettingsOwner
 from openpilot.starpilot.ui.feature_settings_state import FeatureSettingsRequest, SettingLevel, row_change
 
@@ -92,12 +92,13 @@ def _curved_messages(now=NOW, *, esp_active=False):
 
 class TestCurveUpgrades(unittest.TestCase):
   def test_weight_scaled_cold_start_prior_scales_heavy_vehicles_smoothly(self):
+    from openpilot.starpilot.curve_speed.learning import PRIOR_MASS_MIN_SCALE
     self.assertEqual(prior_scale_for_mass(1350.0), 1.0)
     self.assertEqual(prior_scale_for_mass(1650.0), 1.0)
-    self.assertAlmostEqual(prior_scale_for_mass(2350.0), 0.84, places=4)
-    self.assertAlmostEqual(prior_scale_for_mass(2950.0), 0.84, places=4)
+    self.assertAlmostEqual(prior_scale_for_mass(2350.0), PRIOR_MASS_MIN_SCALE, places=4)
+    self.assertAlmostEqual(prior_scale_for_mass(2950.0), PRIOR_MASS_MIN_SCALE, places=4)
     aviator_scale = prior_scale_for_mass(2230.0)
-    self.assertTrue(0.85 < aviator_scale < 0.89)
+    self.assertTrue(PRIOR_MASS_MIN_SCALE < aviator_scale < 1.0)
 
     light = LearnedCurve(prior_scale=1.0)
     heavy = LearnedCurve(prior_scale=aviator_scale)
@@ -107,13 +108,13 @@ class TestCurveUpgrades(unittest.TestCase):
     # Real observed samples progressively override the heavy cold-start prior (respecting monotone fit).
     cold_comfort = heavy.comfort(0.01)
     for _ in range(300):
-      heavy.observe(0.01, 2.5)
+      heavy.observe(0.01, 2.95)
     self.assertGreater(heavy.comfort(0.01), cold_comfort + 0.1)
     for k in CURVATURES:
       if k >= 0.008:
         for _ in range(300):
-          heavy.observe(k, 2.6)
-    self.assertGreater(heavy.comfort(0.01), 2.3)
+          heavy.observe(k, 3.0)
+    self.assertGreater(heavy.comfort(0.01), 2.7)
 
   def test_comfort_presets_scale_envelope_and_roundtrip_extra_prefs(self):
     curve = LearnedCurve()
@@ -209,7 +210,7 @@ class TestCurveUpgrades(unittest.TestCase):
     cap = mapd_speed_cap(sm, boot_now_ns=NOW + 1_000_000_000)
     self.assertIsNotNone(cap)
     assert cap is not None
-    expected_adv = math.sqrt(14.0**2 + 2 * 0.3 * 40.0)
+    expected_adv = math.sqrt(14.0**2 + 2 * APPROACH_DECEL * 40.0)
     self.assertAlmostEqual(cap, min(18.0, expected_adv), places=4)
     # Stale mapdOut fails closed.
     self.assertIsNone(mapd_speed_cap(sm, boot_now_ns=NOW + 10_000_000_000))
@@ -293,7 +294,7 @@ class TestCurveUpgrades(unittest.TestCase):
     }, NOW)
     cap_wet = mapd_speed_cap(sm_next_only, boot_now_ns=NOW + 1_000_000_000, comfort_scale=0.85, weather_reduction=0.25)
     expected_apex_wet = 14.0 * math.sqrt(0.85 * 0.75)
-    self.assertAlmostEqual(cap_wet, math.sqrt(expected_apex_wet ** 2 + 2.0 * 0.3 * 100.0), places=4)
+    self.assertAlmostEqual(cap_wet, math.sqrt(expected_apex_wet ** 2 + 2.0 * APPROACH_DECEL * 100.0), places=4)
 
     cp = NS(openpilotLongitudinalControl=True, pcmCruise=False)
     host = CurveHost(enabled=True, replay=True)

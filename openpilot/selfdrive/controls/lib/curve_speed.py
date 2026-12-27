@@ -4,30 +4,31 @@ import numpy as np
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 
 MAX_LAT_ACCEL = 2.8
-HEAVY_VEHICLE_LAT_ACCEL = 2.15
+HEAVY_VEHICLE_LAT_ACCEL = 2.45
 MASS_LAT_ACCEL_BP = (1650.0, 2150.0)
 MASS_LAT_ACCEL_VALS = (MAX_LAT_ACCEL, HEAVY_VEHICLE_LAT_ACCEL)
 MAX_ACCEL_OFFSET = 0.5
 MAX_OFFSET_JERK = 0.5
 LOOKAHEAD_TIME = 6.0
 CRUISE_LOOKAHEAD_TIME = 5.0
+CRUISE_SHARP_LOOKAHEAD_TIME = 3.2
 CRUISE_MAX_CURVATURE = 0.08
 CRUISE_MIN_SPEED = 5.5
 CRUISE_BRAKE_RAMP_END_SPEED = 7.0
 CRUISE_MIN_DIST_M = 14.0
 CRUISE_COAST_MAX = 0.50
 CRUISE_TRUE_COAST = -0.15
-CRUISE_MAX_BRAKE = 1.45
-CRUISE_HIGH_CURV_LO = 0.0042
-CRUISE_HIGH_CURV_HI = 0.0058
+CRUISE_MAX_BRAKE = 1.15
+CRUISE_HIGH_CURV_LO = 0.0055
+CRUISE_HIGH_CURV_HI = 0.0075
 CRUISE_HIGH_CURV_MIN_SPEED = 7.0
-CRUISE_HIGH_CURV_MIN_LAT_A = 0.98
-CRUISE_HIGH_CURV_HOLD_ACCEL = 0.14     # true steady speed-hold (matches SUV aero+rolling drag) when lat_demand < 1.52 m/s^2
-CRUISE_HIGH_CURV_COAST_LAT_A = 1.52
-CRUISE_SHARP_CURV_START = 0.0112       # <= 89 m radius sharp corners (leaves gentle <=11 /km 25 mph neighborhood bends untouched; Issue #24b)
-CRUISE_SHARP_CURV_LAT_A = 0.72         # ~17.3 mph @ 12 /km (keeps CD6/BOF EPS inside lim=2 without over-slowing <=11 /km bends)
-CRUISE_SHARP_MIN_SPEED_MPS = 6.9       # ~15.4 mph floor for 11.2-25 /km corners (clean 90-deg city turn entry)
-CRUISE_HAIRPIN_MIN_SPEED_MPS = 6.8     # ~15.2 mph floor for extreme >= 25 /km hairpins (Route 2f Seg 23/33)
+CRUISE_HIGH_CURV_MIN_LAT_A = 1.45
+CRUISE_HIGH_CURV_HOLD_ACCEL = 0.14     # true steady speed-hold (matches SUV aero+rolling drag) when lat_demand < 2.05 m/s^2
+CRUISE_HIGH_CURV_COAST_LAT_A = 2.05
+CRUISE_SHARP_CURV_START = 0.0145       # <= 69 m radius genuinely sharp corners (leaves 10-14 /km bends natural)
+CRUISE_SHARP_CURV_LAT_A = 1.45         # ~22 mph @ 15 /km, ~19 mph @ 20 /km (natural entry without 15 mph over-braking)
+CRUISE_SHARP_MIN_SPEED_MPS = 8.5       # ~19.0 mph floor for 14.5-25 /km corners (clean city turn entry)
+CRUISE_HAIRPIN_MIN_SPEED_MPS = 7.6     # ~17.0 mph floor for extreme >= 25 /km hairpins
 STEER_SHORTFALL_MIN_SPEED = 6.8
 STEER_SHORTFALL_MIN_CURV = 0.0020
 STEER_SHORTFALL_MIN_LAT_A = 1.45
@@ -181,13 +182,13 @@ class CurveSpeed:
       if lat_demand > max_lat_demand:
         max_lat_demand = lat_demand
 
-      # Banked interstate sweepers (<= 1.6 /km) allow full eff_limit comfort before lifting throttle
-      # (prevents heavy-SUV false cruise dips at 70-75 mph on gentle 1.2-1.8 /km highway curves, Drive 3b Seg 33),
-      # while tight suburban/backroad curves (>= 2.8 /km) keep progressive earlier lift/coast/brake thresholds.
-      tight_blend = float(np.clip((curv - 0.0016) / (0.0028 - 0.0016), 0.0, 1.0))
-      lift_lat = (1.00 - 0.27 * tight_blend) * eff_limit
-      coast_lat = (1.14 - 0.30 * tight_blend) * eff_limit
-      brake_lat = (1.30 - 0.22 * tight_blend) * eff_limit
+      # Banked interstate sweepers (<= 1.6 /km) allow full eff_limit comfort before lifting throttle,
+      # while tight suburban/backroad curves (>= 3.5 /km) keep progressive lift/coast/brake margins
+      # without over-slowing 45-55 mph curves (Dec 25-27 874-mile calibration: 2.11/2.40/2.89 m/s^2).
+      tight_blend = float(np.clip((curv - 0.0016) / (0.0035 - 0.0016), 0.0, 1.0))
+      lift_lat = (1.00 - 0.14 * tight_blend) * eff_limit
+      coast_lat = (1.14 - 0.16 * tight_blend) * eff_limit
+      brake_lat = (1.30 - 0.12 * tight_blend) * eff_limit
 
       if not gas_override:
         if lat_demand >= lift_lat:
@@ -226,14 +227,14 @@ class CurveSpeed:
           if not gas_override or curv >= CRUISE_SHARP_CURV_START:
             best_high_curv = max(best_high_curv, curv)
             best_high_curv_lat = max(best_high_curv_lat, lat_demand)
-          if curv >= CRUISE_SHARP_CURV_START and v_ego >= CRUISE_HIGH_CURV_MIN_SPEED:
-            # Tight 90-deg city corners & hairpins (>= 11.2 /km, <= 89 m radius): ease entry speed before
-            # turn-in while respecting a realistic floor so we never crawl at 12-14 mph.
+          if curv >= CRUISE_SHARP_CURV_START and v_ego >= CRUISE_HIGH_CURV_MIN_SPEED and t <= CRUISE_SHARP_LOOKAHEAD_TIME:
+            # Tight 90-deg city corners & hairpins (>= 14.5 /km, <= 69 m radius) within <= 3.2 s horizon:
+            # ease entry speed smoothly without reacting to 4-5 s far-field turn-end vision spikes.
             v_floor = CRUISE_HAIRPIN_MIN_SPEED_MPS if curv >= 0.025 else CRUISE_SHARP_MIN_SPEED_MPS
             v_sharp = max(v_floor, math.sqrt(CRUISE_SHARP_CURV_LAT_A / curv))
             if v_ego > v_sharp:
               need = (v_sharp * v_sharp - v_ego * v_ego) / (2.0 * max(x, CRUISE_MIN_DIST_M))
-              sharp_max_brake = float(np.interp(curv, [CRUISE_SHARP_CURV_START, 0.0160], [0.95, 1.25]))
+              sharp_max_brake = float(np.interp(curv, [CRUISE_SHARP_CURV_START, 0.0220], [0.65, 0.95]))
               best_brake_need = min(best_brake_need, max(-sharp_max_brake, need))
       else:
         consec_high_curv = 0
