@@ -215,9 +215,10 @@ LANE_PINGPONG_MIN_SPACING_S = 0.50
 LANE_PINGPONG_MIN_DWELL_S = 0.20   # reject 1-2 frame 10 cm freeway line-jitter blips (Route 2e Seg 21)
 LANE_PINGPONG_STEP_DOWN = -0.075   # -5% on Galaxy Lane Centering Strength
 LANE_DROPOUT_GRACE_S = 1.5         # hold reversal history across brief dashed-line dropouts
-LANE_DRIFT_ERR_M = 0.15            # persistent >= 15 cm off-center on one side
+LANE_DRIFT_ERR_M = 0.20            # persistent >= 20 cm off-center (ignore mild 15-19 cm interstate crown; 2,000-mi audit)
 LANE_DRIFT_DEADBAND_M = 0.08
-LANE_DRIFT_HOLD_S = 4.5            # sustained 4.5 s clean drift with zero ping-pong
+LANE_DRIFT_HOLD_S = 5.5            # sustained 5.5 s clean drift with zero ping-pong
+LANE_DRIFT_UP_COOLDOWN_S = 180.0   # 3 min spacing between upward drift boosts (prevents 24-min 85%->115% yo-yo)
 LANE_DRIFT_STEP_UP = 0.045         # +3% on Galaxy Lane Centering Strength
 
 
@@ -340,6 +341,7 @@ class AviatorAngleAutoTuner:
     self._lane_dropout_s: float = 0.0
     self._lane_drift_side: int = 0
     self._lane_drift_s: float = 0.0
+    self._lane_drift_last_up_t: float = -1e9
 
     self._targets: dict[str, float] = {}
     self._live: dict[str, float] = {}
@@ -897,7 +899,9 @@ class AviatorAngleAutoTuner:
       self._lane_drift_side = 0
       return
 
-    if not self._lane_osc_reversals and self._t >= self._osc_up_block_until and abs(lane_error_m) >= LANE_DRIFT_ERR_M:
+    if (not self._lane_osc_reversals and self._t >= self._osc_up_block_until
+        and (self._t - self._lane_drift_last_up_t) >= LANE_DRIFT_UP_COOLDOWN_S
+        and abs(lane_error_m) >= LANE_DRIFT_ERR_M):
       side = 1 if lane_error_m > 0.0 else -1
       if self._lane_drift_side == side:
         self._lane_drift_s += dt
@@ -905,7 +909,8 @@ class AviatorAngleAutoTuner:
         self._lane_drift_side = side
         self._lane_drift_s = dt
       if self._lane_drift_s >= LANE_DRIFT_HOLD_S:
-        self._step_factor(KEY_LANE_STRENGTH, LANE_DRIFT_STEP_UP, reason=f"lane_drift={lane_error_m:+.2f}m")
+        if self._step_factor(KEY_LANE_STRENGTH, LANE_DRIFT_STEP_UP, reason=f"lane_drift={lane_error_m:+.2f}m"):
+          self._lane_drift_last_up_t = self._t
         self._lane_drift_s = 0.0
     elif abs(lane_error_m) < LANE_DRIFT_DEADBAND_M:
       self._lane_drift_s = 0.0

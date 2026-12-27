@@ -39,9 +39,10 @@ LANE_PINGPONG_MIN_SPACING_S = 0.50
 LANE_PINGPONG_MIN_DWELL_S = 0.20  # reject 1-2 frame 10 cm freeway line-jitter blips
 LANE_PINGPONG_STEP_DOWN = -0.075  # -5%
 LANE_DROPOUT_GRACE_S = 1.5
-LANE_DRIFT_ERR_M = 0.15
+LANE_DRIFT_ERR_M = 0.20
 LANE_DRIFT_DEADBAND_M = 0.08
-LANE_DRIFT_HOLD_S = 4.5
+LANE_DRIFT_HOLD_S = 5.5
+LANE_DRIFT_UP_COOLDOWN_S = 180.0
 LANE_DRIFT_STEP_UP = 0.045     # +3%
 LANE_OSC_UP_BLOCK_S = 600.0    # block drift boost for 10 min after lane_pingpong backoff (Issue #37)
 COOLDOWN_S = 30.0
@@ -118,6 +119,7 @@ class UniversalLaneStrengthAutoTuner:
     self._osc_up_block_until: float = -1e9
     self._drift_side: int = 0
     self._drift_s: float = 0.0
+    self._drift_last_up_t: float = -1e9
 
   @property
   def target(self) -> float:
@@ -277,7 +279,9 @@ class UniversalLaneStrengthAutoTuner:
         self._osc_reversals.clear()
         self._drift_s = 0.0
         self._drift_side = 0
-      elif not self._osc_reversals and self._t >= self._osc_up_block_until and abs(lane_error_m) >= LANE_DRIFT_ERR_M:
+      elif (not self._osc_reversals and self._t >= self._osc_up_block_until
+            and (self._t - self._drift_last_up_t) >= LANE_DRIFT_UP_COOLDOWN_S
+            and abs(lane_error_m) >= LANE_DRIFT_ERR_M):
         side = 1 if lane_error_m > 0.0 else -1
         if self._drift_side == side:
           self._drift_s += dt
@@ -285,7 +289,8 @@ class UniversalLaneStrengthAutoTuner:
           self._drift_side = side
           self._drift_s = dt
         if self._drift_s >= LANE_DRIFT_HOLD_S:
-          self._step(LANE_DRIFT_STEP_UP, f"lane_drift={lane_error_m:+.2f}m")
+          if self._step(LANE_DRIFT_STEP_UP, f"lane_drift={lane_error_m:+.2f}m"):
+            self._drift_last_up_t = self._t
           self._drift_s = 0.0
       elif abs(lane_error_m) < LANE_DRIFT_DEADBAND_M:
         self._drift_s = 0.0

@@ -302,6 +302,46 @@ class TestDec27RoadTripAndIssues(unittest.TestCase):
       self.assertEqual(res, loc_mod.HandleLogResult.INPUT_INVALID)
     self.assertEqual(est.kf.resets, 1)
 
+  def test_full_week_2000mi_lane_strength_crown_anti_yoyo(self):
+    """Full 2,000-mile week audit (Dec 20-27): mild +17 cm interstate crown must NOT ratchet
+    LaneCenteringStrength upward, and genuine >=20 cm drift respects the 180 s upward cooldown."""
+    from openpilot.starpilot.car.ford.aviator_autotune import AviatorAngleAutoTuner, KEY_LANE_STRENGTH
+    from openpilot.starpilot.lateral.lane_strength_autotune import UniversalLaneStrengthAutoTuner
+
+    # 1. Mild +17 cm road crown for 30 s must NOT push LaneCenteringStrength upward (Ford + Universal)
+    ft = AviatorAngleAutoTuner({KEY_LANE_STRENGTH: 1.50})
+    ut = UniversalLaneStrengthAutoTuner(1.50)
+    for _ in range(600):  # 30 s @ 20 Hz
+      ft.observe(
+        dt=0.05, lat_active=True, v_ego=31.0, a_ego=0.0, kappa_cmd=0.0001, measured_curvature=0.0001,
+        lateral_delay_s=0.35, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=0.17,
+      )
+      ut.observe(
+        dt=0.05, lat_active=True, lane_centering_enabled=True, v_ego=31.0,
+        desired_curvature=0.0001, steering_pressed=False, lane_change=False, lane_error_m=0.17,
+      )
+    self.assertEqual(ft.get_targets()[KEY_LANE_STRENGTH], 1.50)
+    self.assertEqual(ut.target, 1.50)
+
+    # 2. Genuine +23 cm drift held for 120 s boosts ONLY ONCE (180 s upward cooldown stops 24-min 85%->115% climb)
+    for _ in range(2400):  # 120 s @ 20 Hz
+      ft.observe(
+        dt=0.05, lat_active=True, v_ego=31.0, a_ego=0.0, kappa_cmd=0.0001, measured_curvature=0.0001,
+        lateral_delay_s=0.35, steering_pressed=False, steering_torque=0.1, human_turn=False,
+        stall_blip=False, pscm_lim=0, hard_sat=False, angle_rate_limited=False,
+        deviation_limited=False, lane_change=False, eps_current_amps=2.0, chassis_drive_mode=1,
+        lane_centering_enabled=True, lane_error_m=0.23,
+      )
+      ut.observe(
+        dt=0.05, lat_active=True, lane_centering_enabled=True, v_ego=31.0,
+        desired_curvature=0.0001, steering_pressed=False, lane_change=False, lane_error_m=0.23,
+      )
+    self.assertEqual(ft.get_targets()[KEY_LANE_STRENGTH], 1.545)
+    self.assertEqual(ut.target, 1.545)
+
 
 if __name__ == "__main__":
   unittest.main()
