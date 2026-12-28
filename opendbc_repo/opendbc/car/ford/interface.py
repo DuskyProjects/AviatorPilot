@@ -52,8 +52,11 @@ class CarInterface(CarInterfaceBase):
     ev_takeoff = faster_takeoffs and CP.carFingerprint in FORD_EV_CARS
     max_accel = (float(np.interp(current_speed, [5., 10.], [ACCEL_MAX_TAKEOFF, CarControllerParams.ACCEL_MAX]))
                  if ev_takeoff else CarControllerParams.ACCEL_MAX)
+    # Taper PID upper bound smoothly all the way to cruise_speed (instead of hard-clamping at
+    # 0.20 m/s^2 a full 0.4 m/s = 0.9 mph below set speed, which stalled heavy ICE Fords ~0.9 mph
+    # short of set speed in top gear). Preserves the exact 0.20 m/s^2 anti-windup ceiling at cruise_speed.
     ACCEL_MAX_VALS = [max_accel, 0.2]
-    ACCEL_MAX_BP = [cruise_speed - 2., cruise_speed - .4]
+    ACCEL_MAX_BP = [cruise_speed - 2., cruise_speed]
     return CarControllerParams.ACCEL_MIN, np.interp(current_speed, ACCEL_MAX_BP, ACCEL_MAX_VALS)
 
   @staticmethod

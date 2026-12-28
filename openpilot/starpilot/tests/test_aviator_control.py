@@ -529,30 +529,24 @@ class AviatorControlUpgradesTest(unittest.TestCase):
     # 1. Ford ICE automatics (Aviator, F-150) stay capped at CarControllerParams.ACCEL_MAX (2.0 m/s^2)
     #    even with faster_takeoffs=True so the 10R60/10R80 never enters WOT 1st-gear shift-hold;
     #    single-speed Ford EVs (Mach-E, Lightning) retain the 3.5 -> 2.0 takeoff taper.
+    #    Near-cruise PID ceiling tapers smoothly down to 0.20 at cruise_speed (instead of choking at
+    #    0.20 m/s^2 a full 0.9 mph below set speed).
     for ice_fp in (CAR.LINCOLN_AVIATOR_MK2, CAR.FORD_F_150_MK14):
       cp_ice = SimpleNamespace(carFingerprint=ice_fp)
       self.assertEqual(CarInterface.get_pid_accel_limits(cp_ice, 0.0, 20.0, faster_takeoffs=True)[1],
                        CarControllerParams.ACCEL_MAX)
       self.assertEqual(CarInterface.get_pid_accel_limits(cp_ice, 5.0, 20.0, faster_takeoffs=True)[1],
                        CarControllerParams.ACCEL_MAX)
-      self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp_ice, 19.6, 20.0, faster_takeoffs=True)[1], 0.2, places=4)
+      self.assertGreater(CarInterface.get_pid_accel_limits(cp_ice, 19.6, 20.0, faster_takeoffs=True)[1], 0.50)
+      self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp_ice, 20.0, 20.0, faster_takeoffs=True)[1], 0.2, places=4)
     for ev_fp in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_LIGHTNING_MK1):
       cp_ev = SimpleNamespace(carFingerprint=ev_fp)
       self.assertEqual(CarInterface.get_pid_accel_limits(cp_ev, 0.0, 20.0, faster_takeoffs=True)[1], 3.5)
       self.assertEqual(CarInterface.get_pid_accel_limits(cp_ev, 5.0, 20.0, faster_takeoffs=True)[1], 3.5)
       self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp_ev, 10.0, 20.0, faster_takeoffs=True)[1],
                              CarControllerParams.ACCEL_MAX, places=4)
-      self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp_ev, 19.6, 20.0, faster_takeoffs=True)[1], 0.2, places=4)
-
-    # 1b. Hardware RPM shift-hold failsafe: leaves normal shifts (<= 3500 RPM), EVs, and highway (>= 22 m/s)
-    #     untouched, and feathers AccPrpl_A_Rq down to 0.25 m/s^2 by 4200 RPM on low/mid-speed ICE holds.
-    from opendbc.car.ford.carcontroller import apply_ford_ice_rpm_shift_guard
-    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 2800.0, 10.0, CAR.LINCOLN_AVIATOR_MK2), 1.8, places=4)
-    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 3500.0, 10.0, CAR.LINCOLN_AVIATOR_MK2), 1.8, places=4)
-    self.assertLess(apply_ford_ice_rpm_shift_guard(1.8, 3900.0, 12.0, CAR.LINCOLN_AVIATOR_MK2), 1.1)
-    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4500.0, 13.0, CAR.LINCOLN_AVIATOR_MK2), 0.25, places=4)
-    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4500.0, 25.0, CAR.LINCOLN_AVIATOR_MK2), 1.8, places=4)
-    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4500.0, 12.0, CAR.FORD_MUSTANG_MACH_E_MK1), 1.8, places=4)
+      self.assertGreater(CarInterface.get_pid_accel_limits(cp_ev, 19.6, 20.0, faster_takeoffs=True)[1], 0.50)
+      self.assertAlmostEqual(CarInterface.get_pid_accel_limits(cp_ev, 20.0, 20.0, faster_takeoffs=True)[1], 0.2, places=4)
 
     # 2. PIDController must never trap stale positive integrator above a dynamically lowered pos_limit
     pid = PIDController(0.0, ([22.0, 32.0], [0.35, 0.48]), pos_limit=3.5, neg_limit=-3.5, rate=100)

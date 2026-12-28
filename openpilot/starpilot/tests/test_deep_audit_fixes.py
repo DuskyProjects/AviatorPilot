@@ -174,34 +174,22 @@ class TestDeepAuditBatchA(unittest.TestCase):
       cs_r_lo.observe_vertical_accel(9.81 + (0.95 if i % 2 == 0 else -0.95))
     self.assertIsNone(cs_r_lo.cruise_accel_cap(make_m(9.0, 0.0002), 0.0, 9.0, 0.0))
 
-  def test_ford_ice_second_gear_takeoff_unblocked_and_non_ford_unchanged(self):
+  def test_ford_ice_natural_non_wot_envelope_and_turn_launch_guard(self):
     from opendbc.car import gen_empty_fingerprint
     from opendbc.car.ford.interface import CarInterface as FordInterface
     from opendbc.car.ford.values import CAR
-    from openpilot.selfdrive.controls.lib.longitudinal_planner import get_cruise_accel, get_max_accel
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, get_cruise_accel, get_max_accel
+    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import Frame, NOW, DRIVE
 
     # 1. Default takeoff_bp=(5, 10) unchanged for all non-Ford callers
     self.assertAlmostEqual(get_max_accel(8.0, True), get_max_accel(8.0, True, takeoff_bp=(5.0, 10.0)), places=6)
     self.assertAlmostEqual(get_max_accel(10.0, True), get_max_accel(10.0, False), places=6)
 
-    # 2. Ford 10-speed ICE takeoff_bp=(8.0, 11.5) unblocks 2nd gear (6.2-8.5 m/s, 14-19 mph) to full 2.0 m/s^2
-    #    while tapering cleanly back to normal cruise acceleration by 3rd gear (11.5 m/s / 25.7 mph).
+    # 2. Route 2a Seg 9 manual-turn accel guard: turning wheel 45-145 deg at 5 m/s (~11 mph) must smoothly
+    #    taper cruise accel down (<= 1.05 at 45 deg, <= 0.65 at 90 deg, <= 0.35 at 150 deg) instead of flooring it!
     fp_av = gen_empty_fingerprint()
     fp_av[0][0x5A] = 8
     cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
-    a_2nd_old = a_2nd_new = 0.0
-    for _ in range(40):
-      a_2nd_old = get_cruise_accel(False, 25.0, 8.0, a_2nd_old, 0.0, cp_av, 0.05, 0.0, True,
-                                   faster_takeoffs=True, takeoff_max=2.0, takeoff_bp=(5.0, 10.0))
-      a_2nd_new = get_cruise_accel(False, 25.0, 8.0, a_2nd_new, 0.0, cp_av, 0.05, 0.0, True,
-                                   faster_takeoffs=True, takeoff_max=2.0, takeoff_bp=(8.0, 11.5))
-    self.assertGreater(a_2nd_new, a_2nd_old + 0.35)
-    self.assertAlmostEqual(a_2nd_new, 2.0, places=3)
-    self.assertAlmostEqual(get_max_accel(11.5, True, takeoff_max=2.0, takeoff_bp=(8.0, 11.5)),
-                           get_max_accel(11.5, False), places=6)
-
-    # 3. Route 2a Seg 9 manual-turn accel guard: turning wheel 45-145 deg at 5 m/s (~11 mph) must smoothly
-    #    taper cruise accel down (<= 1.05 at 45 deg, <= 0.65 at 90 deg, <= 0.35 at 150 deg) instead of flooring it!
     for deg, cap_hi in ((45.0, 1.06), (90.0, 0.66), (150.0, 0.36)):
       a_turn = 0.0
       for _ in range(40):
@@ -210,10 +198,9 @@ class TestDeepAuditBatchA(unittest.TestCase):
       self.assertLessEqual(a_turn, cap_hi, deg)
       self.assertGreater(a_turn, 0.20, deg)
 
-    # 4. Full LongitudinalPlanner check: low-speed left/right blinker (< 12 m/s) caps intersection launch <= 1.10 m/s^2
-    #    even with faster_lead_takeoff=True, while straight-line launch (blinker off) still reaches ~2.0 m/s^2!
-    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
-    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import Frame, NOW, DRIVE
+    # 3. Full LongitudinalPlanner check: low-speed left/right blinker (< 12 m/s) caps intersection launch <= 1.10 m/s^2
+    #    even with faster_lead_takeoff=True, while straight-line Ford ICE stays cleanly inside the natural non-WOT
+    #    10R60 envelope (~1.43 m/s^2 at 7.5 m/s, never pinning +2.00 m/s^2 WOT shift-hold!).
     p_turn, p_str = LongitudinalPlanner(cp_av), LongitudinalPlanner(cp_av)
     for tick in range(50):
       now = NOW + tick * 50_000_000
@@ -229,59 +216,37 @@ class TestDeepAuditBatchA(unittest.TestCase):
         sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 1.0]
         pl.update(sm, faster_lead_takeoff=True, takeoff_drive_id=DRIVE, now_ns=now, drive_id=DRIVE)
     self.assertLessEqual(p_turn.output_a_target, 1.11)
-    self.assertGreater(p_str.output_a_target, 1.85)
+    self.assertGreater(p_str.output_a_target, 1.35)
+    self.assertLessEqual(p_str.output_a_target, 1.45)
 
-  def test_ford_rpm_shift_guard_ignores_fault_sentinel_and_non_10speed(self):
-    from opendbc.car.ford.carcontroller import apply_ford_ice_rpm_shift_guard
-    from opendbc.car.ford.values import CAR
+  def test_ford_carcontroller_has_no_artificial_mid_rpm_throttle_cut(self):
+    from collections import defaultdict
+    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car.ford.carcontroller import CarController
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR, CarControllerParams, DBC
 
-    # 0x1FFF DBC fault sentinel (16,382 RPM) must NOT kill throttle!
-    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 16382.0, 12.0, CAR.LINCOLN_AVIATOR_MK2), 1.8, places=4)
-    # Non-10-speed hybrid / eCVT / manual (Escape/Maverick/Focus) must NOT be throttled by 10-speed guard!
-    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4500.0, 12.0, CAR.FORD_ESCAPE_MK4), 1.8, places=4)
-    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4500.0, 12.0, CAR.FORD_FOCUS_MK4), 1.8, places=4)
-    # Genuine 10-speed ICE hold (Aviator/F-150) at 4,200 RPM still feathers to 0.25!
-    self.assertAlmostEqual(apply_ford_ice_rpm_shift_guard(1.8, 4200.0, 12.0, CAR.LINCOLN_AVIATOR_MK2), 0.25, places=4)
-
-  def test_ford_ice_rpm_shift_guard_breaks_10speed_rev_hang_cleanly(self):
-    from opendbc.car.ford.carcontroller import FordIceRpmShiftGuard
-    from opendbc.car.ford.values import CAR, CarControllerParams
-
-    guard = FordIceRpmShiftGuard()
-    kw = dict(long_active=True, stopping=False, gas_pressed=False, brake_pressed=False, dt=0.02)
-
-    # Normal launch below 3,400 RPM passes full propulsion untouched
-    for _ in range(25):
-      self.assertAlmostEqual(guard.update(1.8, 3240.0, 8.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.8, places=4)
-      self.assertFalse(guard.lifting)
-
-    # Sustained hang >= 3,400 RPM (Drive 21 seg 13) triggers zero-torque lift-off pulse (INACTIVE_GAS) after 0.35 s
-    lifted = False
-    for _ in range(22):  # 0.44 s @ 50 Hz
-      out = guard.update(1.8, 3650.0, 9.0, CAR.LINCOLN_AVIATOR_MK2, **kw)
-      if out == CarControllerParams.INACTIVE_GAS:
-        lifted = True
-        break
-    self.assertTrue(lifted)
-    self.assertTrue(guard.lifting)
-
-    # Once TCM shifts and RPM drops below trigger - 450 (<= 2,950 RPM), lift exits immediately and ramps smoothly back
-    out_post = guard.update(1.5, 2500.0, 9.5, CAR.LINCOLN_AVIATOR_MK2, **kw)
-    self.assertFalse(guard.lifting)
-    self.assertGreaterEqual(out_post, 0.0)
-    self.assertLess(out_post, 0.5)
-    for _ in range(15):
-      out_post = guard.update(1.5, 2500.0, 10.0, CAR.LINCOLN_AVIATOR_MK2, **kw)
-    self.assertAlmostEqual(out_post, 1.5, places=4)
-
-    # Cooldown prevents rapid re-triggering; EVs, non-10-speed Fords, and 0x1FFF sentinels are untouched
-    self.assertGreater(guard.update(1.5, 3700.0, 10.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 0.0)
-    g_other = FordIceRpmShiftGuard()
-    for car_fp, rpm in ((CAR.FORD_MUSTANG_MACH_E_MK1, 4500.0), (CAR.FORD_ESCAPE_MK4, 4500.0), (CAR.LINCOLN_AVIATOR_MK2, 16382.0)):
-      g_other.reset()
-      for _ in range(30):
-        self.assertAlmostEqual(g_other.update(1.8, rpm, 10.0, car_fp, **kw), 1.8, places=4)
-        self.assertFalse(g_other.lifting)
+    fp_av = gen_empty_fingerprint()
+    fp_av[0][0x5A] = 8
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
+    ctrl = CarController(DBC[CAR.LINCOLN_AVIATOR_MK2], cp_av)
+    cc = structs.CarControl.new_message(enabled=True, longActive=True, orientationNED=[0.0, 0.0, 0.0])
+    cc.actuators.accel = 1.20
+    cc.actuators.longControlState = structs.CarControl.Actuators.LongControlState.pid
+    cs_out = structs.CarState.new_message(vEgo=16.5, vEgoRaw=16.5, canValid=True)
+    cs = SimpleNamespace(
+      out=cs_out.as_reader(),
+      engine_rpm=3320.0,
+      buttons_stock_values=defaultdict(int),
+      acc_tja_status_stock_values=defaultdict(int),
+      lkas_status_stock_values=defaultdict(int),
+      lateral_motion_control=None,
+    )
+    for f in range(60):
+      ctrl.frame = 2 * f
+      out, _ = ctrl.update(cc.as_reader(), cs, (f + 1) * 20_000_000)
+      self.assertNotEqual(out.gas, CarControllerParams.INACTIVE_GAS)
+      self.assertAlmostEqual(out.gas, 1.20, places=3)
 
   def test_ford_generic_steer_assist_and_delphi_mrr_unpaired_long_scan(self):
     from opendbc.car import structs
@@ -761,47 +726,16 @@ class TestDeepAuditBatchD(unittest.TestCase):
     self.assertAlmostEqual(res["laneCenteringProfile"]["highway"]["centerMeanCm"], -9.0, places=1)
     self.assertAlmostEqual(res["laneCenteringProfile"]["highway"]["rollMeanDeg"], 3.0, places=1)
 
-  def test_route2d_rpm_guard_2nd_3rd_gear_wot_cap_eps_turn_coast_and_curve_shortfall(self):
+  def test_route2d_eps_turn_coast_and_curve_shortfall(self):
     from opendbc.car import gen_empty_fingerprint
-    from opendbc.car.ford.carcontroller import FordEpsTurnCoastGuard, FordIceRpmShiftGuard
+    from opendbc.car.ford.carcontroller import FordEpsTurnCoastGuard
     from opendbc.car.ford.interface import CarInterface as FordInterface
     from opendbc.car.ford.values import CAR, CarControllerParams
-    from openpilot.cereal import log
     from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
     from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
     from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
 
-    kw = dict(long_active=True, stopping=False, gas_pressed=False, brake_pressed=False, dt=0.02)
-
-    # 1. FordIceRpmShiftGuard Route 2d fixes:
-    #    (a) 1st-gear WOT cap prevents +2.00 m/s^2 from tripping 4,200 RPM hold while keeping <= 1.85 crisp
-    rg = FordIceRpmShiftGuard()
-    self.assertAlmostEqual(rg.update(2.0, 2700.0, 7.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.85, places=4)
-    self.assertAlmostEqual(rg.update(2.0, 2400.0, 5.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 2.0, places=4)
-    #    (b) Normal 1st->4th acceleration & steep 45/55 mph hill climbs: ZERO false lifts
-    for v, rpm, g in ((6.0, 2630.0, 1.85), (11.0, 2890.0, 1.3), (20.1, 3100.0, 0.8), (24.6, 3250.0, 0.7)):
-      rg.reset()
-      for _ in range(40):
-        out = rg.update(g, rpm, v, CAR.LINCOLN_AVIATOR_MK2, **kw)
-        self.assertFalse(rg.lifting)
-        self.assertGreater(out, 0.0)
-    #    (c) Moderate-load 2nd-gear hang (Seg 15: 28 mph / 3,150 RPM under +0.80 m/s^2) triggers INACTIVE_GAS
-    #        after ~0.55 s and holds up to 0.95 s (past EcoBoost boost decay), exiting immediately on shift!
-    rg.reset()
-    lift_ticks = 0
-    for _ in range(80):  # 1.60 s @ 50 Hz
-      out = rg.update(0.80, 3150.0, 12.5, CAR.LINCOLN_AVIATOR_MK2, **kw)
-      if out == CarControllerParams.INACTIVE_GAS:
-        lift_ticks += 1
-    self.assertGreaterEqual(lift_ticks, 40)  # >= 0.80 s continuous lift window (up to 0.95 s)
-    #    (d) No < 4,300 RPM death-trap throttle taper after ramp-back; driver override & NaN bypass cleanly
-    rg.reset()
-    self.assertAlmostEqual(rg.update(1.5, 4200.0, 10.0, CAR.LINCOLN_AVIATOR_MK2,
-                                     long_active=True, stopping=False, gas_pressed=True, brake_pressed=False, dt=0.02),
-                           1.5, places=4)
-    self.assertAlmostEqual(rg.update(1.5, float("nan"), 10.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.5, places=4)
-
-    # 2. FordEpsTurnCoastGuard: pure coast (INACTIVE_GAS, zero braking) on lim=1/2 in turns, smooth ramp-back,
+    # 1. FordEpsTurnCoastGuard: pure coast (INACTIVE_GAS, zero braking) on lim=1/2 in turns, smooth ramp-back,
     #    strictly ignores lim=3 (driver torque), steeringPressed, gasPressed, straightaways, low speed, non-angle cars
     eg = FordEpsTurnCoastGuard()
     ekw = dict(lat_active=True, long_active=True, stopping=False, gas_pressed=False, brake_pressed=False,
@@ -881,25 +815,8 @@ class TestDeepAuditBatchD(unittest.TestCase):
       pl.update(sm, now_ns=now, drive_id=DRIVE)
     self.assertLess(pl.output_a_target, 0.0)
 
-  def test_aviatortrack_10r60_extended_wot_cap_lift_window_and_sharp_corner_entry(self):
-    from opendbc.car.ford.carcontroller import FordIceRpmShiftGuard
-    from opendbc.car.ford.values import CAR, CarControllerParams
+  def test_aviatortrack_sharp_corner_entry_and_exit_throttle_calm(self):
     from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, lat_accel_limit_for_mass
-
-    kw = dict(long_active=True, stopping=False, gas_pressed=False, brake_pressed=False, dt=0.02)
-    rg = FordIceRpmShiftGuard()
-    # WOT cap stays active past 18.3 mph (up to 14.5 m/s ~ 32 mph) so 1st/2nd gear never snaps to +2.00 m/s^2
-    self.assertAlmostEqual(rg.update(2.0, 3100.0, 9.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.75, places=4)
-    self.assertAlmostEqual(rg.update(2.0, 2900.0, 12.5, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.75, places=4)
-    # 1st gear (< 8 m/s) preventative WOT cap fires even below 2,450 RPM (Route 4b Seg 1 fix)
-    self.assertAlmostEqual(rg.update(2.0, 1800.0, 4.0, CAR.LINCOLN_AVIATOR_MK2, **kw), 1.5667, places=3)
-    # Extended 1.25 s max lift window covers full EcoBoost boost decay + TCM swap, still exiting immediately on shift
-    rg.reset()
-    lift_ticks = 0
-    for _ in range(95):  # 1.90 s @ 50 Hz
-      if rg.update(1.85, 3600.0, 9.5, CAR.LINCOLN_AVIATOR_MK2, **kw) == CarControllerParams.INACTIVE_GAS:
-        lift_ticks += 1
-    self.assertGreaterEqual(lift_ticks, 55)  # >= 1.10 s continuous lift (1.25 s cap)
 
     # Genuine tight 90-deg corner (20 /km = 50 m radius at 22 mph) smoothly slows entry speed
     cs = CurveSpeed(dt=0.05, max_lat_accel=lat_accel_limit_for_mass(2300.0))
@@ -2063,6 +1980,196 @@ class TestDeepAuditBatchD(unittest.TestCase):
     r4 = slc_comp.step(r3.state, _slc_frame(4, 20.1168, gas=False, ego_mps=26.5))  # NEW 45 mph sign auto-accepted!
     self.assertAlmostEqual(r4.ceiling.speed_mps, 20.1168, places=3)
     self.assertEqual(r4.state.pedal_target_mps, 0.0)
+
+  def test_runs_7d_7e_transmission_setspeed_bleed_and_stopbar_fixes(self):
+    """Dec 27 runs 0000007d & 0000007e fixes:
+    1. Ford ICE speed-scheduled non-WOT envelope bounds E2E + Aggressive + FasterLeadTakeoff cleanly
+       without pinning +2.00 m/s^2 WOT in 1st-3rd gear (while EVs keep full takeoff authority).
+    2. Ford near-cruise PID limit + LongControl gentle cruise integrator eliminate -0.9 mph steady-state stall.
+    3. Encouragement open-road / far-field disengage-head recovery cures Chronos -0.1..-0.45 m/s^2 drag
+       while yielding immediately once brakePressProbs climbs or horizon drops below 110 m.
+    4. Radar headway floor covers 75-145 m distant leads when 10 s horizon confirms >= max(100, 7.5*v) clear.
+    5. EnhancedStop smooth_handoff E2E red-light safety envelope avoids early src=cruise overrides and
+       premature -0.90 crawl slams 10-12 ft short of the stop bar while preserving stop-sign & runaway safety.
+    """
+    from opendbc.car import gen_empty_fingerprint, structs
+    from opendbc.car.ford.interface import CarInterface as FordInterface
+    from opendbc.car.ford.values import CAR
+    from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    from openpilot.selfdrive.modeld.constants import ModelConstants
+    from openpilot.starpilot.longitudinal.encouragement import Encouragement
+    from openpilot.starpilot.longitudinal.enhanced_stop import EnhancedStop, StopPlan, vehicle_tune
+    from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import DRIVE, Frame, NOW
+    from openpilot.starpilot.longitudinal.tests.test_force_stop import frame as stop_frame
+
+    fp_av = gen_empty_fingerprint()
+    fp_av[0][0x5A] = 8
+    cp_av = FordInterface.get_params(CAR.LINCOLN_AVIATOR_MK2, fp_av, [], True, False, False)
+    fp_ltg = gen_empty_fingerprint()
+    fp_ltg[0][0x5A] = 8
+    fp_ltg[2].update({0x3D6: 8, 0x186: 8})
+    cp_ltg = FordInterface.get_params(CAR.FORD_F_150_LIGHTNING_MK1, fp_ltg, [], True, False, False)
+
+    # 1. Run 7e seg 20: E2E (+1.25) + Aggressive + FasterLeadTakeoff at 28 mph (12.5 m/s) stays cleanly
+    #    bounded inside the Ford ICE non-WOT curve (~1.28 m/s^2, never +2.00 WOT!), while EV Lightning
+    #    retains full 2.0 m/s^2+ authority.
+    for cp_test, max_exp, min_exp in ((cp_av, 1.32, 1.18), (cp_ltg, 2.05, 1.65)):
+      pl = LongitudinalPlanner(cp_test, init_v=12.5, init_a=1.0)
+      for tick in range(25):
+        now = NOW + (tick + 1) * 50_000_000
+        sm = Frame()
+        sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+        sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+        sm.freq_ok = dict.fromkeys(sm, True)
+        sm['carState'].vEgo = 12.5
+        sm['carState'].aEgo = 1.0
+        sm['carState'].vCruise = 72.4
+        sm['carState'].canValid = True
+        sm['carControl'].longActive = True
+        sm['selfdriveState'].experimentalMode = True
+        sm['selfdriveState'].personality = 'aggressive'
+        sm['radarState'].leadOne.present = sm['radarState'].leadTwo.present = False
+        sm['modelV2'].action.desiredAcceleration = 1.30
+        sm['modelV2'].action.shouldStop = False
+        sm['modelV2'].position.x = [175.0 * t / ModelConstants.T_IDXS[-1] for t in ModelConstants.T_IDXS]
+        sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+        sm['modelV2'].velocity.x = [12.5 + 0.5 * t for t in ModelConstants.T_IDXS]
+        sm['modelV2'].orientationRate.z = [0.0] * ModelConstants.IDX_N
+        sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 1.0]
+        pl.update(sm, faster_lead_takeoff=True, takeoff_drive_id=DRIVE, now_ns=now, drive_id=DRIVE)
+      self.assertLessEqual(pl.output_a_target, max_exp)
+      self.assertGreaterEqual(pl.output_a_target, min_exp)
+
+    # 2. Run 7d/7e seg 20: steady-state 41.1 / 42.0 mph (0.4 m/s deficit) no longer stalls at 0.20 m/s^2!
+    lc = LongControl(cp_av)
+    lc.long_control_state = structs.CarControl.Actuators.LongControlState.pid
+    cs_cr = structs.CarState(canValid=True, standstill=False, vEgo=18.37, aEgo=0.0, gearShifter='drive')
+    cs_cr.cruiseState.available = cs_cr.cruiseState.enabled = True
+    limits_near = FordInterface.get_pid_accel_limits(cp_av, 18.37, 18.78)
+    self.assertGreater(limits_near[1], 0.50)
+    out_cr = 0.0
+    for _ in range(700):
+      out_cr = lc.update(True, cs_cr, 0.13, False, limits_near)
+    self.assertGreater(out_cr, 0.40)  # overcomes 0.20 PCM deadzone to finish climbing to 42.0 mph!
+    # At exact set speed (a_target == 0.0), positive trim is preserved rather than dumped; braking dumps promptly.
+    out_hold = lc.update(True, cs_cr, 0.0, False, FordInterface.get_pid_accel_limits(cp_av, 18.78, 18.78))
+    self.assertGreater(out_hold, 0.15)
+    for _ in range(30):
+      lc.update(True, cs_cr, -0.20, False, limits_near)
+    self.assertLessEqual(lc.pid.i, 0.01)
+
+    # 3. Run 7d s18 / 7e s19: open-road & 500-ft Chronos bleed (dv=-0.9..-1.4 m/s, gP=0.75, bP=0.18, px=160 m)
+    #    recovers smoothly to positive accel, then withdraws IMMEDIATELY once bP >= 0.45 or px < 110 m!
+    enc = Encouragement()
+    for tick in range(100):
+      now = NOW + (tick + 1) * 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.freq_ok = dict.fromkeys(sm, True)
+      sm['selfdriveState'].experimentalMode = True
+      sm['carState'].vEgo = 17.8  # ~40 mph vs 45 mph SET
+      sm['carState'].aEgo = -0.20
+      sm['modelV2'].position.x = [160.0 * t / ModelConstants.T_IDXS[-1] for t in ModelConstants.T_IDXS]
+      sm['modelV2'].velocity.x = [17.8 - 0.06 * min(i, 20) for i in range(ModelConstants.IDX_N)]  # dv = -1.2 m/s
+      sm['modelV2'].orientationRate.z = [0.0005 * 17.8] * ModelConstants.IDX_N
+      sm['modelV2'].meta.disengagePredictions.gasPressProbs = [0.9, 0.78]
+      sm['modelV2'].meta.disengagePredictions.brakePressProbs = [0.1, 0.16]
+      sm['radarState'].leadOne.present = sm['radarState'].leadTwo.present = False
+      out_bleed = enc.update(sm, cp_av, now_ns=now, drive_id=DRIVE, dt=0.05, target_speed=20.12,
+                             model_accel=-0.34, mpc_accel=0.8, cruise_accel=0.8, lateral_accel=0.05,
+                             blocked=False, converge=True, uncapped=True)
+    self.assertGreater(out_bleed, 0.25)
+    # Real braking zone (bP jumps to 0.52 at px=122 m) withdraws IMMEDIATELY on the very first tick!
+    now_brk = NOW + 101 * 50_000_000
+    sm.logMonoTime = dict.fromkeys(sm, now_brk - 5_000_000)
+    sm['modelV2'].meta.disengagePredictions.gasPressProbs = [0.4, 0.38]
+    sm['modelV2'].meta.disengagePredictions.brakePressProbs = [0.5, 0.52]
+    out_yield = enc.update(sm, cp_av, now_ns=now_brk, drive_id=DRIVE, dt=0.05, target_speed=20.12,
+                           model_accel=-0.45, mpc_accel=0.8, cruise_accel=0.8, lateral_accel=0.05,
+                           blocked=False, converge=True, uncapped=True)
+    self.assertAlmostEqual(out_yield, -0.45, places=4)
+    self.assertEqual(enc.boost, 0.0)
+
+    # 4. Run 7d s18 BM@1117: distant 110 m lead at 27 mph (12.1 m/s, px=115 m >= max(100, 7.5*12.1))
+    #    allows radar headway floor to accelerate instead of stalling at 27 mph on a 55 mph road.
+    pl_far = LongitudinalPlanner(cp_av, init_v=12.1, init_a=-0.10)
+    pl_far.output_a_target = -0.10
+    for tick in range(15):
+      now = NOW + (tick + 1) * 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+      sm.freq_ok = dict.fromkeys(sm, True)
+      sm['carState'].vEgo = 12.1
+      sm['carState'].aEgo = -0.10
+      sm['carState'].vCruise = 88.5
+      sm['carState'].canValid = True
+      sm['carControl'].longActive = True
+      sm['selfdriveState'].experimentalMode = True
+      sm['selfdriveState'].personality = 'aggressive'
+      l1 = sm['radarState'].leadOne
+      l1.present, l1.radar, l1.modelProb = True, True, 0.90
+      l1.dRel, l1.vLead, l1.vLeadK, l1.vRel, l1.aLeadK, l1.yRel = 110.0, 11.4, 11.4, -0.7, 0.0, 0.2
+      sm['radarState'].leadTwo.present = False
+      sm['modelV2'].action.desiredAcceleration = -0.12
+      sm['modelV2'].action.shouldStop = False
+      sm['modelV2'].position.x = [115.0 * t / ModelConstants.T_IDXS[-1] for t in ModelConstants.T_IDXS]
+      sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+      sm['modelV2'].velocity.x = [12.1] * ModelConstants.IDX_N
+      sm['modelV2'].orientationRate.z = [0.0] * ModelConstants.IDX_N
+      sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 0.85]
+      pl_far.update(sm, now_ns=now, drive_id=DRIVE)
+    self.assertGreater(pl_far.output_a_target, 0.20)
+
+    # 5. Run 7d s03 / s15: smooth_handoff E2E red light uses 2.25 m/s^2 safety envelope (does NOT steal
+    #    mid-approach braking from Chronos at 19 mph / 22 m), and crawl_cmd does NOT slam -0.90 while
+    #    live model horizon still shows 15 m to the bar (while still finishing cleanly <= 4.5 m).
+    es = EnhancedStop()
+    tune_av = vehicle_tune(CAR.LINCOLN_AVIATOR_MK2)
+    for tick in range(15):
+      plan_e2e = es.step(stop_frame(tick, speed_mps=8.5, horizon_m=22.0, light=True,
+                                    follow_model_stop=True, moving_preview=True), tune_av)
+    self.assertTrue(plan_e2e.forcing)
+    assert plan_e2e.speed_ceiling_mps is not None
+    self.assertGreater(plan_e2e.speed_ceiling_mps, 8.5)  # stays out of E2E's way on smooth approach!
+    # Chill mode (follow_model_stop=False) keeps 1.65 m/s^2 approach curve intact
+    es_chill = EnhancedStop()
+    for tick in range(15):
+      plan_chill = es_chill.step(stop_frame(tick, speed_mps=8.5, horizon_m=22.0, light=True,
+                                            follow_model_stop=False, moving_preview=True), tune_av)
+    assert plan_chill.speed_ceiling_mps is not None
+    self.assertLess(plan_chill.speed_ceiling_mps, plan_e2e.speed_ceiling_mps - 1.0)
+
+    # crawl_cmd skipped at 0.3 m/s when E2E horizon is 15 m (7d s15), fires when horizon <= 4.5 m (7d s03)
+    for px_end, expect_crawl in ((15.0, False), (1.0, True)):
+      pl_st = LongitudinalPlanner(cp_av, init_v=0.3, init_a=-0.65)
+      pl_st.output_a_target = -0.65
+      now = NOW + 50_000_000
+      sm = Frame()
+      sm.logMonoTime = dict.fromkeys(sm, now - 5_000_000)
+      sm.recv_time = dict.fromkeys(sm, (now - 5_000_000) / 1e9)
+      sm.freq_ok = dict.fromkeys(sm, True)
+      sm['carState'].vEgo = 0.3
+      sm['carState'].aEgo = -0.25
+      sm['carState'].vCruise = 72.4
+      sm['carState'].canValid = True
+      sm['carControl'].longActive = True
+      sm['selfdriveState'].experimentalMode = True
+      sm['radarState'].leadOne.present = sm['radarState'].leadTwo.present = False
+      sm['modelV2'].action.desiredAcceleration = -0.60
+      sm['modelV2'].action.shouldStop = True
+      sm['modelV2'].position.x = [px_end * t / ModelConstants.T_IDXS[-1] for t in ModelConstants.T_IDXS]
+      sm['modelV2'].position.t = list(ModelConstants.T_IDXS)
+      sm['modelV2'].velocity.x = [0.3] * ModelConstants.IDX_N
+      sm['modelV2'].orientationRate.z = [0.0] * ModelConstants.IDX_N
+      sm['modelV2'].meta.disengagePredictions.gasPressProbs = [1.0, 0.2]
+      fs_plan = StopPlan(model_ns=sm.logMonoTime['modelV2'], forcing=True, should_stop=False, tracked_distance_m=2.0)
+      pl_st.update(sm, now_ns=now, drive_id=DRIVE, force_stop_provider=lambda _f, p=fs_plan: p)
+      if expect_crawl:
+        self.assertLess(pl_st.output_a_target, -0.65)
+      else:
+        self.assertAlmostEqual(pl_st.output_a_target, -0.60, places=3)
 
 
 if __name__ == "__main__":
